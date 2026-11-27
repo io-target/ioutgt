@@ -45,7 +45,7 @@ single fio JOB with queue depth 128.
                                               NVMe SSD (O_DIRECT)
 ```
 
-**NVMe/RDMA** (100 GbE mlx5, RoCEv2)
+**NVMe/RDMA** (mlx5 100 GbE HCA, RoCEv2, looped inside the HCA)
 
 | phase | ioutgt IOPS | ioutgt BW | nvmet IOPS | nvmet BW | ioutgt vs nvmet |
 |-------|------------|-----------|------------|----------|-----------------|
@@ -54,7 +54,7 @@ single fio JOB with queue depth 128.
 | 64k randread | 128.7k | 8044 MiB/s | 63.3k | 3957 MiB/s | **+103.3%** |
 | 64k randwrite | 127.1k | 7943 MiB/s | 61.4k | 3836 MiB/s | **+107.0%** |
 
-**NVMe/TCP** (same wire)
+**NVMe/TCP** (same NIC, over the cable)
 
 | phase | ioutgt IOPS | ioutgt BW | nvmet IOPS | nvmet BW | ioutgt vs nvmet |
 |-------|------------|-----------|------------|----------|-----------------|
@@ -64,21 +64,24 @@ single fio JOB with queue depth 128.
 | 64k randwrite | 34.8k | 2176 MiB/s | 17.0k | 1062 MiB/s | **+104.7%** |
 
 For scale: the backing SSD does 122k IOPS (7.6 GiB/s) at 64k random
-locally, and the raw wire carries 98 Gb/s (`ibperf`) — the single-job
+locally, and raw RDMA reaches 98 Gb/s (`ibperf`) — the single-job
 64k RDMA numbers are one queue thread saturating the drive's 64k
 ceiling through one QP.
 
 Both tables come from the in-repo realwire drivers,
 `testing/two_nic/realwire_tcp.sh` and `testing/two_nic/realwire_rdma.sh`:
-target and initiator run on one host but each NIC is isolated in its own
-network namespace, so the only path between them is the physical cable —
-real hardware traffic, kernel host driver on the initiator side, and the
-in-kernel nvmet target measured back to back on the same wire. fio ran
+target and initiator run on one host, each NIC port in its own network
+namespace, with the kernel host driver on the initiator side and the
+in-kernel nvmet target measured back to back on the same path. TCP
+crosses the physical cable. RDMA does not on this box: both ports belong
+to one HCA, which loops RoCE internally, so those numbers exercise the
+HCA but are not bounded by the 100 GbE link. fio ran
 as a single job at qd 128, 15 s/phase, on real NVMe SSD backends, pinned
-with `taskset`; post-connect the harness pins the RX/CQ IRQ placement on
-both the target and the initiator side, so single-job numbers are
-reproducible across reconnects instead of an RSS/vector placement
-lottery. To reproduce:
+with `taskset`; post-connect the harness pins the RX/CQ IRQ placement, so
+ioutgt's single-job numbers are reproducible across reconnects instead
+of an RSS/vector placement lottery. This tuning is not symmetric: for
+nvmet only the RDMA initiator CQ IRQs are placed, and its TCP runs keep
+default RSS. To reproduce:
 
 ```sh
 export NIC_T=<port0> NIC_I=<port1>       # two cabled ports, NOT your mgmt NIC
@@ -111,7 +114,7 @@ testing/two_nic/realwire_tcp.sh down
 | `ioutgt-stream` | protocol-neutral stream send/recv harness (`StreamSender`/`StreamReader`) |
 | `ioutgt-nvme-tcp` | NVMe/TCP transport + binary |
 | `ioutgt-nvme-rdma` | NVMe/RDMA transport + binary (verbs, CM, adaptive `--poll`) |
-| `ioutgt-backend` | null / memory / file / block backends |
+| `ioutgt-backend` | null / memory / file backends (`file` also serves block devices) |
 | `ioutgt-control` | UDS JSON control plane + config schema |
 | `ioutgt-harness` | shared binary harness: spawn, queue-thread pool, control server, `stat` client |
 | `ioutgt-cpus` | locality-aware even CPU grouping for topology-aware pinning |
@@ -130,10 +133,10 @@ testing/two_nic/realwire_tcp.sh down
 - [`docs/nvmet-comparison.md`](docs/nvmet-comparison.md) — subsystem-by-
   subsystem comparison with the Linux kernel NVMe target.
 - [`docs/perf-notes.md`](docs/perf-notes.md) — measured optimization log.
-- [`docs/roadmap.md`](docs/roadmap.md) — what's next (RDMA/NBD/iSCSI,
-  remaining perf work, deferred nvmet benchmark).
-- [`docs/benchmark-plan.md`](docs/benchmark-plan.md) — benchmark methodology
-  vs kernel nvmet (execution deferred).
+- [`docs/roadmap.md`](docs/roadmap.md) — what's next (NBD/iSCSI,
+  remaining perf work, protocol backlog).
+- [`docs/benchmark-plan.md`](docs/benchmark-plan.md) — how the nvmet
+  comparison above is run, and what is still unmeasured.
 
 ## VM testing
 

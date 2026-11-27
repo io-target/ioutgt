@@ -1,97 +1,94 @@
 # Crate coupling & complexity review
 
-Snapshot review of inter-crate dependencies, coupling strength, and
-per-crate internal complexity. Taken at commit `e2523a3` (2026-07-11),
-just after the harness/control de-NVMe refactor. Metrics are
-reproducible with the commands in the appendix; re-run them before
-trusting the numbers on a much newer tree.
+A snapshot of inter-crate dependencies, edge coupling, and per-crate
+complexity. Numbers reflect commit `e12c64b` (2026-08-30; line counts from the working tree at that commit). Re-run the
+appendix commands before trusting them on a newer tree.
 
 ## 1. Dependency graph
 
+From each `crates/*/Cargo.toml`:
+
 ```text
 leaves     ioutgt-core (0 deps)   ioutgt-uring (0)   ioutgt-cpus (0)
-mid        ioutgt-nvme    → core, cpus       ioutgt-backend → core, uring
-           ioutgt-stream  → core, uring      ioutgt-control → core, backend, cpus
+mid        ioutgt-nvme    → core, cpus
+           ioutgt-backend → core, uring
+           ioutgt-stream  → core, uring
+           ioutgt-control → core, backend, cpus
 infra      ioutgt-harness → core, backend, control, cpus, uring
-frontends  ioutgt-nvme-tcp  → core, nvme, uring, stream, backend, control, harness
-           ioutgt-nvme-rdma → core, nvme, uring,         backend, control, harness
+frontends  ioutgt-nvme-tcp  → core, nvme, uring, stream, backend,
+                              control, harness
+           ioutgt-nvme-rdma → core, nvme, uring, backend, control,
+                              harness
 ```
 
-Strict DAG, no cycles, three zero-dependency leaves. The de-NVMe
-property holds: `ioutgt-harness` and `ioutgt-control` reach no NVMe
-code — the structural model they consume (subsystem tables, controller
-registry, engine limits) lives in `ioutgt-core`.
+Strict DAG, no cycles, three zero-dependency leaves. `ioutgt-harness`
+and `ioutgt-control` reach no NVMe code: the model they use (subsystem
+tables, controller registry, engine limits) lives in `ioutgt-core`.
 
-## 2. Edge coupling strength
+## 2. Edge coupling
 
-Measured as total `ioutgt_X::` references and distinct import roots per
-edge (a root ≈ one module or item family; low root counts mean narrow,
-intention-revealing interfaces).
+Refs = total `ioutgt_X::` paths on an edge; roots = distinct first path
+segments (≈ modules or item families). Few roots = a narrow interface.
 
-| Rank | Edge | Refs / roots | Verdict |
-|---|---|---|---|
-| 1 | tcp → core | 23 / 9 | widest edge, but tcp is *the composing frontend* — by design |
-| 2 | nvme → core | 18 / 6 | the model edge: backend, queue, registry, subsystem + 2 consts — exactly the split's seam |
-| 3 | rdma → uring | 16 / 6 | verbs/CQ plumbing on the reactor; expected |
-| 4 | rdma → core, tcp → nvme | 15 / 6–7 | architectural |
-| 5 | rdma → nvme | 11 / 6 | capsule dispatch |
-| — | all others | ≤ 9 refs, ≤ 6 roots | narrow |
+| Edge | Refs / roots | Verdict |
+|------|--------------|---------|
+| tcp → core | 25 / 9 | widest; tcp is the composing frontend, by design |
+| nvme → core | 19 / 6 | the model seam |
+| rdma → uring | 16 / 6 | verbs/CQ plumbing on the reactor |
+| tcp → nvme | 15 / 6 | dispatch + codec |
+| rdma → core | 15 / 7 | slot engine + model |
+| rdma → nvme | 11 / 6 | capsule dispatch |
+| harness → core | 10 / 5 | model + permits |
+| all others | ≤ 9 / ≤ 7 | narrow |
 
-Notable *thin* edges: `harness → control` (5 refs, 2 roots: config
-types + `CtlState`), `control → backend` (1 root: `AnyBackend` for the
-backend factory), `nvme → cpus` (1 root: thread-identity snapshot at
-Connect). No edge imports more than 9 distinct roots, so no crate
-reaches inside another. **No suspicious coupling found.**
+Thin edges worth noting: `harness → control` (7 / 3), `control →
+backend` (1 / 1, `AnyBackend` for the factory), `nvme → cpus` (1 / 1,
+thread identity at Connect). No edge uses more than 9 roots, so no
+crate reaches deep into another. **No suspicious coupling.**
 
-## 3. Internal complexity ranking (most → least complex)
+## 3. Internal complexity (most → least)
 
-Composite of size, `unsafe` count, shared-state density
-(`Cell`/`RefCell`/`Rc`/`Arc`/atomics), async surface, branch count
-(`if`/`match`/`while`/`for`), and how concentrated the code is in
-single files.
+`src` only. unsafe = lines containing `unsafe`; state = `Cell` /
+`RefCell` / `Rc` / `Arc` / `Atomic` sites; branches = `if` / `match` /
+`while` / `for`; tests = LOC under the crate's `tests/`.
 
-| # | Crate | src LOC | unsafe | branches | state sites | Why it ranks here |
-|---|---|---|---|---|---|---|
-| 1 | `ioutgt-nvme-rdma` | 4560 | **66** | 268 | 68 | Largest by every measure; `target.rs` alone is 1584 LOC (even after one split round); verbs FFI unsafe + QP/CQ lifecycle + capsule state machine in one crate |
-| 2 | `ioutgt-uring` | 3280 | 47 | 179 | 55 | The most *dangerous* complexity: unsafe tied to kernel-visible op lifetimes (the cancellation-safety invariant); biggest API (78 pub fns); three ~750-LOC cores (ops/reactor/bufring) |
-| 3 | `ioutgt-core` | 2333 | 15 | 110 | **74** | Highest state density — the slot/pool/permit state machines; 11 generic bounds; files stay small (max 672) |
-| 4 | `ioutgt-nvme` | 2604 | **0** | 123 | 51 | Big but *broad, not deep*: protocol breadth (pdu 682, admin 393), lowest branch density (4.7/100 LOC), zero unsafe — the healthiest large crate |
-| 5 | `ioutgt-nvme-tcp` | 2125 | 14 | 121 | 35 | `recv.rs` (764) is a dense PDU/R2T/digest state machine; 3842 test LOC is a strength, not complexity |
-| 6 | `ioutgt-harness` | 1817 | 0 | 111 | 37 | Orchestration monolith: `lib.rs` 1013 LOC, thread/pool/teardown lifecycle + 11 generic bounds in one file |
-| 7 | `ioutgt-stream` | 1228 | 14 | 89 | 5 | ZC send lifecycle; compact and well-documented |
-| 8 | `ioutgt-cpus` | 922 | 6 | 73 | 0 | *Highest branch density* (7.9/100 LOC) — pure topology algorithms, but no async/state, so cognitively contained |
-| 9 | `ioutgt-backend` | 854 | 14 | 65 | 6 | O_DIRECT/statx unsafe; small |
-| 10 | `ioutgt-control` | 672 | 0 | 35 | 4 | Plain serde/tokio request handling — simplest |
+| # | Crate | LOC | unsafe | branches | state | tests | Why here |
+|---|-------|-----|--------|----------|-------|-------|----------|
+| 1 | `ioutgt-nvme-rdma` | 4570 | **66** | 269 | 68 | 0 | largest by every measure; `target.rs` 1584; verbs FFI + QP/CQ lifecycle + capsule state machine |
+| 2 | `ioutgt-uring` | 3364 | 47 | 183 | 55 | 1430 | most dangerous: unsafe tied to kernel-visible op lifetimes; biggest API (79 `pub fn`) |
+| 3 | `ioutgt-core` | 2556 | 15 | 114 | **78** | 0 | highest state density (slot/pool/permit state machines); files stay ≤ 683 |
+| 4 | `ioutgt-nvme` | 2852 | **0** | 135 | 55 | 391 | broad, not deep: protocol breadth, low branch density, no unsafe |
+| 5 | `ioutgt-nvme-tcp` | 2245 | 16 | 128 | 38 | 3817 | `recv.rs` (764) is a dense PDU/R2T/digest state machine |
+| 6 | `ioutgt-harness` | 1901 | 2 | 118 | 37 | 0 | orchestration: `lib.rs` 1094 (pool/thread/teardown lifecycle) |
+| 7 | `ioutgt-stream` | 1248 | 15 | 93 | 5 | 226 | ZC send lifecycle; compact |
+| 8 | `ioutgt-backend` | 1029 | 12 | 76 | 6 | 228 | O_DIRECT / statx / ioctl unsafe |
+| 9 | `ioutgt-control` | 962 | 0 | 41 | 4 | 0 | serde + tokio request handling |
+| 10 | `ioutgt-cpus` | 922 | 6 | 73 | 0 | 0 | highest branch density (7.9 / 100 LOC), but pure, no async or state |
 
-Largest files per top crate (complexity concentration):
-`rdma/target.rs` 1584, `rdma/cm.rs` 938, `harness/lib.rs` 1013,
-`uring/ops.rs` 797, `uring/reactor.rs` 764, `tcp/recv.rs` 764,
-`nvme/pdu.rs` 682, `core/pool.rs` 672.
+Largest files: `rdma/target.rs` 1584, `harness/lib.rs` 1094,
+`rdma/cm.rs` 938, `uring/ops.rs` 838, `harness/client.rs` 807,
+`uring/reactor.rs` 793, `tcp/recv.rs` 764, `core/pool.rs` 683,
+`nvme/pdu.rs` 682, `stream/lib.rs` 682.
 
 ## 4. Watch items
 
-- **`rdma/target.rs` (1584) and `harness/lib.rs` (1013)** are the two
-  remaining >1000-LOC files; both already survived one split round —
-  the next split candidates if they keep growing.
-- **`ioutgt-uring` ranks #2 with the highest-stakes unsafe** — its
-  `drop_stress.rs` gate is what makes that acceptable; keep it
-  mandatory for any op-lifecycle change.
-- **Test-coverage asymmetry**: tcp carries 3842 in-crate test LOC;
-  **rdma carries 0** (its coverage lives in the VM interop gates). The
-  most complex crate has the least in-tree testing — remember this when
-  touching it.
-- `harness/client.rs` (804 LOC in-process test client) ships inside the
-  prod lib; harmless (dead-code stripped) but it inflates the crate's
-  apparent size.
+- **`rdma/target.rs` (1584) and `harness/lib.rs` (1094)** are the only
+  files over 1000 LOC; split them next if they grow.
+- **`ioutgt-uring` holds the highest-stakes unsafe.** Its
+  `drop_stress.rs` gate makes that acceptable; keep it mandatory for any
+  op-lifecycle change.
+- **Test asymmetry**: tcp has 3817 test LOC under `tests/`; rdma has
+  none there (13 in-source `#[test]`s; real coverage is the VM interop
+  gates). The most complex crate has the least in-tree testing.
+- `harness/client.rs` (807) is the shared `ctl`/`list`/`stat` CLI
+  client of both binaries, not test code.
 
 ## Bottom line
 
-The dependency structure is genuinely clean — a strict DAG with narrow,
-intention-revealing edges that got *narrower* with the de-NVMe
-refactor. Complexity is concentrated exactly where the problem is
-hardest (RDMA verbs, io_uring op lifecycle), not leaked into
-infrastructure. The one structural asymmetry worth tracking is rdma's
-size-to-in-crate-test ratio.
+The dependency structure is clean: a strict DAG with narrow edges.
+Complexity sits where the problem is hard (RDMA verbs, io_uring op
+lifecycle), not in infrastructure. Track rdma's size versus its in-tree
+tests.
 
 ## Appendix: how the numbers were produced
 
@@ -99,13 +96,15 @@ size-to-in-crate-test ratio.
 # dep edges
 for c in crates/*/; do grep -oE '^ioutgt-[a-z-]+' $c/Cargo.toml; done
 
-# edge coupling (refs + distinct roots), for crate $c using dep $dep
-grep -rho "ioutgt_${dep}::[A-Za-z_:]*" $c/src | wc -l
-grep -rho "ioutgt_${dep}::[A-Za-z_]*"  $c/src | sort -u | wc -l
+# edge coupling for crate $c using dep $dep (dashes → underscores)
+grep -rho "ioutgt_${dep}::[A-Za-z_:]*" $c/src | wc -l            # refs
+grep -rho "ioutgt_${dep}::[A-Za-z_]*"  $c/src | sort -u | wc -l  # roots
 
 # per-crate metrics
-find $c/src -name '*.rs' | xargs cat | wc -l                        # LOC
-grep -rc "unsafe" $c/src --include='*.rs'                           # unsafe
-grep -rhoE "RefCell|Cell<|Rc<|Arc<|Atomic" $c/src | wc -l           # state sites
-grep -rhoE "\bif \b|\bmatch \b|\bwhile \b|\bfor \b" $c/src | wc -l  # branches
+find $c/src -name '*.rs' | xargs cat | wc -l                       # LOC
+grep -rh "unsafe" $c/src --include='*.rs' | wc -l                  # unsafe
+grep -rhoE "RefCell|Cell<|Rc<|Arc<|Atomic" $c/src | wc -l          # state
+grep -rhoE "\bif \b|\bmatch \b|\bwhile \b|\bfor \b" $c/src | wc -l # branches
+grep -rhE "pub (async )?fn" $c/src | wc -l                         # pub fns
+find $c/tests -name '*.rs' | xargs cat | wc -l                     # tests
 ```

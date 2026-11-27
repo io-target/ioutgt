@@ -1,165 +1,108 @@
 # Roadmap
 
-What exists today: a hardened, interop-verified NVMe/TCP target —
-discover/connect/IO against stock Linux hosts, R2T writes, digests,
-runtime namespace management with AENs, O_DIRECT file/bdev backend,
-ASAN-clean, failure-injection tested, 506K 4K IOPS on loopback with
-two IO threads. This file orders what comes next.
+Today ioutgt is an interop-verified NVMe/TCP and NVMe/RDMA target for
+stock Linux hosts. Current performance vs kernel nvmet is in the README
+tables. This file lists what comes next, by area. Status reflects
+commit `e12c64b`.
 
-## 1. Performance (continuation of M9; each step measured in isolation)
+## 1. Performance
 
-- **Multishot recv + provided buffer rings** (`IOU_PBUF_RING`,
-  `ENOBUFS` → single-shot fallback): removes the recv re-arm SQE and
-  the owned-buffer round trip per batch. The `RecvSource` seam in the
-  transport was designed for exactly this swap.
-- ~~Direct-to-slot payload recv~~ — **done** (2026-06-11): large H2C
-  tails land in the slot via one `MSG_WAITALL` raw recv; −44% target
-  cycles/IOP on 128 KiB writes, 4K flat; kept at threshold 16 KiB.
-  Numbers in `docs/perf-notes.md`. Reminder for the multishot item
-  above: the bypass is irreconcilable with provided buffers on one
-  connection (kernel picks the buffer) — landing multishot means a
-  per-connection strategy choice.
-- **Registered (fixed) slot buffers + `READ_FIXED`/`WRITE_FIXED`** for
-  the O_DIRECT backend: removes per-op page pinning; evaluate by
-  CPU-per-IOP on ext4, not loopback IOPS.
-- ~~`SEND_ZC` with notification-gated buffer reuse~~ — **landed
-  opt-in** (2026-06-12, `--send-zc`): `SENDMSG_ZC` over the gather
-  iovecs, double-buffered batches, payload tags release on the
-  notification CQE, recv path parks on tag exhaustion. **Still
-  open: real-NIC evaluation** — loopback falls back to copying
-  (REPORT_USAGE confirms: `zc_copied == zc_batches`) and the default
-  8 MiB `RLIMIT_MEMLOCK` forces copy fallbacks under load, so the flag
-  stays experimental until benched on hardware.
-- **`RECV_ZC` (zcrx)**: requires NIC header-data split + flow
-  steering; revisit when 100G hardware is on the bench.
-- ~~Per-queue stats counters surfaced through `GET_STATS`~~ — **done**
-  (2026-06-12): `Cell` counters snapshotted on the owning thread via a
-  mailbox round trip, rendered by `ioutgt stat` (`-i` for rates);
-  A/B-verified free.
-- Recv/send **budget tuning** (configurable, swept), optional second
-  **IOPOLL ring** per thread for disk ops, `OpEntry` slab/waker
-  micro-costs.
+Measure each step on its own (method: [`benchmark-plan.md`](benchmark-plan.md),
+notes: [`perf-notes.md`](perf-notes.md)).
 
-## 2. Benchmark vs kernel nvmet (deferred by request)
+| Item | Status |
+|------|--------|
+| Direct-to-slot H2C recv (`MSG_WAITALL` into the slot, ≥ 16 KiB) | done 2026-06-11: −44% target cycles/IOP on 128 KiB writes |
+| Provided-buffer recv ring + multishot recv (`--recv-buf-mb`) | done 2026-06-27 (5e4b22f, f71a665), opt-in. Exclusive with direct-to-slot recv on one connection |
+| Fixed buffers: pool arena registered, `READV_FIXED`/`WRITEV_FIXED` disk IO, fixed files | done 2026-06-26/27 (3c74d30, df3acb1, b4e8dd6, 3a5f1f0); RDMA arena 3639fa9 |
+| `SENDMSG_ZC` with notification-gated reuse (`--send-zc`) | done, opt-in. Real-NIC A/B in `perf-notes.md` (less DRAM per byte); stays default-off because loopback always copies and small IO pays for page pinning |
+| Per-queue / per-thread stats in `GET_STATS` | done 2026-06-12 |
+| `RECV_ZC` (zcrx) | open: needs NIC header-data split + flow steering |
+| Recv/send budget tuning; second IOPOLL ring per thread for disk ops; `OpEntry` slab/waker micro-costs | open |
 
-Everything needed is in place: `docs/benchmark-plan.md` (methodology),
-`bench`-ready loadgen, the VM harness, and
-`testing/capture-nvmet-fixtures.sh` shows the configfs setup that
-`bench/setup-nvmet.sh` will reuse. Needs root (nvmet configfs, loop
-devices, real NIC runs) and quiet-machine time. Deliverable:
-`docs/benchmark-report.md` with IOPS/BW/p99/CPU-per-IOP and
-flamegraphs for both targets, plus the loop-device validation of the
-bdev backend path.
+## 2. Benchmark vs kernel nvmet
 
-## 3. New transports (the framework bet)
+Done as real-wire A/B runs (README tables): `testing/run_fio_perf.sh`
+drives `testing/two_nic/realwire_{tcp,rdma,spdk}.sh`. Still open from
+the original plan: CPU-per-IOP, p99 latency and flamegraphs for both
+targets, and the 128 KiB / 70/30 mix workloads (see
+[`benchmark-plan.md`](benchmark-plan.md)).
 
-2026-06-12: the prerequisite transport-abstraction refactor landed
-(transport contract in architecture.md §5.1).
-NBD is next; NVMe/RDMA after.
+## 3. New transports
 
-The split that makes this tractable: `ioutgt-core` is the
-protocol-neutral queue engine (a dependency-free leaf); `ioutgt-nvme`
-is the NVMe crate — sans-IO codec modules plus the transport-independent
-model (dispatch/controllers) — layered on it. A transport supplies the
-six obligations of the transport contract (setup → install → recv path
-→ slot task body → send path → teardown) using its own `SlotArray<C>` +
-`SendList<W>` instantiation. NVMe/TCP's `connection.rs` (now
-`ioutgt-nvme-tcp`) is the template.
+The transport contract (architecture.md §5.1) and the shared
+`ioutgt-harness` make a transport a set of six pieces on its own
+`SlotArray<C>` + `SendList<W>`. `ioutgt-nvme-tcp` and
+`ioutgt-nvme-rdma` are the templates.
 
-- **NVMe/RDMA** (`ioutgt-rdma`): same fabrics/core unchanged; the
-  transport maps `SendWork::Response`/data to RDMA SEND/WRITE and
-  R2T-equivalents to RDMA READ. Queue-thread model survives intact
-  (one CQ per thread polled from the reactor — investigate io_uring
-  attached verbs vs libibverbs polling integration; the mailbox/park
-  design accommodates an extra fd-pollable CQ channel).
-- **NBD** (`ioutgt-nbd`): much simpler wire protocol; maps onto slots
-  with synthetic tags (NBD handles are 64-bit cookies — store the
-  cookie in the slot like the CID). Good second transport to prove
-  the abstraction because it is *not* NVMe-shaped.
-- **iSCSI** (`ioutgt-iscsi`): largest protocol surface (login,
-  task management, R2T-like data-out); slot model maps via ITT.
-  Last in line.
+| Transport | Status |
+|-----------|--------|
+| NVMe/RDMA (`ioutgt-nvme-rdma`) | done (M15–M17) |
+| NBD (`ioutgt-nbd`) | next. Simple wire protocol; the 64-bit cookie lives in the slot like the CID. A good test of the abstraction because it is not NVMe-shaped (mapping: architecture.md §5.1.1) |
+| iSCSI (`ioutgt-iscsi`) | last. Largest surface (login, task management, R2T-like Data-Out); slots map via ITT |
 
 ## 4. Protocol/robustness backlog
 
-- Gentler error responses where nvmet degrades per-command instead of
-  terminating: queue-depth overrun handling (DDGST mismatch →
-  `DATA_XFER_ERROR` per command is done).
-- **IO-queue teardown on controller removal**: admin keep-alive expiry
-  shuts down only the admin socket and drops the registry entry — the
-  controller's IO-queue sockets are never shut down, so an IO queue
-  wedged on a stalling host (recv pending forever) survives its own
-  controller's teardown. Found by adversarial review of the
-  direct-slot-recv merge; pre-existing (a buffered recv wedges
-  identically). Fix shape: controller removal shuts down its installed
-  IO-queue fds — the registry has the qid routing records but holds no
-  fd today, so teardown needs a shutdown handle per installed queue
-  (nvmet analog: `nvmet_ctrl_fatal_error` schedules all queues dead).
-- **Mailbox sends to a dead queue thread accumulate forever**: the
-  sender queues unconditionally, so if a queue thread exited (runtime
-  init failure), every NsChanged nudge or stats request leaks one
-  queued message (bytes per event; `ioutgt stat -i` makes it steady).
-  Found by review of the stats work; pre-existing class. Fix shape: a
-  closed flag on the mailbox set when the receiver drops.
-- RAE semantics on log pages; real SMART/error-log content; Get Log
-  Page offset support beyond discovery.
-- **Persistent discovery controllers**: discovery genctr maintenance
-  (bump on subsystem add/remove instead of the hardcoded 1), the
-  DISC_CHANGE AEN fired to connected discovery controllers on topology
-  changes (nvmet: `nvmet_port_disc_changed`), and OAES advertising
-  DISC_CHANGE instead of NS_ATTR on discovery controllers — the host
-  masks its AEC against OAES, so without the bit the notice is never
-  enabled (same trap as NS_ATTR on IO controllers). One coherent work
-  item; becomes load-bearing once runtime subsystem add or multi-port
-  lands.
-- **Wildcard-traddr fixup in discovery log entries**: a target bound to
-  `0.0.0.0` (the default `--listen`) advertises `0.0.0.0` verbatim as
-  traddr, which `nvme connect-all` would try to dial. nvmet substitutes
-  the connection's actual local address via the `disc_traddr` transport
-  callback (`nvmet_tcp_disc_port_addr`); ioutgt should do the same —
-  use the accepted socket's local address when the configured traddr is
-  a wildcard. The entry's hardcoded `adrfam = IPv4` should be derived
-  from the same address while at it.
-- Host ACLs (per-subsystem allowed-host lists) in config + control
-  API.
-- **Multiple ports**: one process currently serves one listen address
-  (`spawn_target()` binds a single listener; nvmet allows N ports with
-  subsystems linked into each). The model is already port-shaped —
-  `PortConfig` carries traddr/trsvcid plus its own subsystem map — so
-  the work is assembly and config: a `ports` array in the JSON schema
-  (each with listen address, digest policy, subsystem list), one accept
-  loop per port on the control thread routing into the *shared* queue
-  threads, per-port discovery log pages, and port identity in
-  `GET_STATS`. Queue threads and the registry need no changes;
-  controllers are already keyed by (subsystem, host), not by port.
-- TLS (kTLS or userspace) for NVMe/TCP secure channels.
-- ~~bdev discard/write-zeroes via `IORING_OP_URING_CMD`~~ — **done**
-  (2026-08-26): `ops::block_discard` (`BLOCK_URING_CMD_DISCARD`) for DSM
-  and the fallocate chain for Write Zeroes on bdevs, gated by
-  `testing/vmtest/ioutgt_bdev_discard.sh` (root-in-guest loop device:
-  allocated blocks drop, zeroed range reads back zero). NVMe
-  passthrough backend over uring-cmd to a host controller.
-- ~~bdev LBA size from the device instead of the fixed 512 B~~ — **done**
-  (2026-08-26): `FileBackend::open` probes `BLKSSZGET` (bdev, uncapped) /
-  `statx` DIO offset alignment else `st_blksize` (file, capped 4 KiB),
-  floored 512 B; the loop-device
-  guest test runs at `--sector-size 4096` and asserts the host sees 4 KiB
-  LBAs.
-- ~~`npwg`/`nows` hints for 512e drives~~ — **done** (2026-08-27):
-  `Backend::topology` (`BLKPBSZGET`/`BLKIOMIN`/`BLKIOOPT` + sysfs discard
-  granularity on bdevs) feeds NSFEAT/NAWUN/NPWG/NPDG/NOWS as
-  `nvmet_bdev_set_limits` does; `ioutgt_bdev_topology.sh` (scsi_debug 512e
-  stand-in) asserts the host's queue limits equal the backing disk's.
-- Metadata/PI formats, Write Protect, reservations — driven by
-  demand.
+Done:
+
+- Queue-depth overrun: no longer a termination. TCP parks the recv loop
+  until a tag frees (4a652e5, `handle_capsule_cmd`); RDMA parks up to
+  the slot count more commands; beyond that (host exceeded the
+  negotiated depth) the queue fails. DDGST mismatch → per-command
+  `DATA_XFER_ERROR`.
+- Host ACLs (`allow_any_host` + `allowed_hosts` from the config file,
+  enforced at Connect; f4793da).
+- Several ports from one config file: one process per port (453b4e2).
+- bdev discard / Write Zeroes via `IORING_OP_URING_CMD` and fallocate
+  (`testing/vmtest/ioutgt_bdev_discard.sh`).
+- bdev LBA size from the device (`BLKSSZGET` / `STATX_DIOALIGN` /
+  `st_blksize`, floor 512 B).
+- `npwg`/`nows` and other topology hints from the device
+  (`Backend::topology`; `testing/vmtest/ioutgt_bdev_topology.sh`).
+
+Open:
+
+- **IO-queue teardown on controller removal.** Keep-alive expiry shuts
+  down only the admin socket and drops the registry entry. The
+  controller's IO-queue sockets stay open, so an IO queue wedged on a
+  stalled host outlives its controller. Fix: the registry keeps a
+  shutdown handle per installed queue and controller removal uses it
+  (nvmet: `nvmet_ctrl_fatal_error`).
+- **Mailbox sends to a dead queue thread pile up.** The sender queues
+  unconditionally; if a queue thread exited, every NsChanged nudge or
+  stats request leaks one message. Fix: a closed flag set when the
+  receiver drops.
+- RAE semantics on log pages; real SMART / error-log content; Get Log
+  Page offset beyond discovery.
+- **Persistent discovery controllers**: bump genctr on subsystem
+  add/remove (today fixed at 1), fire DISC_CHANGE AEN to connected
+  discovery controllers (nvmet: `nvmet_port_disc_changed`), and set
+  OAES.DISC_CHANGE on discovery controllers (the host masks AEC against
+  OAES). One work item; matters once runtime subsystem add lands.
+- **Wildcard traddr in discovery log entries**: bound to `0.0.0.0` (the
+  default `--listen`), the target advertises `0.0.0.0`, which
+  `nvme connect-all` would dial. nvmet substitutes the connection's
+  local address (`nvmet_tcp_disc_port_addr`); do the same, and derive
+  `adrfam` (hardcoded IPv4) from that address.
+- Host ACL changes through the control API (today config file only).
+- Multiple ports in **one** process; today each port is its own
+  process. The model is already port-shaped (`PortConfig` has its own
+  address and subsystem map), so the work is: one accept loop per port
+  on the control thread routing into the *shared* queue threads,
+  per-port discovery log pages, and port identity in `GET_STATS`. Queue
+  threads and the registry need no change: controllers are keyed by
+  (subsystem, host), not by port.
+- TLS (kTLS or userspace) for NVMe/TCP.
+- NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
+  uring_cmd IO backend is the interesting slice.
+- Metadata/PI formats, Write Protect, reservations: on demand.
 
 ## 5. Operational
 
-- ~~Per-queue/throughput counters in `GET_STATS`~~ — **done**
-  (2026-06-12, see §1); an optional Prometheus text endpoint on the
-  control socket would build on the same per-thread JSON.
-- Graceful shutdown command (drain + SHST_COMPLETE on all
-  controllers) instead of process kill.
-- Packaging: systemd unit, config reload via control socket.
-- libFuzzer targets built on the existing seeded-fuzz drivers; CI
-  recipe (fmt, clippy, test, ASAN job, VM suite as a manual gate).
+| Item | Status |
+|------|--------|
+| CI (fmt, clippy, MSRV, workspace tests) | done: `.github/workflows/ci.yml` (a6754c0) |
+| Prometheus text endpoint on the control socket (reuse the per-thread stats JSON) | open |
+| Graceful shutdown command (drain + SHST_COMPLETE on all controllers) | open |
+| Packaging: systemd unit; config reload via control socket | open |
+| libFuzzer targets from the seeded fuzz drivers; ASAN job; VM suite as a manual CI gate | open |
