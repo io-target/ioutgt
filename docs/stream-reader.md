@@ -1,376 +1,286 @@
-# StreamReader — the recv byte-source for stream transports
+# StreamReader: the recv byte source for stream transports
 
-> The type is named **`StreamReader`** and lives in the `ioutgt-stream`
-> crate (`crates/ioutgt-stream/src/reader.rs`), beside its send-path
-> sibling [`StreamSender`](stream-sender.md). NVMe/TCP is its first user;
-> NBD is the planned second.
+`StreamReader` (`crates/ioutgt-stream/src/reader.rs`) is the byte
+plumbing of a stream transport's recv path. It holds the socket fd,
+issues the recv ops, and hands the transport a window of received
+bytes. For large payloads it can receive straight into caller memory.
 
-`StreamReader` is the **recv path's byte plumbing**: it owns the socket
-fd and a single scratch buffer, issues the `recv` ops, and pulls large
-payloads straight into a destination buffer with the kernel's
-`MSG_WAITALL` short-read loop. It is **protocol-neutral and slot-blind**:
-it deals in raw byte windows and a caller-supplied destination pointer
-only. Everything NVMe-specific — framing PDUs, decoding headers,
-verifying digests, R2T reassembly — stays in the transport, decoding out
-of the reader's window.
-
-This document goes top to bottom: why recv abstracts *differently* from
-send → where it sits → the data structure → the two mechanics → the
-digest seam → safety and cancellation → how NVMe/TCP wires it up →
-invariants → the asymmetry with `StreamSender`.
+It knows no protocol and no slots. It deals only in byte windows and
+caller-supplied iovecs. Framing, header decode, digests, R2T
+reassembly, and dispatch stay in the transport. NVMe/TCP is the only
+user today. The send side is [`StreamSender`](stream-sender.md).
 
 ---
 
-## 1. Motivation: why recv is not the mirror of send
+## 1. Why it is an object, not a closure
 
-The naive recv path mixes two concerns in one loop:
+Send is **push**: drain work, stage, ship. The harness drives the loop
+and calls a staging closure.
+
+Recv is **pull**: read bytes, decode a header, then branch (payload,
+digest, R2T, wait for a free tag). Those branches are protocol
+decisions, so the transport must drive the loop. The shared part is
+therefore a byte source that the transport pulls from.
+
+```text
+  socket --> StreamReader --> window (&[u8]) --> RecvPhase machine
+             . fill/consume                      [ioutgt-nvme-tcp]
+             . read_direct_vectored <-- iovecs --  PduDecoder, digests,
+               (large tail into slot segments)     R2T, dispatch
+```
+
+The reader uses only `ioutgt-uring` (`ops::recv`, `ops::recvmsg_raw`,
+`ops::recv_multi`, `BufRing`). It uses nothing from `ioutgt-core`.
+
+---
+
+## 2. Two backing modes
+
+```rust
+pub struct StreamReader { fd: i32, mode: Mode }
+enum Mode { Classic(ClassicMode), Ring(RingMode) }
+```
+
+| | Classic | Ring |
+|---|---|---|
+| Constructor | `StreamReader::new(fd, cap)` | `StreamReader::new_ring(fd, ring)` |
+| Buffer | One scratch `Box<[u8]>` of `cap` bytes | The connection's own `BufRing` (2 sub-buffers) |
+| Recv op | One `ops::recv` per refill | One multishot `ops::recv_multi`, re-armed when it ends |
+| Large-tail direct path | `read_direct_vectored` | Not allowed |
+| Zero-copy write payload | Direct tail only | Payload retained in place in the ring |
+| Used when | Default; always on the admin queue | `--recv-buf-mb > 0` and `BufRing::for_connection` succeeds |
+
+Shared API:
+
+| Method | Does |
+|---|---|
+| `fill()` | Return the unconsumed window; recv first if it is empty. Empty slice = orderly EOF |
+| `fill_with_bid()` | Same, plus the ring sub-buffer id (`Some` in ring mode, `None` in classic) |
+| `consume(n)` | Mark `n` bytes of the window as processed |
+| `is_ring()`, `ring()` | Mode query; the ring handle in ring mode |
+| `read_direct_vectored(iovs)` | `unsafe`; classic only (3.2) |
+
+The reader never closes `fd`. The connection's `OwnedFd` is the only
+owner and drops last, so in-flight ops are orphaned safely.
+
+---
+
+## 3. Classic mode
+
+### 3.1 `fill` / `consume`
+
+```rust
+struct ClassicMode {
+    buf: Option<Box<[u8]>>, // None only during the recv await
+    filled: usize,          // valid bytes after the last recv
+    pos: usize,             // consumed prefix
+}
+```
+
+```text
+  buf: [ consumed | window ............ | unused ......... ]
+       0          pos                   filled             cap
+
+  fill():  if pos == filled:
+               take buf -> ops::recv(fd, buf).await -> put buf back
+               pos = 0; filled = n         (n == 0 -> empty = EOF)
+           return buf[pos..filled]
+  consume(k): pos += k      (next fill returns the rest, no syscall)
+```
+
+`buf` is an `Option` because `ops::recv` is an owned-buffer op: the
+buffer moves into the op and comes back on completion. A header or
+payload split across two recvs is handled by the transport's own state.
+The reader just returns the next window.
+
+### 3.2 `read_direct_vectored`: large tail into the slot
+
+When a large payload tail has not arrived yet, copying it through the
+scratch buffer costs an extra copy. Instead the transport passes
+iovecs that point at the slot's data segments:
+
+```rust
+pub async unsafe fn read_direct_vectored(
+    &mut self,
+    iovs: &mut [libc::iovec],
+) -> io::Result<u32>   // bytes received; short only on EOF
+```
+
+```text
+  precondition: classic mode, window empty (debug_assert)
+  total = sum(iov_len); done = 0; idx = 0
+  while done < total:
+      msghdr over iovs[idx..]
+      n = recvmsg_raw(fd, msghdr) [MSG_WAITALL] .await?
+      if n == 0: break                 <- EOF mid-payload
+      done += n
+      advance iovs/idx past n bytes    <- resume point
+  return done
+```
+
+One scatter `recvmsg` fills all segments, contiguous or scattered.
+`MSG_WAITALL` makes one completion the normal case. The loop only
+resumes a short (non-zero) return at the right place, and reports EOF
+as a short total. `iovs` is left advanced past the received bytes.
+
+The reader computes no digest. The caller does the CRC after the
+segments are full (§5, `recv_tail_direct`).
+
+### 3.3 Safety and cancellation
+
+| Who | Guarantees |
+|---|---|
+| `read_direct_vectored` | Awaits each op inline, so no recv is in flight after it returns. If the whole future is dropped mid-await, the reactor's orphan protocol keeps the op's slab entry until the terminal CQE |
+| Caller (`# Safety`) | Every iovec buffer is valid and exclusively borrowed for writes until the future resolves. In NVMe/TCP: slot memory, slot state `Receiving`, queue kept alive by the recv task's `Rc` |
+
+The reader keeps no op across calls, so it has no `Drop` tripwire
+(unlike `StreamSender`, which keeps ZC notifs between turns).
+
+---
+
+## 4. Ring mode
+
+### 4.1 The ring (`ioutgt-uring/src/bufring.rs`)
+
+`BufRing::for_connection(ring_bytes)` builds a provided-buffer ring for
+**one** connection. A shared ring is unsafe: a recv CQE gives only
+`(bid, len)`, and the running per-buffer offset is tracked in
+userspace, so two readers would mix their bytes.
+
+| Property | Value |
+|---|---|
+| Sub-buffers | Exactly 2 (`NBUFS`), each `ring_bytes / 2` rounded down to a page, at least one page |
+| Mode | Incremental (`IOU_PBUF_RING_INC`): one buffer takes many CQEs at a rising offset while `F_BUF_MORE` is set |
+| Fixed buffers | Each sub-buffer is registered, so the backend can `WRITE_FIXED` from it. `for_connection` returns `None` (classic fallback) if registration fails |
+| `bgid` | From a thread-local pool (64 ids); freed on drop |
+| Size flag | `--recv-buf-mb` per connection; default 0 = off |
+
+Buffer bookkeeping:
+
+| Call | Effect |
+|---|---|
+| `recv_off(bid)` / `recv_advance(bid, len)` | Where the next chunk of `bid` starts |
+| `recv_done(bid)` | Reader is done with `bid`. Re-provide now if no borrows, else mark `awaiting` |
+| `borrow(bid)` / `release(bid)` | A retained write holds `bid`. The last `release` re-provides if `awaiting` |
+| `provide_gen()` / `wait_for_provide(since)` | Park the reader until a buffer comes back |
+
+### 4.2 `fill` in ring mode
+
+```text
+  cur chunk has unconsumed bytes?  -> return them (same bid)
+  cur chunk fully consumed:
+      if !buf_more: ring.recv_done(bid)
+      cur = None
+  loop:
+      no armed op?  armed_gen = provide_gen(); op = recv_multi(fd, bgid)
+      match op.next().await:
+        Some(Ok(chunk)):
+            if !chunk.more: op = None        (re-arm next time)
+            off = recv_off(bid); if buf_more: recv_advance(bid, len)
+            cur = chunk; return buf(bid)[off .. off+len]
+        Some(Err(ENOBUFS)):                  (both buffers out)
+            op = None; wait_for_provide(armed_gen).await
+        Some(Err(e)): return Err(e)
+        None: return EOF
+```
+
+`armed_gen` is taken when the op is armed, not when it parks. The
+kernel can fill both buffers and queue `ENOBUFS` before userspace
+drains the earlier CQEs and re-provides those buffers. Comparing with
+the arm-time generation sees those re-provides and re-arms at once,
+instead of parking forever.
+
+Parking on `ENOBUFS`, instead of re-arming at once, avoids a busy loop
+that would starve the slot tasks whose writes give buffers back.
+
+### 4.3 Zero-copy write payload (transport side)
+
+In ring mode, NVMe/TCP tries to keep a write payload where the kernel
+put it (`try_retain_payload` in `recv.rs`):
+
+| Condition | Result |
+|---|---|
+| In-capsule data, or one H2CData PDU with `offset == 0` and `length ==` the full transfer, AND the whole payload fits in the current sub-buffer from the payload start | `ring.borrow(bid)`; the slot gets `SlotData::ring(..)` pointing into the ring. `DataPhase.retained = true`: no copy, only CRC |
+| Otherwise | Normal path: copy from the window into the slot's leased buffer |
+
+The borrow is released when the slot's data drops at `release_tag`
+(through the `RingProvider` handle, so `ioutgt-core` does not depend on
+`ioutgt-uring`).
+
+---
+
+## 5. NVMe/TCP wiring (`crates/ioutgt-nvme-tcp/src/recv.rs`)
+
+`drive_recv` builds one reader per connection:
+
+```text
+  recv_buf_bytes > 0 (never on qid 0)
+     && BufRing::for_connection(..) is Some  -> new_ring(fd, ring)
+  else                                       -> new(fd, 64 KiB)
+```
+
+64 KiB matches the kernel's maximum GRO/loopback burst, so one recv
+takes a whole coalesced burst (about 15 x 4 KiB write capsules).
 
 ```text
   loop:
-      recv(socket, buf)                 ← byte plumbing
-      decode header out of buf          ← protocol
-      copy payload buf → slot, CRC      ← byte plumbing + protocol
-      if large tail: recv straight into slot (MSG_WAITALL)  ← byte plumbing
-      dispatch                          ← protocol
+    (window, bid) = reader.fill_with_bid().await?
+    if window empty: return Ok          (orderly EOF)
+    step RecvPhase over the whole window:
+        Header -> feed_header (PduDecoder, handle_pdu)
+        Data   -> DataPhase::advance  (copy unless retained; CRC if ddgst)
+        Ddgst  -> DdgstPhase::advance (verify 4 bytes)
+    reader.consume(window.len())
+    if phase is Data, kind is H2C, classic mode,
+       and data.remaining >= H2C_DIRECT_MIN (16 KiB):
+        phase = recv_tail_direct(..).await?
 ```
 
-The byte-plumbing half is identical for any stream transport: own a
-scratch buffer, issue `recv`, hand out a window, and — for a large
-payload that would otherwise bounce through the scratch buffer twice —
-receive it straight into the destination. That last path is the
-**bug-prone** part: a raw pointer into a caller's buffer, a best-effort
-`MSG_WAITALL` that can return short, and a cancellation/orphan-safety
-contract across an `await`. It is the recv counterpart to the send
-harness's zero-copy machinery, and the strongest reason to factor it out
-once.
+`recv_tail_direct`:
 
-### Why the seam is an *object*, not a closure
+1. Split the slot range `[dest, dest + remaining)` into sub-segments
+   (`fill_subsegs`, at most `MAX_SEGS`). End the `RefCell` borrow
+   before any await.
+2. Build one iovec per sub-segment; call `read_direct_vectored`.
+3. Short total -> `RecvEnd::Closed` (orderly close mid-payload).
+4. If the data digest is on, fold each sub-segment into the CRC in
+   order, then go to the `Ddgst` phase. Else finish the payload and go
+   to `Header`.
 
-`StreamSender` reduces its whole protocol surface to a one-line staging
-closure because the send path is **push-based**: drain work → stage →
-ship → release. Each work item is independent; the harness drives the
-loop and calls back for staging.
-
-Recv is **pull-based**: read bytes → decode a header → *branch* into
-payload / digest / dispatch, where the branches are themselves protocol
-decisions (PDU type, HDGST/DDGST, R2T solicitation, ZC `await_tag`
-backpressure). That control flow cannot be a callback the harness
-drives — it *is* the transport. So the reusable seam is the inverse
-shape: a **byte-source the transport pulls from**, not a driver that
-calls the transport.
-
-A direct consequence: unlike `StreamSender` — which is generic over the
-slot context `C` and work type `W` and writes into `SlotArray<C>` —
-`StreamReader` touches **no slots and no protocol types at all**. It does
-not even depend on `ioutgt-core`. It is the smaller, simpler half.
+With the data digest off, no CRC work happens on any path.
 
 ---
 
-## 2. Where it sits
+## 6. Invariants
 
-`ioutgt-stream` bridges the two opposite leaves; the reader uses only the
-io_uring leaf:
-
-```text
-        ioutgt-nvme-tcp        ← transport: PDU phase machine pulls bytes
-              │  uses              from the reader, decodes, dispatches
-              ▼
-        ┌───────────────┐
-        │ ioutgt-stream │      ← StreamReader: fd + scratch buffer +
-        │  StreamReader │        recv ops + direct-into-dst MSG_WAITALL
-        └───────────────┘
-              │  uses
-              ▼
-        ioutgt-uring          ← ops::recv (owned buffer)
-        · BufOp                  ops::recv_raw_waitall (raw ptr, MSG_WAITALL)
-        · RawOp                  the reactor
-
-  (note: no edge to ioutgt-core — the reader has no slot knowledge,
-   unlike StreamSender, which borrows SlotArray<C>/SendList<W>.)
-```
-
-### The reader vs the phase machine
-
-The transport owns the framing; the reader owns the bytes. The boundary
-is exactly the window:
-
-```text
-   socket ──► StreamReader ──► byte window ──► RecvPhase machine [nvme-tcp]
-              · fill/consume      (a &[u8])     · PduDecoder (headers)
-              · read_direct  ◄─── dst ptr ──────· digests, R2T, dispatch
-                (large tail straight into a slot buffer)
-```
-
-`fill` hands the phase machine a window to decode headers and small
-payloads out of; for a large payload tail the phase machine hands the
-reader a destination pointer and lets `read_direct` fill it. The reader
-never learns what those bytes mean.
+1. **No steady-state allocation.** Classic: the scratch buffer is
+   allocated once in `new()`. Ring: the ring is allocated once per
+   connection. `read_direct_vectored` builds its `msghdr` on the
+   stack.
+2. **No locks, no atomics** on our side (the ring tail is a release
+   store shared with the kernel).
+3. **One outstanding recv.** Classic `fill` recvs only when the window
+   is empty. The direct tail runs only after the window is drained, and
+   it is the next bytes on the stream, so nothing is reordered. Ring
+   mode has one multishot op, and the direct path is off.
+4. **Protocol-blind and slot-blind.** Byte windows and caller iovecs
+   only.
+5. **The reader never closes `fd`.**
+6. **Cancellation safety** comes from the reactor's orphan protocol,
+   not from reader state.
+7. **A ring buffer is never re-provided while borrowed** (checked by a
+   `debug_assert` in `kernel_provide`).
 
 ---
 
-## 3. The data structure
+## 7. StreamReader vs StreamSender
 
-The whole reader is an fd, one scratch buffer, and a consumed-prefix
-cursor:
-
-```rust
-pub struct StreamReader {
-    fd: i32,
-    buf: Option<Box<[u8]>>, // scratch; None only across the recv await in fill()
-    filled: usize,          // bytes valid after the last recv
-    pos: usize,             // consumed prefix; live window = buf[pos..filled]
-}
-```
-
-The window model:
-
-```text
-  buf:  [ ──────── filled ──────── ........ cap ........ ]
-         ▲         ▲
-         pos       filled
-         └ window ─┘   = buf[pos..filled], the unconsumed bytes
-```
-
-- `fill()` refills only when the window is empty (`pos == filled`); it
-  takes the buffer (the `recv` op owns it), issues one `recv`, restores
-  it, and resets the cursor to `0..n`.
-- `consume(n)` advances `pos`; the next `fill()` returns the shrunk
-  window without a syscall until it is fully drained.
-
-`buf` is `Option` because `ops::recv` is an *owned-buffer* op: per the
-reactor's buffer-ownership rule, the buffer moves into the op and is
-handed back on completion. It is `None` only for the duration of that
-one `await`.
-
----
-
-## 4. The two mechanics
-
-### 4.1 `fill` / `consume` — the windowed path
-
-```rust
-pub async fn fill(&mut self) -> io::Result<&[u8]>; // recv if empty; &[] = EOF
-pub fn consume(&mut self, n: usize);               // advance past processed bytes
-```
-
-```text
-  fill() ──► pos == filled ?
-              ├─ yes → take buf ─ ops::recv ─ restore buf ─ pos=0, filled=n
-              │         (n == 0 → window is empty → caller sees EOF)
-              └─ no  → (window already has bytes)
-            return buf[pos..filled]
-
-  consume(k) ──► pos += k    (next fill returns buf[pos..filled], no recv)
-```
-
-The transport decodes one or more headers (and in-capsule / small
-payloads) out of the window, calling `consume` for what it processed.
-A header or payload that straddles two recvs is handled by the
-transport's own resumable state — the reader just keeps returning the
-next window.
-
-### 4.2 `read_direct` — the large-payload tail, straight into a slot
-
-When a payload tail is large enough that bouncing it through the scratch
-buffer would cost a second copy, the transport hands the reader a
-destination pointer and lets the kernel write there directly:
-
-```rust
-/// # Safety: dst valid & unaliased for `len` writes, outlives the await (§6).
-pub async unsafe fn read_direct(
-    &mut self,
-    dst: *mut u8,
-    len: u32,
-    mut on_chunk: impl FnMut(&[u8]),   // the digest seam (§5)
-) -> io::Result<u32>;                  // bytes received; < len ⇒ mid-payload EOF
-```
-
-```text
-  read_direct(dst, len, on_chunk)   [precondition: window empty]
-     done = 0
-     while done < len:
-         n = recv_raw_waitall(fd, dst + done, len - done).await   ← MSG_WAITALL
-         if n == 0: break                       ← orderly close mid-payload
-         on_chunk(dst[done .. done+n])          ← per-completion callback
-         done += n
-     return done
-```
-
-`MSG_WAITALL` asks the kernel to hold the op until `len` bytes arrive, so
-the common case is **one** completion for the whole tail; the loop exists
-only to resume a short-but-nonzero return *in place* at the advanced
-offset, and to surface a genuine EOF (`n == 0`) as a short total the
-caller maps to a clean close.
-
-The precondition — the windowed buffer must be empty — holds because the
-transport only takes the direct path after it has drained the current
-window; a `debug_assert!(pos == filled)` documents it.
-
----
-
-## 5. The digest seam
-
-The reader copies/receives the bytes; the transport owns any checksum
-over them. The `on_chunk: impl FnMut(&[u8])` closure bridges the two
-without the reader knowing what a digest is:
-
-- It is **monomorphized**, so a transport with no digest passes
-  `|_| {}` and the optimizer deletes it entirely — zero cost.
-- It fires **once per `recv` completion** over the bytes just written.
-  Because a running CRC is **associative over consecutive byte runs**
-  (`update(a); update(b) == update(a ++ b)`), the finalized value is
-  identical whether the tail arrived in one completion or several — so
-  this reproduces a single warm-cache pass in the common case and stays
-  correct under a short read.
-
-NVMe/TCP uses this to fold the DDGST CRC32C into the direct path: the
-`data_digest`-on arm passes `|c| crc.update(c)`, the off arm passes the
-no-op — so **no CRC work happens at all when data digests are
-disabled**, matching the pre-extraction behavior exactly.
-
----
-
-## 6. Safety and cancellation
-
-`read_direct` issues a `recv` straight into a *caller's* buffer across a
-crate boundary. The raw-pointer safety argument splits cleanly in two:
-
-```text
-  ┌─ owned by read_direct (it controls the await) ───────────────────┐
-  │ The op is awaited INLINE, so the recv is never still in flight    │
-  │ once read_direct returns. If the whole future is dropped mid-     │
-  │ await, the reactor's orphan protocol holds the slab entry until   │
-  │ the terminal CQE — so the kernel write target stays alive that    │
-  │ long regardless of the drop.                                      │
-  └───────────────────────────────────────────────────────────────────┘
-  ┌─ owned by the nvme-tcp call site (it knows what dst is) ──────────┐
-  │ dst..dst+len is slot-buffer memory (bounds-checked by the slicing │
-  │ that produced the pointer); the slot's state is Receiving, so dst │
-  │ is UNALIASED — nothing else reads or writes it; and the queue     │
-  │ outlives the await via the recv task's Rc (teardown drains/leaks  │
-  │ before freeing).                                                  │
-  └───────────────────────────────────────────────────────────────────┘
-
-`read_direct`'s `# Safety` therefore requires the caller to supply a
-`dst` that is **valid and unaliased for `len` writes** for the duration
-of the await; the left box is what the reader guarantees in return.
-```
-
-**Why no `Drop` tripwire** (unlike `StreamSender`): the sender holds ZC
-notification handles *across* turns, so a drop with notifications
-outstanding is a real use-after-free risk it must `debug_assert` against.
-`StreamReader` holds no cross-await op handle — `read_direct` awaits its
-op inline and returns before yielding, so there is never an in-flight
-reader op while the reader sits idle between calls. The only
-drop-during-await case is already covered by the reactor's orphan
-protocol, which is the reactor's invariant, not the reader's. There is
-nothing for a tripwire to assert.
-
-The reader also **never closes `fd`**: it stores a raw `i32`, and the
-connection's `OwnedFd` stays the sole owner, so the teardown contract
-(the fd drops last, orphaning any in-flight op) is unchanged.
-
----
-
-## 7. How NVMe/TCP wires it up
-
-`drive_recv` (`crates/ioutgt-nvme-tcp/src/recv.rs`) constructs one
-reader per connection and drives the `RecvPhase` machine out of its
-window:
-
-```rust
-let mut reader = StreamReader::new(fd, 64 * 1024);
-loop {
-    let window = reader.fill().await?;
-    if window.is_empty() { return Ok(()); }   // orderly EOF
-    let window_len = window.len();
-    let mut slice = window;
-    while !slice.is_empty() {                  // step Header / Data / Ddgst
-        // feed_header / DataPhase::advance / DdgstPhase::advance,
-        // each consuming a prefix of `slice`
-    }
-    reader.consume(window_len);                // window fully decoded
-
-    // large H2C write tail still to come → straight into the slot
-    if let &RecvPhase::Data(data) = &phase
-        && matches!(data.kind, PayloadKind::H2c { .. })
-        && data.remaining >= H2C_DIRECT_MIN
-    {
-        phase = recv_tail_direct(queue, &mut reader, data).await?;
-    }
-}
-```
-
-`recv_tail_direct` computes the destination pointer into the slot and
-calls `read_direct`, choosing the digest closure by `data.ddgst`:
-
-```rust
-let ptr = /* &mut slot.data()[dest .. dest + remaining]; borrow dropped before await */;
-// SAFETY: see §6 — slot memory, Receiving, queue outlives the await.
-let n = unsafe {
-    if data.ddgst {
-        reader.read_direct(ptr, data.remaining, |c| data.crc.update(c)).await?
-    } else {
-        reader.read_direct(ptr, data.remaining, |_| {}).await?
-    }
-};
-if n < data.remaining { return Err(RecvEnd::Closed); } // close mid-payload
-// ddgst → Ddgst phase (verify the 4 trailing bytes); else finish → Header
-```
-
-**That is the full extent of the reader's involvement.** The phase
-machine, `PduDecoder`, digest construction, R2T reassembly, and dispatch
-all stay in nvme-tcp. NBD reuses the same reader unchanged: a 28-byte
-request header via `fill`/`consume`, and the write payload via
-`read_direct` with a `|_| {}` callback.
-
----
-
-## 8. Invariants
-
-1. **Zero steady-state allocation.** The scratch buffer is allocated once
-   in `new()`; `fill` and `read_direct` allocate nothing per call.
-2. **No locks, no atomics.** Single thread; a plain cursor over one
-   buffer.
-3. **One outstanding recv, ever.** `fill` issues a recv only when the
-   window is empty; `read_direct` is entered only after the window has
-   drained and re-arms nothing until the tail lands. The direct tail is
-   by definition the next bytes on the stream, so nothing is reordered.
-4. **Slot-blind and protocol-blind.** The reader deals in byte windows
-   and a caller pointer; it has no `SlotArray`, no PDU types, and no
-   `ioutgt-core` dependency.
-5. **The reader never closes `fd`.** The connection's `OwnedFd` is the
-   sole owner; teardown is unchanged.
-6. **Cancellation safety** rests on the reactor's orphan protocol (§6),
-   not on reader-held state — hence no `Drop` tripwire.
-
----
-
-## 9. `StreamReader` vs `StreamSender`
-
-The two halves of a stream transport, deliberately asymmetric:
-
-| | `StreamSender` (send) | `StreamReader` (recv) |
+| | `StreamSender` | `StreamReader` |
 |---|---|---|
-| Direction | push: drain work → ship | pull: read → decode → branch |
-| Protocol seam | a staging **closure** the harness drives | a byte-source **object** the transport drives |
-| Slot knowledge | generic over `C`/`W`; writes `SlotArray<C>` | none — byte windows + caller ptr |
-| Depends on | `ioutgt-core` + `ioutgt-uring` | `ioutgt-uring` only |
-| Hard part | ZC notification lifetime, double-buffer, anti-deadlock drain | raw-ptr `MSG_WAITALL` recv into a slot, cancellation safety |
-| Cross-await op state | yes (ZC notifs) → `Drop` tripwire | none → no tripwire |
-| Digest seam | (n/a — payload referenced in place) | `on_chunk` closure, monomorphized no-op when off |
-
-They share the same crate, the same single-threaded no-lock discipline,
-and the same goal: factor the transport-agnostic IO machinery out of
-NVMe/TCP so NBD and NVMe/RDMA reuse it.
-
----
-
-## In one sentence
-
-`StreamReader` is a slot-blind, protocol-blind byte-source that owns the
-recv scratch buffer and the `recv` ops, hands the transport a window to
-frame headers out of (`fill`/`consume`), and receives large payloads
-straight into a caller's slot buffer with a `MSG_WAITALL` short-read loop
-(`read_direct`) — the recv counterpart to `StreamSender`, with all
-protocol and slot specifics left to the transport.
+| Direction | push: drain work, ship | pull: read, decode, branch |
+| Protocol seam | staging closure the harness calls | byte source the transport calls |
+| Slot knowledge | generic `C`/`W`; calls `release_tag` | none |
+| Uses | `ioutgt-core` + `ioutgt-uring` | `ioutgt-uring` only |
+| Hard part | ZC notif lifetime, double buffer, anti-deadlock | raw-pointer `MSG_WAITALL` recv; ring offsets and `ENOBUFS` park |
+| State held across awaits | ZC notifs -> `Drop` tripwire | none -> no tripwire |
+| Digest | computed while staging, over slot segments | computed by the transport |

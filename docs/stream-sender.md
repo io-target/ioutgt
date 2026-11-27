@@ -1,760 +1,516 @@
-# StreamSender — the gather-send harness for stream transports
+# StreamSender: the gather-send harness for stream transports
 
-> You may have heard it called `SenderStream`; the type is named
-> **`StreamSender`** and lives in the `ioutgt-stream` crate
-> (`crates/ioutgt-stream/src/lib.rs`). NVMe/TCP is its first user; NBD
-> is the planned second.
+`StreamSender` (`crates/ioutgt-stream/src/lib.rs`) is the send path of
+a stream transport. It takes completed work from a queue, packs many
+items into one vectored send, and ships it. In zero-copy (ZC) mode it
+also holds back slot reuse until the kernel drops its page references.
 
-`StreamSender` is the **send path** of a stream transport: it drains a
-queue of completed work, packs each item onto the wire as one vectored
-`sendmsg`, and — under zero-copy mode — keeps the kernel's page
-references straight so slot memory is never reused too early. It is
-**protocol-neutral**: everything NVMe-specific is supplied by the
-transport as a one-line staging closure.
-
-This document goes top to bottom: motivation → where it sits → the data
-structures → the send loop → staging → shipping → the zero-copy
-lifecycle → teardown → invariants → how NVMe/TCP wires it up.
+It knows nothing about NVMe. The transport gives it one closure that
+stages one work item. NVMe/TCP is the only user today. NBD is planned.
+The recv side is [`StreamReader`](stream-reader.md).
 
 ---
 
-## 1. Motivation: why a separate harness
+## 1. Why a separate harness
 
-A naive send path writes one response at a time:
+A simple send path does one `write` per PDU. On a busy 100G link that
+causes three problems:
 
-```text
-  for each completed command:
-      write(socket, header)
-      write(socket, payload)      ← one syscall per PDU, one copy per payload
-```
+| Problem | What `StreamSender` does |
+|---|---|
+| One syscall (and reactor park) per small PDU | Gathers many PDUs into one `sendmsg` |
+| One payload copy into the kernel | References slot payloads in place; optional `SENDMSG_ZC` |
+| Two send SQEs on one socket have no order guarantee | Exactly one send op in flight per connection; short sends resume on the same batch |
 
-That is three problems at once on a saturated 100G link:
-
-1. **Syscall + park per PDU.** Every small R2T or status capsule costs a
-   round trip through the reactor.
-2. **A payload copy** from the slot buffer into the kernel.
-3. **Wire ordering is fragile** the moment you try to overlap sends —
-   independent `sendmsg` SQEs on one socket have *no* ordering
-   guarantee, so you cannot just pipeline two of them.
-
-The send path that solves all three is intricate: a header **arena** +
-**iovec gather** (one syscall, zero payload copy), `SENDMSG_ZC` for true
-zero-copy with a **pin-budget fallback**, **short-send resume**,
-**notification reaping**, and a **double-buffer** so the kernel's
-zero-copy notification (≈ one RTT) overlaps the next batch's staging
-without ever putting two ops on the wire.
-
-None of that is NVMe-specific. `StreamSender` factors the whole machine
-into a reusable crate so a second transport (NBD) gets it for free. The
-crate doc says it plainly:
-
-> All of that machinery … is protocol-agnostic and lives here in
-> `StreamSender`. The one transport-specific concern is *staging one
-> work item*.
+The pieces that solve this (header arena, iovec gather, ZC with copy
+fallback, short-send resume, notification reaping, double buffering)
+are not NVMe-specific, so they live in their own crate.
 
 ---
 
-## 2. Where it sits
-
-`ioutgt-stream` is a mid-layer crate that bridges the two opposite
-leaves without making them depend on each other:
+## 2. Layering
 
 ```text
-        ioutgt-nvme-tcp        ← transport: PDU codec + staging closure
-              │  uses
-              ▼
-        ┌───────────────┐
-        │ ioutgt-stream │      ← StreamSender: the send-path state machine
-        │  StreamSender │
-        └───────────────┘
-           │           │
-   uses    │           │   uses
-           ▼           ▼
-  ioutgt-core      ioutgt-uring
-  · SendList<W>    · GatherBatch   (arena + iovec mechanics)
-  · SlotArray<C>   · ops::sendmsg* (io_uring send ops)
-  (slot engine)    · ZcNotif       (reactor)
+        ioutgt-nvme-tcp      transport: PDU encode + staging closure
+              |
+              v
+        ioutgt-stream        StreamSender: batching, ordering, ZC policy
+           |        |
+           v        v
+  ioutgt-core       ioutgt-uring
+  . SlotArray<C>    . GatherBatch    (arena + iovec mechanics)
+  . SendList<W>     . ops::sendmsg*, send_zc_vec_fixed_raw
+  . BufPool         . SendZcOp, ZcNotif
+  (no IO)           (no protocol)
 ```
 
-- **`ioutgt-core`** owns the slots and the work queue (no I/O).
-- **`ioutgt-uring`** owns the gather *mechanics* and the io_uring ops
-  (no protocol).
-- **`ioutgt-stream`** owns the *policy* that drives them — batching,
-  ordering, ZC lifecycle — but knows nothing about NVMe.
-
-### The three actors per connection
-
-`StreamSender` is one of three tasks that never call each other; their
-only rendezvous is the shared queue state.
+Per connection, three kinds of task share one `Rc<NvmeTcpQueue>` and
+never call each other:
 
 ```text
-  recv loop ──┐                              ┌── slot tasks
-              │  claim_tag / submit          │   dispatch::execute
-              ▼                              ▼
-        ┌────────────────────────────────────────────┐
-        │  shared queue  (single thread, no locks)    │
-        │   · SlotArray<C>   command slots + freelist  │
-        │   · SendList<W>    ordered work queue        │
-        └────────────────────────────────────────────┘
-                      │  work.next()
-                      ▼
-                 send loop  ── StreamSender ──► socket
+  recv loop --claim_tag/submit--+        +--complete()-- slot tasks
+                                v        v
+                  +-------------------------------+
+                  | NvmeTcpQueue (1 thread, no    |
+                  | locks)                        |
+                  |  SlotArray<Sqe>  slots + tags |
+                  |  SendList<SendWork>  FIFO     |
+                  +-------------------------------+
+                                |  work.next()
+                                v
+                  send loop: StreamSender --> socket
 ```
 
-The slot task finishes a command and **pushes** `SendWork` onto the
-`SendList`; the send loop **pulls** it. That hand-off is the only
-coupling.
+Slot tasks and the recv path (for R2T) push `SendWork`. The send loop
+pulls it. That is the only coupling.
 
 ---
 
-## 3. The data structures, bottom up
-
-Every type the send path touches, grouped by the crate that owns it.
-The ownership/reference map:
+## 3. Data structures
 
 ```text
-  ioutgt-stream  ─────────────────────────────────────────────┐
-    StreamSender                                               │
-      ├─ batches: [GatherSendBatch; 2]                         │
-      │             ├─ gather: GatherBatch ───────────┐        │
-      │             ├─ tags_at_cqe / tags_at_notif     │ owns   │
-      │             └─ pending_notifs: Vec<ZcNotif> ─┐ │        │
-      ├─ inflight: VecDeque<usize>                   │ │        │
-      └─ zc_* counters  → ZcStats                    │ │        │
-                                                     │ │        │
-  ioutgt-uring  (pure IO) ◄───────────────────────── │ ┘        │
-    GatherBatch   arena + iovec + msghdr             │          │
-    SendZcOp ──into_notif──► ZcNotif  ◄──────────────┘          │
-    RawOp     (plain sendmsg)                                   │
-                                                                │
-  ioutgt-core  (slot engine) ◄──── run() borrows ──────────────┤
-    QueueCore<C> ─┬─ slots: SlotArray<C> ─┬─ Slot<C> · SlotState│
-                  │                       └─ free_tags          │
-                  └─ stats: QueueStats                          │
-    SendList<W>   ordered work queue                            │
-                                                                │
-  ioutgt-nvme-tcp  (transport) ◄──── composes core + list ──────┘
-    NvmeTcpQueue ─┬─ nvme: Rc<QueueCore<Sqe>>
-                  └─ send: SendList<SendWork>
-    SendWork · Completion   (the W and its payload)
+  StreamSender                                   [ioutgt-stream]
+    batches: [GatherSendBatch; 2]
+       gather: GatherBatch  ------------------>  [ioutgt-uring]
+       tags_at_cqe, tags_at_notif: Vec<u16>
+       pending_notifs: Vec<ZcNotif>  --------->  [ioutgt-uring]
+    inflight: VecDeque<usize>    (<= 2)
+    vec_fixed_ok, zc_min_avg, zc_* counters
+
+  run() borrows, for its whole duration:
+    &SlotArray<C>   release_tag()                [ioutgt-core]
+    &SendList<W>    next / try_next / poll_next  [ioutgt-core]
 ```
 
-`StreamSender` *owns* its batches (and through them the `GatherBatch`es
-and `ZcNotif`s); it only *borrows* the slots and work list for the
-duration of `run()`. Walking bottom up:
+The sender owns its batches. It only borrows the slots and the work
+list.
 
-### 3.1 `GatherBatch` — protocol-free gather mechanics (`ioutgt-uring`)
+### 3.1 `GatherBatch` (`ioutgt-uring/src/sendbatch.rs`)
 
-The lowest layer: a header **arena** and an **iovec list**, plus a
-short-send resume cursor. It knows nothing about tags, work, or async —
-pure byte/pointer plumbing.
+Pure byte/pointer plumbing: a header arena, an iovec list, and a
+short-send cursor. No tags, no async.
 
-```rust
-pub struct GatherBatch {
-    arena: Box<[u8]>,        // headers/digests packed linearly
-    arena_used: usize,
-    iovs: Vec<libc::iovec>,  // gather list: arena chunks + payload refs
-    iov_cap: usize,          // hard cap (≤ UIO_MAXIOV = 1024)
-    live: usize,             // first not-yet-fully-sent iovec
-    msghdr: Box<libc::msghdr>,
-}
-```
-
-Key methods (all `#[inline]`, hot path):
+| Field | Meaning |
+|---|---|
+| `arena_ptr`, `arena_len` | Header arena. Heap-owned (`_arena_owner`), or borrowed from the registered data pool |
+| `buf_index: Option<u16>` | Fixed-buffer index of the pool arena. `Some` enables the vectored fixed-buffer ZC send |
+| `arena_used` | Bytes used in the arena |
+| `iovs`, `iov_cap` | Gather list and its hard cap (clamped to `UIO_MAXIOV` = 1024) |
+| `live` | First iovec not yet fully sent |
+| `msghdr` | `sendmsg` descriptor, pointed at `iovs[live..]` before each submit |
+| `payload_bytes`, `payload_items` | Payload totals this round (headers excluded) |
 
 | Method | Does |
-|--------|------|
-| `arena_tail()` | mutable slice to encode the next header into |
-| `push_arena(n)` | publish `n` bytes at the tail + append an iovec |
-| `push_raw(ptr, n)` | append a payload ref **in place**; merges if byte-contiguous with the previous entry |
-| `fits(a, i)` | headroom for one more worst-case item? |
-| `msghdr()` | build the `msghdr` over the unsent suffix `iovs[live..]` |
-| `advance(n)` | consume `n` sent bytes; `true` when the batch is fully sent |
-| `reset()` | recycle for the next round |
+|---|---|
+| `new(arena_bytes, iov_cap)` | Heap arena (at least 4 KiB) |
+| `from_pool_arena(ptr, len, buf_index, iov_cap)` | `unsafe`: arena borrowed from the registered pool |
+| `arena_tail()` / `push_arena(n)` | Encode a header at the tail, then publish `n` bytes as an iovec |
+| `push_raw(ptr, n)` | Add a payload reference in place. Merges with the previous iovec if byte-contiguous |
+| `note_payload(bytes)` | Count one payload item (feeds `avg_payload`) |
+| `payload_bytes()`, `avg_payload()` | Totals for the copy/ZC choice and the gather cap |
+| `fits(arena_need, iovs_need)` | Room for one more worst-case item? |
+| `msghdr()` / `live_iov()` | Unsent suffix, as a `msghdr` or as `(iov ptr, count)` |
+| `advance(n)` | Consume `n` sent bytes; `true` when all sent |
+| `reset()` | Recycle for the next round |
 
-The merge in `push_raw` is what makes a header-only batch collapse to a
-**single** iovec:
+Because `push_raw` merges contiguous chunks, a batch of only headers
+(for example many R2Ts) becomes a single iovec.
 
-```text
- push_arena("R2T#1")   ┐ byte-contiguous in the arena
- push_arena("R2T#2")   ┘ → ONE iovec entry, iov_len grows
-```
+### 3.2 Send ops (`ioutgt-uring/src/ops.rs`)
 
-A read's C2HData payload rides in place from the slot's pooled data
-buffer. That buffer may be one contiguous run or a scatter list of pool
-pages, so the transport pushes one `push_raw` per segment; non-adjacent
-segments stay as separate iovec entries. The per-item `fits(a, i)` headroom
-therefore reserves `MAX_SEGS + 3` iovecs (header + up to `MAX_SEGS` payload
-segments + DDGST + capsule) so staging a scattered payload can never
-overrun the iovec cap (which itself clamps to `UIO_MAXIOV`).
+| Function | Opcode | Returns | CQEs |
+|---|---|---|---|
+| `sendmsg_raw(fd, msghdr)` | `SENDMSG` | `RawOp` -> `io::Result<u32>` | 1 |
+| `sendmsg_zc_raw(fd, msghdr)` | `SENDMSG_ZC` | `SendZcOp` | 2 |
+| `send_zc_vec_fixed_raw(fd, iov, n, buf_index)` | `SEND_ZC` + `VECTORIZED` + fixed buf | `SendZcOp` | 2 |
 
-The two kernel structs it manages are raw libc types:
-
-- **`libc::iovec`** `{ iov_base: *mut c_void, iov_len: usize }` — one
-  gather entry (a pointer + length into the arena or a slot buffer).
-- **`libc::msghdr`** — the `sendmsg(2)` descriptor; `msghdr()` points its
-  `msg_iov`/`msg_iovlen` at the unsent suffix `iovs[live..]` before each
-  submit.
-
-### 3.1.1 The io_uring send ops (`ioutgt-uring::ops`)
-
-`ship_batch` issues one of two op futures over the `msghdr`:
-
-```rust
-// Plain vectored send (IORING_OP_SENDMSG). One CQE = bytes accepted.
-pub struct RawOp { /* slab-entry handle */ }     // .await -> io::Result<u32>
-
-// Zero-copy vectored send (IORING_OP_SENDMSG_ZC). TWO CQEs:
-pub struct SendZcOp { op: MultiOp }
-impl SendZcOp {
-    pub async fn sent(&mut self) -> io::Result<u32>; // CQE 1: bytes accepted
-    pub fn into_notif(self) -> ZcNotif;              // CQE 2 handle (take always)
-}
-
-// The notification future gating slot reuse. Yields `true` if the
-// kernel copied after all (no pages pinned — REPORT_USAGE).
-pub struct ZcNotif { op: MultiOp }
-impl Future for ZcNotif { type Output = bool; /* ... */ }
-```
+All are `unsafe`: the memory must stay valid until the terminal CQE.
+Both ZC ops request `REPORT_USAGE`.
 
 ```text
-  sendmsg_zc_raw(fd, msghdr)
-        │
-        ├─ CQE 1  ── SendZcOp::sent()  ─► bytes accepted (like sendmsg)
-        │
-        └─ CQE 2  ── ZcNotif (await)   ─► kernel dropped its last page ref
-                                          (≈ peer ACK). Until this fires,
-                                          the slot buffer MUST NOT be reused.
+  SendZcOp
+    |-- CQE 1: op.sent().await  -> bytes accepted (like sendmsg)
+    '-- CQE 2: op.into_notif()  -> ZcNotif future, yields `copied: bool`
+               fires when the kernel drops its last page reference.
+               Until then the arena and slot buffers MUST NOT be reused.
 ```
 
-`into_notif()` must be taken (and eventually awaited or deliberately
-orphaned) even on the error path — a failed ZC send can still pin pages
-(`F_MORE`) and post a notification.
+Always take `into_notif()`, even when `sent()` fails. A failed ZC send
+can still pin pages (`F_MORE`). If it pinned nothing, the notif future
+resolves at once. `copied == true` means the kernel copied after all
+(always true on loopback).
 
-### 3.2 `GatherSendBatch` — one batch + its tag/ZC accounting (`ioutgt-stream`, private)
+### 3.3 `GatherSendBatch` (private)
 
-`StreamSender` wraps each `GatherBatch` with the bookkeeping needed to
-release tags at the right time:
+One `GatherBatch` plus the tag bookkeeping:
+
+| Field | Meaning |
+|---|---|
+| `gather` | The `GatherBatch` |
+| `arena_per_item`, `iovs_per_item` | Transport's worst-case sizes, for `fits()` |
+| `tags_at_cqe` | Tags to release when the send completes |
+| `tags_at_notif` | Tags to release after all notifs are reaped |
+| `pending_notifs` | One `ZcNotif` per ZC op issued. More than one only after short sends (capacity 8) |
+
+Sizing per batch, from `sqsize = n`: arena `n * arena_per_item`; iovec
+cap `n * iovs_per_item + iovs_per_item` (then clamped to 1024); each
+tag vector `n`.
+
+### 3.4 `Staged`: the transport's verdict
+
+The staging closure returns one value per item. This is the whole
+protocol contract:
+
+| Variant | Meaning | Where the tag goes |
+|---|---|---|
+| `NoRelease` | No tag to free (NVMe R2T: slot stays `Receiving`) | nowhere |
+| `AtCqe(tag)` | Op references no slot memory (capsule only) | `tags_at_cqe` |
+| `AtNotif(tag)` | Op references slot buffers in place | `tags_at_notif` |
+
+### 3.5 `StreamSender` and `ZcStats`
+
+| Field | Meaning |
+|---|---|
+| `batches: [GatherSendBatch; 2]` | Double buffer: stage one while the other waits for notifs |
+| `inflight: VecDeque<usize>` | Batches waiting for notifs, oldest first (at most 2) |
+| `vec_fixed_ok` | Use the vectored fixed-buffer ZC op. Starts `true` when a pool arena was given |
+| `zc_min_avg` | Minimum average payload per item for a batch to use ZC |
+| `zc_batches`, `zc_copied`, `zc_fallbacks` | Counters, returned by `stats()` as `ZcStats` |
+
+| `ZcStats` field | Counts |
+|---|---|
+| `zc_batches` | Batches retired with at least one notif outstanding |
+| `zc_copied` | Notifs that reported the kernel copied anyway |
+| `zc_fallbacks` | ZC sends refused with `ENOMEM`/`ENOBUFS` and sent by copy |
+
+High `zc_copied` or `zc_fallbacks` means ZC is not paying off.
+
+Public constants:
+
+| Name | Value | Meaning |
+|---|---|---|
+| `DEFAULT_ZC_MIN_BYTES` | 12288 | Default `zc_min_avg`. Measured copy/ZC crossover; depends on NIC and IOMMU |
+| `ZC_GATHER_CAP` (private) | 1 MiB | Stop gathering a ZC-bound batch at this much payload |
+
+### 3.6 Constructor
 
 ```rust
-struct GatherSendBatch {
-    gather: GatherBatch,
-    arena_per_item: usize,      // worst-case sizings, for fits()
+pub unsafe fn new(
+    sqsize: u16,
+    arena_per_item: usize,
     iovs_per_item: usize,
-    tags_at_cqe: Vec<u16>,      // release at the send CQE (no slot ref)
-    tags_at_notif: Vec<u16>,    // release only after ZC notifs reaped
-    pending_notifs: Vec<ZcNotif>, // one per ZC op issued for this batch
-}
+    pool_arena: Option<(*mut u8, u16)>,  // (ptr, buf_index)
+    zc_min_avg: usize,
+) -> StreamSender
 ```
 
-### 3.3 `Staged` — the transport's release verdict (`ioutgt-stream`, public)
+- `pool_arena = Some((ptr, idx))`: a registered region of at least
+  `2 * sqsize * arena_per_item` bytes, from
+  `BufPool::reserve_arena`. Batch 0 takes the first half, batch 1 the
+  second. Arena and payloads then share one `buf_index`, so a batch
+  can ship with `send_zc_vec_fixed_raw`: no per-send page pin or IOMMU
+  map.
+- `None`: heap arenas; ZC uses plain `SENDMSG_ZC`.
+- Safety: `ptr` must cover that size and stay alive and unaliased for
+  the sender's whole life. Nothing can check this.
 
-The staging closure returns one of these for each work item. It is the
-*entire* protocol-specific contract:
+### 3.7 What the harness touches in `ioutgt-core`
 
-```rust
-pub enum Staged {
-    NoRelease,     // e.g. an NVMe R2T — slot stays Receiving, no tag freed
-    AtCqe(u16),    // op references no slot memory (header/capsule only)
-    AtNotif(u16),  // op references slot buffers in place → ZC-gated
-}
-```
+| Type | Role for the sender |
+|---|---|
+| `SendList<W>` | FIFO of work. `push` rings the send-loop waker. `try_next` (no wait), `poll_next`, `next`. After `close()`, queued work comes out first, then `None` |
+| `SlotArray<C>` | Slots, LIFO tag freelist, data pool. `release_tag(tag)` is the sender's only write: `Responding -> Free`, drops the slot's data lease back to the pool, wakes a recv path parked in `await_tag` |
+| `Slot<C>` | `data: RefCell<SlotData>`: a pool lease (one or more page segments), an owned fallback buffer, or (recv ring) a ring region. The sender reads read-payload segments from it |
+
+Slot lifecycle; the sender acts only at the end:
 
 ```text
-   work item ──► stage() ──► Staged
-                              ├─ NoRelease   → no tag bookkeeping
-                              ├─ AtCqe(t)    → tags_at_cqe.push(t)
-                              └─ AtNotif(t)  → tags_at_notif.push(t)
+  Free --claim_tag--> Receiving --submit--> Ready --await_command-->
+   ^                     |  |                            Executing
+   |                     |  '-- R2T: stays Receiving        |
+   |                     |                                  | begin_respond
+   |                     '-- respond_receiving -------> Responding
+   |                         (e.g. data digest error)       |
+   '-------------------- release_tag (send path) -----------'
 ```
-
-### 3.4 `StreamSender` — the driver (`ioutgt-stream`, public)
-
-```rust
-pub struct StreamSender {
-    batches: [GatherSendBatch; 2],  // double-buffered: stage one, reap one
-    inflight: VecDeque<usize>,      // batch indices awaiting ZC notifs (≤ 2)
-    zc_batches: u64,                // telemetry
-    zc_copied: u64,
-    zc_fallbacks: u64,
-}
-```
-
-Two batches is the whole trick: while batch A's zero-copy notification
-is outstanding (≈ one RTT), batch B stages and ships. At most **one send
-op is ever in flight** on the socket; only the *waits* overlap.
-
-### 3.5 `ZcStats` — the telemetry snapshot (`ioutgt-stream`, public)
-
-`stats()` returns this after `run()`; the transport logs it:
-
-```rust
-pub struct ZcStats {
-    pub zc_batches: u64,    // batches shipped with ≥1 outstanding ZC notif
-    pub zc_copied: u64,     // notifs that reported the kernel copied anyway
-    pub zc_fallbacks: u64,  // ZC sends refused by the pin budget → copied
-}
-```
-
-A high `zc_copied` or `zc_fallbacks` is the signal that zero-copy isn't
-paying off (loopback always copies; the pin budget is shared and small).
-
-### 3.6 The slot engine (`ioutgt-core`)
-
-The work queue the sender drains, and the slots it releases tags into.
-
-**`SendList<W>`** — the ordered work queue (FIFO). The transport `push`es;
-the sender `next`/`try_next`/`poll_next`s; `close()` ends the loop:
-
-```rust
-pub struct SendList<W> {
-    work: RefCell<VecDeque<W>>, // transport pushes, sender drains (FIFO)
-    waker: Cell<Option<Waker>>, // send-loop doorbell
-    closed: Cell<bool>,         // close() → next() yields None = teardown
-}
-```
-
-**`SlotArray<C>`** — the preallocated command slots + the tag freelist.
-`release_tag` is what the sender calls to return a slot:
-
-```rust
-pub struct SlotArray<C: Copy> {
-    pub nslots: u16,
-    slots: Box<[Slot<C>]>,
-    free_tags: RefCell<Vec<u16>>,   // LIFO: hot slots stay cache-warm
-    executing: Cell<u16>,           // slots inside dispatch (teardown gate)
-    tag_waiter: Cell<Option<Waker>>,// recv-path doorbell, woken by release_tag
-}
-// release_tag(tag): return tag to free_tags, wake a recv path parked on
-// tag exhaustion. The send path's only write into the slot engine.
-```
-
-**`Slot<C>`** — one command slot; `data` is the buffer the sender
-references in place (read payload out) or the recv path fills (write
-payload in):
-
-```rust
-pub struct Slot<C: Copy> {
-    state: Cell<SlotState>,
-    cmd: Cell<C>,                 // the received command (C = Sqe for NVMe)
-    waker: Cell<Option<Waker>>,   // slot-task doorbell
-    data: RefCell<AlignedBuf>,    // payload buffer (4K-aligned for O_DIRECT)
-    data_len: Cell<u32>,
-    recv_offset: Cell<u32>,       // multi-PDU reassembly cursor
-}
-```
-
-**`SlotState`** — the lifecycle a tag walks; the sender acts at the tail:
-
-```text
-  Free ─claim_tag─► Receiving ─submit─► Ready ─dispatch─► Executing
-   ▲                   ╷                                      │
-   │      R2T: stays ──╯ (no tag release;                     ▼ complete
-   │      Receiving       slot still filling)             Responding
-   │                                                          │
-   └──────────────────── release_tag ◄───────────────────────┘
-        the send path's ONLY slot transition: Responding → Free
-```
-
-```rust
-pub enum SlotState { Free, Receiving, Ready, Executing, Responding }
-```
-
-**`QueueCore<C>`** — the transport-neutral per-queue context: the slots
-plus SQ-head flow control and stats. Generic over the command type (`Sqe`
-for NVMe, an NBD request header next). It deliberately does **not** hold
-the send list — that `W` belongs to the transport:
-
-```rust
-pub struct QueueCore<C: Copy> {
-    pub slots: SlotArray<C>,    // also reachable via Deref
-    pub sqsize: u16,
-    pub qid: u16,               // 0 = admin
-    sqhd: Cell<u16>,            // NVMe SQ-head flow control
-    pub sqhd_disabled: bool,
-    pub stats: Rc<QueueStats>,  // lifetime IO counters
-}
-```
-
-(`QueueStats` is a bag of `Cell<u64>` lifetime counters — commands,
-bytes, errors — shared with the owning thread's stats list. Not on the
-send hot path.)
-
-### 3.7 The NVMe/TCP composite (`ioutgt-nvme-tcp`)
-
-The connection-shared state, and the concrete `W` the sender carries.
-
-**`NvmeTcpQueue`** — joins the core context with this transport's send
-list; `Deref`s to `QueueCore<Sqe>` for convenience:
-
-```rust
-pub struct NvmeTcpQueue {
-    pub nvme: Rc<QueueCore<Sqe>>,  // slots, sqhd, stats
-    pub send: SendList<SendWork>,  // the work queue StreamSender drains
-}
-```
-
-**`SendWork`** — the `W` for NVMe/TCP; one unit of send work. Both
-variants serialize through the one `SendList` to keep wire order:
-
-```rust
-pub enum SendWork {
-    Response(Completion),                 // C2HData payload + status capsule
-    R2t { tag: u16, cid: u16,             // solicit host write data
-          offset: u32, length: u32 },     //   (slot stays Receiving)
-}
-pub struct Completion {
-    pub tag: u16,        // slot index
-    pub cqe: Cqe,        // NVMe completion entry (status, cid, …)
-    pub data_len: u32,   // bytes of read data in the slot to send as C2HData
-}
-```
-
-`Sqe`/`Cqe` are the 64-byte NVMe submission/completion entries from the
-sans-IO `ioutgt-nvme` codec — `Sqe` is the stashed command (`C`), `Cqe`
-the status the capsule carries back.
 
 ---
 
-## 4. The send loop, top to bottom
+## 4. The send loop
 
-### 4.1 Entry point: `run()`
-
-The transport calls `run()` once per connection. It runs the loop, then
-**always drains** before returning:
+### 4.1 `run()`
 
 ```rust
-pub async fn run<C, W, F>(&mut self, fd, send_zc, slots, work, stage) -> io::Result<()>
+pub async fn run<C: Copy, W, F>(
+    &mut self, fd: i32, send_zc: bool,
+    slots: &SlotArray<C>, work: &SendList<W>, mut stage: F,
+) -> io::Result<()>
 where F: FnMut(&mut GatherBatch, &W) -> Staged
-{
-    let result = self.send_batches(fd, send_zc, slots, work, &mut stage).await;
-    self.drain(slots).await;   // kernel may still hold page refs
-    result
-}
 ```
 
-> **Why drain on every exit?** Orderly close, send error, or `WriteZero`
-> all land here. The kernel may still hold page references to the arena
-> and slot buffers; the caller frees that memory right after joining the
-> send task, so we must wait out every ZC notification first.
+`run()` calls `send_batches()`, then **always** calls `drain()`, then
+returns the result. Every exit (close, send error, `WriteZero`) drains,
+because the caller frees the arena and slot memory right after the
+send task ends.
 
-### 4.2 The core: `send_batches()`
-
-Five phases per turn — get work, acquire a batch, stage, ship, retire:
-
-```rust
-let mut carry: Option<W> = None;
-loop {
-    let first = match carry.take() {
-        Some(item) => item,                              // overflow from last round
-        None => match self.next_work_reaping(slots, work).await {
-            Some(item) => item,
-            None => return Ok(()),                       // close(): teardown
-        },
-    };
-    let idx   = self.acquire(slots).await;               // free batch (reap if both busy)
-    let batch = &mut self.batches[idx];
-    carry     = stage_batch(batch, first, work, stage);  // greedily pack until full
-    ship_batch(fd, batch, send_zc, &mut self.zc_fallbacks).await?;  // one op + short-send loop
-    self.retire(slots, idx);                             // release tags, classify
-}
-```
+### 4.2 One turn of `send_batches()`
 
 ```text
-  ┌─────────────────────────────────────────────────────────────┐
-  │ 1. first item   carry, else next_work_reaping (anti-deadlock)│
-  │ 2. acquire      a free batch  (reap oldest if both in flight) │
-  │ 3. stage_batch  pack first + every ready item until headroom  │
-  │ 4. ship_batch   ONE sendmsg / sendmsg_zc; loop on short send   │
-  │ 5. retire       free AtCqe tags now; queue ZC batch for reaping│
-  └─────────────────────────────────────────────────────────────┘
-            ▲                                              │
-            └──────────────────  loop  ────────────────────┘
+  +-> 1. first item  = carry, else next_work_reaping()   (4.3, 7.3)
+  |   2. idx         = acquire()  free batch; reap oldest if both busy
+  |   3. carry       = stage_batch(first + every ready item)    (5)
+  |   4. use_zc      = send_zc && avg_payload() >= zc_min_avg
+  |      ship_batch(use_zc)  one op; loop only on short send   (6)
+  |   5. retire(idx) release AtCqe tags; queue ZC batch          (7)
+  '----------------------------------------------------------------
 ```
 
-`carry` is a zero-cost handoff: when an item doesn't fit the current
-batch, `stage_batch` hands it back and it *seeds the next round* — never
-re-queued, never re-awaited.
+`next_work_reaping()` returning `None` (list closed) ends the loop with
+`Ok`. An error from `ship_batch` ends it with that error.
+
+`carry` holds an item that did not fit. It starts the next round. It
+is never pushed back to the list.
+
+The copy/ZC choice is **per batch**, because the batch is one send.
+The average payload per item is the signal: a steady workload is all
+small or all large, and ZC only wins when the payload outweighs the
+pin + IOMMU map cost.
 
 ---
 
-## 5. Staging: filling one batch
-
-`stage_batch` greedily packs work until the batch runs out of headroom:
-
-```rust
-fn stage_batch<W, F>(batch, first, work, stage) -> Option<W> {
-    let mut item = Some(first);
-    while let Some(w) = item {
-        if !batch.fits() { return Some(w); }   // full → flush, w leads next round
-        match stage(&mut batch.gather, &w) {    // ← transport closure
-            Staged::NoRelease => {}
-            Staged::AtCqe(t)  => batch.tags_at_cqe.push(t),
-            Staged::AtNotif(t)=> batch.tags_at_notif.push(t),
-        }
-        item = work.try_next();                 // non-blocking pop
-    }
-    None
-}
-```
-
-The closure encodes headers into the arena and references payloads in
-place. Here is what one read response with data looks like in the batch:
+## 5. Staging one batch
 
 ```text
-  arena (headers/digests, packed)        iovec gather list (what the kernel sends)
-  ┌──────────────────────────────┐       ┌───────────────────────────────┐
-  │ C2HData hdr │ DDGST │ capsule │       │ 1: → C2HData hdr (in arena)    │
-  └─────┬───────┴───┬───┴────┬────┘       │ 2: → slot buffer payload  ◄────┼─ IN PLACE,
-        │           │        │            │ 3: → DDGST (in arena)          │   zero copy
-        ▼           │        ▼            │ 4: → capsule (in arena)        │
-   slot buffer ─────┘   (CRC32C)          └───────────────────────────────┘
-   (read data,                            entries 1,3,4 are arena chunks;
-    referenced not copied)                only 2 points at the slot
+  stage_batch(batch, first, work, stage, cap):
+    item = first
+    loop:
+      if !batch.fits()         -> return Some(item)  (carry)
+      match stage(&mut gather, &item):
+        NoRelease    -> -
+        AtCqe(t)     -> tags_at_cqe.push(t)
+        AtNotif(t)   -> tags_at_notif.push(t)
+      if cap is Some(zc_min)
+         && avg_payload >= zc_min
+         && payload_bytes >= ZC_GATHER_CAP  -> return None
+      item = work.try_next()   (none left -> return None)
 ```
 
-Only headers and digests are copied (into the arena). **Payload bytes
-never move** — `push_raw` adds an iovec pointing straight at the slot
-buffer.
+| Rule | Why |
+|---|---|
+| `fits()` uses the worst-case item size, before staging | Staging can never overrun the arena or the iovec cap |
+| `cap = Some(zc_min_avg)` only when `send_zc` is on | Only ZC batches pin pages; copy batches gather freely |
+| Cap at 1 MiB of payload | Bounds pinned pages per send, first-byte latency, and one connection's share of the memlock budget |
+| The first item always stages | A single PDU larger than the cap still makes progress |
+
+One read response with data and digests, in the batch:
+
+```text
+  arena:  [ C2HData hdr | DDGST | resp capsule ]
+  iovecs:  1 -> C2HData hdr            (arena)
+           2 -> slot payload seg 0     (in place, no copy)
+           .. -> more payload segs     (if the lease is scattered)
+           3 -> DDGST                  (arena)
+           4 -> resp capsule           (arena)
+```
+
+DDGST and the capsule are next to each other in the arena, so
+`push_raw` merges them into one iovec. Only headers and digests are
+written to the arena. Payload bytes do not move.
 
 ---
 
-## 6. Shipping: one op, short-send loop, ZC fallback
+## 6. Shipping: one op, short-send loop, fallbacks
 
-`ship_batch` issues exactly one op and loops *only* to finish a partial
-send — nothing else may interleave on the wire:
-
-```rust
-let mut use_zc = send_zc;
-loop {
-    let n = if use_zc {
-        let mut op = ops::sendmsg_zc_raw(fd, batch.gather.msghdr())?;
-        let res = op.sent().await;
-        batch.pending_notifs.push(op.into_notif());   // stash notif BEFORE checking res
-        match res {
-            Ok(n) => n,
-            Err(e) if e is ENOMEM|ENOBUFS => { *zc_fallbacks += 1; use_zc = false; continue; }
-            Err(e) => return Err(e),
-        }
-    } else {
-        ops::sendmsg_raw(fd, batch.gather.msghdr())?.await?   // copy path
-    };
-    if n == 0 { return Err(WriteZero); }
-    if batch.gather.advance(n) { return Ok(()); }   // fully sent → done
-    // else: short send — re-issue the unsent suffix on the SAME batch
-}
-```
+`ship_batch(fd, batch, zc, &mut zc_fallbacks, &mut vec_fixed_ok)`:
 
 ```text
-  ┌── ship ──────────────────────────────────────────────────────┐
-  │  use_zc?                                                       │
-  │   ├─ yes → sendmsg_zc ─ stash notif ─ ENOMEM/ENOBUFS? ─┐       │
-  │   │                                       │ no         │ yes   │
-  │   │                                       ▼            ▼       │
-  │   └─ no  → sendmsg (copy) ──────────────► sent n   use_zc=false│
-  │                                            │        (retry by  │
-  │                                            ▼         copy)     │
-  │                              advance(n) fully sent? ──► done    │
-  │                                    │ no                         │
-  │                                    └── re-issue unsent suffix ──┘
-  └───────────────────────────────────────────────────────────────┘
+  loop:
+    if use_zc:
+      fixed = batch.buf_index() if vec_fixed_ok
+      op = fixed ? send_zc_vec_fixed_raw(live_iov, idx)
+                 : sendmsg_zc_raw(msghdr)
+      res = op.sent().await
+      pending_notifs.push(op.into_notif())     <- BEFORE checking res
+      on error: see table
+    else:
+      n = sendmsg_raw(msghdr).await?
+    if n == 0             -> Err(WriteZero)
+    if gather.advance(n)  -> Ok   (all sent)
+    else                  -> loop: re-issue unsent suffix, same batch
 ```
 
-Two subtleties worth calling out:
+| Result | Action |
+|---|---|
+| `Ok(n)`, all sent | Done |
+| `Ok(n)`, short | `advance(n)` skips sent iovecs and trims the partial one in place. Re-issue on the same batch, still ZC if it was ZC. This adds another notif |
+| `Ok(0)` | `Err(WriteZero)` |
+| `EINVAL`/`EFAULT`/`EOPNOTSUPP` on the fixed op | Kernel lacks `IORING_SEND_VECTORIZED`. Set `vec_fixed_ok = false` for the rest of the connection; retry as plain `SENDMSG_ZC` |
+| `ENOMEM`/`ENOBUFS` on a ZC op | Memlock (`RLIMIT_MEMLOCK`) budget hit; it is shared across connections. `zc_fallbacks += 1`; send the rest of this batch by copy. Not a connection error |
+| Any other error | Return it (run() still drains) |
 
-- **The notification is stashed before the result is examined.** A
-  failed ZC send can *still* have pinned pages (the `F_MORE` partial
-  case); only the stashed handle makes the teardown drain wait for them.
-- **`ENOMEM`/`ENOBUFS` is not an error.** Zero-copy pins pages against
-  the per-user `RLIMIT_MEMLOCK` budget, shared across connections — two
-  full batches can exceed the default 8 MiB. The code transparently
-  falls back to a copying `sendmsg` for the rest of the batch and counts
-  it in `zc_fallbacks`. **ZC is an optimization, never a correctness
-  dependency.**
-- **Short-send resume is in place.** `advance(n)` skips fully-sent
-  iovecs and bumps the partial one's `iov_base`/`iov_len` — no memmove,
-  and the re-issue is the *same batch*, preserving wire order. Under ZC
-  the re-issue **stays ZC** (the batch's pages are already pinned), so it
-  stashes a second notification — the only path that makes
-  `pending_notifs.len() > 1`, and the reason that vector is sized for 8.
+Why push the notif first: a failed ZC send may still hold pinned
+pages. Only a stashed handle makes `drain()` wait for them.
+
+ZC is an optimization. No correctness depends on it.
 
 ---
 
-## 7. The zero-copy lifecycle — the heart of the design
+## 7. The zero-copy lifecycle
 
-This is what justifies the whole harness. With `SENDMSG_ZC` the kernel
-holds references to the slot pages until the data is ACKed; reusing a
-slot before that is a use-after-free on the wire. So tag release is
-**gated on a notification**, and the loop must never deadlock waiting
-for one.
+With ZC, the kernel holds the slot pages until the peer ACKs the data.
+Reusing a slot before that corrupts data on the wire. So payload tags
+wait for the notification, and the loop must never deadlock waiting.
 
-### 7.1 Tag release classes — decided at stage, acted on at retire
+### 7.1 Tag release
 
-```text
-  Staged::AtCqe(t)   ──► tags_at_cqe   ──► release in retire()  (send CQE)
-  Staged::AtNotif(t) ──► tags_at_notif ──► release in recycle() (after notifs)
-  Staged::NoRelease  ──► (nothing)
-```
+| Class | Released in | When |
+|---|---|---|
+| `AtCqe` | `retire()` | Right after the send completes |
+| `AtNotif` | `recycle()` | After every notif of the batch is reaped |
+| `NoRelease` | - | - |
 
-`retire()` runs the instant a batch hits the socket:
+`retire(idx)`: release all `tags_at_cqe`. If the batch has no pending
+notifs (copy send, or every ZC attempt fell back), `recycle()` it now.
+Otherwise `zc_batches += 1` and push `idx` on `inflight`.
 
-```rust
-fn retire(&mut self, slots, idx) {
-    for tag in batch.tags_at_cqe.drain(..) { slots.release_tag(tag); }  // safe now
-    if batch.pending_notifs.is_empty() {
-        batch.recycle(slots);          // copy-only batch → reuse immediately
-    } else {
-        self.zc_batches += 1;
-        self.inflight.push_back(idx);  // ZC batch → reap later
-    }
-}
-```
+`reap(idx)`: await each notif (count `copied` in `zc_copied`), then
+`recycle()`: release `tags_at_notif` and `reset()`.
 
-### 7.2 Double-buffer timeline
+### 7.2 Double buffer
 
 ```text
-  time ─────────────────────────────────────────────────────────►
-
-  batch A:  [stage][ship]·····wait notif (≈RTT)·····[reap → recycle]
-  batch B:              [stage][ship]·····wait notif·····[reap]
-                         ▲
-                         └ A's notification overlaps B's work;
-                           never two ships at once (wire order kept)
+  time ------------------------------------------------------------>
+  batch A: [stage][ship] ....wait notifs (~1 RTT).... [reap]
+  batch B:              [stage][ship] ....wait notifs.... [reap]
+                         ^ B works while A waits.
+                           Sends never overlap: wire order is kept.
 ```
 
-`acquire()` returns a free batch; if **both** are awaiting
-notifications, it `reap_oldest()` first — bounded to two in flight.
+`acquire()`: if both batches are in `inflight`, `reap_oldest()` first.
+Then return the batch not in `inflight`.
 
-### 7.3 Anti-deadlock: `next_work_reaping`
+### 7.3 Anti-deadlock: `next_work_reaping()`
 
-The trap: in ZC mode, suppose every tag is notif-gated and the host is
-idle. No new `SendWork` arrives — but the *only* thing that frees a tag
-is a notification. Parking on "new work" alone would hang forever.
-
-The fix: park on work and the oldest batch's notifications **in
-parallel**.
-
-```rust
-let outcome = poll_fn(|cx| {
-    if let Poll::Ready(item) = work.poll_next(cx) { return Ready(Wait::Work(item)); }
-    if poll_notifs(&mut batch.pending_notifs, zc_copied, cx) { return Ready(Wait::Reaped); }
-    Poll::Pending
-}).await;
-```
+The trap: all tags are notif-gated and the host is idle. No new work
+arrives, and only a notif can free a tag. Waiting only for work would
+hang.
 
 ```text
-        ┌──────────────────────────────────────┐
-        │  park, watching BOTH:                 │
-        │    · work.poll_next()  ──► new item   │──► return item, ship it
-        │    · oldest batch notifs ──► reaped   │──► recycle, frees a tag,
-        └──────────────────────────────────────┘     host can send again → loop
+  inflight empty?  -> work.next().await
+  else poll both, in one poll_fn:
+     work.poll_next()                  -> Ready(item): return it
+     poll_notifs(oldest batch notifs)  -> all done: pop it from
+                                          inflight, recycle(), loop
 ```
 
-Whichever fires first wins; reaping a batch recycles it and releases its
-notif-gated tags, which unblocks the host.
+`poll_notifs` polls each notif once and removes finished ones. It never
+drops an unfinished future. Rule: **tag release never depends on new
+work arriving.**
 
 ---
 
 ## 8. Teardown
 
+Driven by `teardown()` in `crates/ioutgt-nvme-tcp/src/connection.rs`:
+
 ```text
-  recv loop sees EOF / error
-        │  SendList::close()
-        ▼
-  work.next() → None  ──► send_batches returns Ok
-        │
-        ▼
-  run() calls drain(slots):
-        · reap every batch on the inflight list
-        · reap both batch slots (covers a batch a send error abandoned
-          mid-ship — not on the list, but may hold notifs)
-        │
-        ▼
-  send task joins ──► queue memory freed  (now safe: no kernel page refs)
+  recv loop ends (EOF / error / protocol term)
+        |
+  quiesce: wait for executing slots == 0
+        |
+  queue.close_send()          -> SendList::close()
+  shutdown(fd, SHUT_RDWR)     -> unblocks a send parked on a full socket
+        |
+  send_batches() returns (None from next, or a send error)
+        |
+  run() -> drain():
+        . reap every batch on inflight
+        . reap both batches again (covers a batch a send error left
+          mid-ship: not on inflight, but may hold notifs)
+        |
+  wait for send task to finish
+        |-- finished: queue memory can be freed
+        '-- timeout:  leak the queue and tasks (never free memory the
+                      kernel may still touch)
 ```
 
-A `Drop` tripwire (`debug_assert`) fires if a `StreamSender` is ever
-dropped with `inflight` non-empty or notifications pending — that would
-mean a path shipped ZC ops without draining, i.e. a use-after-free risk.
+`Drop for StreamSender` has a `debug_assert!` tripwire: `inflight`
+must be empty and no batch may hold notifs. A trip means some path
+shipped ZC ops without draining, which is a use-after-free risk.
 
 ---
 
 ## 9. Invariants
 
-1. **Zero steady-state allocation.** Both batches' arenas, iovec lists,
-   and tag vectors are preallocated in `new()`; the loop only `reset()`s
-   and recycles. (The notif vector is sized for the common ≤1-notif case
-   and would only grow under repeated short sends — never in steady
-   state.)
-2. **No locks, no atomics.** Single thread; `SendList`/`SlotArray` use
-   `Cell`/`RefCell` and waker doorbells.
-3. **One send op in flight per connection.** Double-buffering overlaps
-   *waits*, never *sends*; short sends loop on the same batch. (This is a
-   per-connection rule — a queue thread's single `io_uring_enter` still
-   batches this connection's lone send SQE with every other
-   connection's; see `nvme-tcp.md`.)
-4. **ZC notification gating.** A payload-carrying tag is released only
-   after every notification for its batch is reaped.
-5. **Cancellation/teardown safety.** `run()` drains on every exit before
-   the caller frees queue memory; the `Drop` tripwire enforces it.
-6. **Anti-deadlock.** Tag release never depends on new work arriving.
+1. **No steady-state allocation.** Arenas, iovec lists, tag vectors,
+   and notif vectors are allocated in `new()`. The loop only resets.
+   The notif vector can grow only after more than 8 short sends in one
+   batch.
+2. **No locks, no atomics.** One thread. `SendList` and `SlotArray`
+   use `Cell`/`RefCell` and wakers.
+3. **One send op in flight per connection.** Double buffering overlaps
+   waits, not sends. (The queue thread's single `io_uring_enter` still
+   submits this send together with other connections' SQEs; see
+   `nvme-tcp.md`.)
+4. **ZC gating.** A tag whose payload is in a batch's iovecs is freed
+   only after all of that batch's notifs are reaped.
+5. **Drain on every exit.** `run()` drains before returning; the
+   `Drop` tripwire checks it.
+6. **No deadlock.** Tag release never waits for new work.
 
 ---
 
-## 10. How NVMe/TCP wires it up
+## 10. NVMe/TCP wiring (`crates/ioutgt-nvme-tcp/src/send.rs`)
 
-The transport supplies just two things: a staging closure and the
-worst-case sizings. From `crates/ioutgt-nvme-tcp/src/send.rs`:
+| Constant | Value | Covers |
+|---|---|---|
+| `ARENA_PER_ITEM` | 64 | C2HData header 24 + HDGST 4, DDGST 4, capsule 24 + HDGST 4 |
+| `IOVS_PER_ITEM` | `MAX_SEGS + 3` = 35 | Header, up to `MAX_SEGS` (32) payload segments, DDGST, capsule |
+
+Setup:
+
+1. At queue install (`run_queue`, `connection.rs`), the data pool is
+   registered as one fixed buffer. If that works, the pool reserves
+   `2 * sqsize * ARENA_PER_ITEM` bytes as the send arena.
+2. `send_loop` reads `pool.send_arena()`, asserts it is big enough, and
+   pairs it with `pool.buf_index()`. If the pool is not registered,
+   `pool_arena` is `None`.
+3. `zc_min_avg` = env `IOUTGT_ZC_MIN_BYTES`, else
+   `DEFAULT_ZC_MIN_BYTES`. `send_zc` comes from the `--send-zc` flag.
 
 ```rust
-const ARENA_PER_ITEM: usize = 64;  // C2HData hdr 24+4 + DDGST 4 + capsule 24+4
-const IOVS_PER_ITEM:  usize = 4;   // header, payload, digest, capsule (adjacent merge)
-
-// `pool_arena` is Some((ptr, buf_index)) when the send arenas were reserved
-// from the registered data pool — that is what enables vectored fixed-buffer
-// ZC sends. `new` is unsafe because nothing can check the pointer: it must
-// cover 2 * sqsize * ARENA_PER_ITEM bytes and outlive the sender.
-// `zc_min_avg` is the per-item average below which a batch copies instead of
-// pinning pages (DEFAULT_ZC_MIN_BYTES unless the caller sweeps it).
 let mut sender = unsafe {
-    StreamSender::new(
-        queue.sqsize, ARENA_PER_ITEM, IOVS_PER_ITEM, pool_arena, zc_min_avg,
-    )
+    StreamSender::new(queue.sqsize, ARENA_PER_ITEM, IOVS_PER_ITEM,
+                      pool_arena, zc_min_avg)
 };
 sender.run(fd, send_zc, &queue.nvme.slots, &queue.send,
     |gather, work: &SendWork| {
-        stage_send_work(gather, queue, work, hdr_digest, data_digest);  // encode PDUs
-        release_class(work)                                             // → Staged
-    },
-).await
+        stage_send_work(gather, queue, work, hdr_digest, data_digest);
+        release_class(work)
+    }).await
 ```
 
-The closure is the entire NVMe-specific surface:
+`SendWork` (in `queue.rs`):
 
-```rust
-fn release_class(work: &SendWork) -> Staged {
-    match *work {
-        SendWork::Response(c) if c.data_len > 0 => Staged::AtNotif(c.tag), // payload in iovecs
-        SendWork::Response(c)                   => Staged::AtCqe(c.tag),   // capsule only
-        SendWork::R2t { .. }                    => Staged::NoRelease,      // slot still Receiving
-    }
-}
-```
+| Variant | Pushed by | Staged as | `release_class` |
+|---|---|---|---|
+| `Response(c)`, `c.data_len > 0` | `complete()` | C2HData header, payload segs in place, DDGST, capsule (unless elided) | `AtNotif(c.tag)` |
+| `Response(c)`, `c.data_len == 0` | `complete()`, `complete_receiving()` | Capsule only | `AtCqe(c.tag)` |
+| `R2t { tag, cid, offset, length }` | `solicit()` (recv path) | R2T PDU | `NoRelease` |
 
-`stage_send_work` encodes R2T / C2HData / response-capsule PDUs (with
-optional header & data digests, and the SUCCESS-elision optimization
-when SQ flow control is off) via the sans-IO `ioutgt-nvme` codec,
-calling `gather.push_arena()` for headers and `gather.push_raw()` to
-reference the slot payload in place.
+`Completion` is `{ tag, cqe: Cqe, data_len }`. R2Ts go through the
+same list as responses so their wire order is kept.
 
-**That is the full extent of NVMe knowledge in the send path.** Swap the
-closure and the sizings, and the same `StreamSender` drives NBD.
+`stage_send_work` details:
 
----
+- Encodes with the sans-IO `ioutgt-nvme::pdu` encoders into
+  `arena_tail()`, then `push_arena()`.
+- Payload: one `push_raw` per slot data segment, then
+  `note_payload(data_len)`.
+- DDGST: CRC32C over the slot segments, written to the arena.
+- SUCCESS elision: when the host disabled SQ flow control
+  (`sqhd_disabled`), data is present, and status is 0, the C2HData
+  header sets the SUCCESS flag and no capsule is sent.
 
-## In one sentence
-
-`StreamSender` is a serial, double-buffered send-path state machine that
-gathers headers into an arena and payloads in place, ships one
-`sendmsg`/`SENDMSG_ZC` at a time, and gates slot reuse on zero-copy
-notifications — with all protocol specifics delegated to a one-line
-staging closure.
+That is all the NVMe knowledge in the send path. A new transport
+supplies its own closure and sizes.
