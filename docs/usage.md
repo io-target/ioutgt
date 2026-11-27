@@ -1,157 +1,159 @@
 # ioutgt command-line usage
 
+Two binaries, same shape. Build with `cargo build --release -p <name>`;
+they land in `target/release/`. Examples use the TCP one.
+
+| Binary | Fabric | Default control socket |
+|--------|--------|------------------------|
+| `ioutgt-nvme-tcp` | NVMe/TCP | `$XDG_RUNTIME_DIR/ioutgt.sock`, else `/tmp/ioutgt.sock` |
+| `ioutgt-nvme-rdma` | NVMe/RDMA | `$XDG_RUNTIME_DIR/ioutgt-rdma.sock`, else `/tmp/ioutgt-rdma.sock` |
+
 ## Running the target
 
 ```sh
-# Flag-driven: one subsystem, one namespace.
-ioutgt --listen 0.0.0.0:4420 --io-threads 4 --backend memory --mem-size-mb 1024
+# Flags only: one subsystem, one namespace.
+ioutgt-nvme-tcp --listen 0.0.0.0:4420 --io-threads 4 \
+    --backend memory --mem-size-mb 1024
 
-# Config-driven: target model from a kernel-nvmet JSON save
-# (see "Config file" below); engine flags still apply.
-ioutgt --config /etc/nvmet/config.json --io-threads 4
+# Target model from a kernel-nvmet JSON save; engine flags still apply.
+ioutgt-nvme-tcp --config /etc/nvmet/config.json --io-threads 4
 ```
 
 | Flag | Default | Meaning |
-|---|---|---|
-| `--config <path>` | — | nvmetcli-format JSON config (kernel nvmet's save/restore schema); supplies the listen address and subsystems, replacing `--listen`/`--subsys-nqn`/`--backend`. All other flags still apply |
-| `--listen <addr:port>` | `0.0.0.0:4420` | NVMe/TCP listen address |
-| `--io-threads <n>` | `2` | IO queue threads (admin thread is implicit); also caps the queue count offered to hosts |
-| `--backend <kind>` | `memory` | `memory`, `null`, or a **path** (regular file or block device, opened O_DIRECT with buffered fallback) |
-| `--mem-size-mb <n>` | `64` | Namespace size for `memory`/`null` backends |
-| `--subsys-nqn <nqn>` | `nqn.2026-06.io.ioutgt:test` | Subsystem NQN |
-| `--no-hdgst` / `--no-ddgst` | off | Refuse header/data digest negotiation |
-| `--no-pin` | pinning on | Disable topology-aware IO-thread pinning (each IO thread pins to one CPU of its `spread_cpus` group — NUMA/cluster/SMT-aware) |
-| `--send-zc` | off | **Experimental.** Ship payload-carrying send batches as `SENDMSG_ZC` (zero-copy), gating slot-buffer reuse on the kernel's notification CQE. Loopback always falls back to copying — a real NIC is needed for any benefit. Startup fails if the kernel lacks `IORING_OP_SENDMSG_ZC` |
-| `--control-socket <path>` | `$XDG_RUNTIME_DIR/ioutgt.sock`, else `/tmp/ioutgt.sock` | Runtime control API socket, created mode 0600 (same default as the `ctl`/`list` subcommands) |
+|------|---------|---------|
+| `--config <path>` | — | nvmetcli JSON config. Replaces `--listen`, `--subsys-nqn`, `--backend`, `--mem-size-mb`; other flags still apply. |
+| `--listen <ip:port>` | `0.0.0.0:4420` | listen address |
+| `--io-threads <n>` | `2` | IO queue threads (admin thread is extra); also the max IO queue count a host gets |
+| `--subsys-nqn <nqn>` | `nqn.2026-06.io.ioutgt:test` | subsystem NQN |
+| `--backend <kind>` | `memory` | `memory`, `null`, or a file / block device path (O_DIRECT, buffered fallback) |
+| `--mem-size-mb <n>` | `64` | namespace size for `memory` / `null` |
+| `--io-queue-size <n>` | `128` | IO queue depth ceiling (MAXCMD), 2..=256; host uses min(its size, this) |
+| `--queue-buf-mb <n>` | `8` | data-buffer pool per IO queue (MiB); slots lease from it |
+| `--idle-teardown-secs <n>` | `30` | stop the queue-thread pool after n idle seconds, restart on next connect; `0` = never |
+| `--no-pin` | pin on | do not pin IO threads (default: first online CPU of each `spread_cpus` group) |
+| `--control-socket <path>` | see table above | control socket, mode 0600; refuses a path a live instance serves |
+| `--no-hdgst` / `--no-ddgst` | allowed | TCP only: refuse header / data digest |
+| `--send-zc` | off | TCP only, experimental: `SENDMSG_ZC`; fails at startup if unsupported; loopback always copies |
+| `--recv-buf-mb <n>` | `0` | TCP only: zero-copy recv ring per IO connection ([`nvme-tcp.md`](nvme-tcp.md)) |
+| `--poll` | off | RDMA only: busy-poll while IO is in flight ([`nvme-rdma.md`](nvme-rdma.md)) |
 
-Logging via `RUST_LOG` (`tracing_subscriber` env-filter syntax):
-`RUST_LOG=debug ioutgt …`, or per-module
-`RUST_LOG=ioutgt_nvme_tcp=debug,info`.
+Environment: `RUST_LOG` (tracing env-filter, default `info`; e.g.
+`RUST_LOG=ioutgt_nvme_tcp=debug,info`) and `IOUTGT_ZC_MIN_BYTES`
+(`--send-zc` size gate, default 12288).
 
-The well-known discovery subsystem is always served; `nvme discover
--t tcp -a <ip> -s <port>` lists every configured subsystem.
+The discovery subsystem is always served: `nvme discover -t tcp -a <ip>
+-s <port>` lists every configured subsystem.
 
 ## Config file
 
-The config file schema is kernel nvmet's — the JSON that `nvmetcli
-save` writes and `nvmetcli restore` reads — so an existing
-`/etc/nvmet/config.json` drives ioutgt unchanged:
+The schema is kernel nvmet's (`nvmetcli save` / `restore`), so an
+existing `/etc/nvmet/config.json` works unchanged.
+`testing/example-config.json` is a working example:
 
 ```json
 {
-  "hosts": [ { "nqn": "hostnqn" } ],
+  "hosts": [],
   "ports": [
-    {
-      "addr": { "adrfam": "ipv4", "traddr": "0.0.0.0",
+    { "addr": { "adrfam": "ipv4", "traddr": "0.0.0.0",
                 "trsvcid": "4420", "trtype": "tcp" },
       "portid": 1,
-      "subsystems": [ "nqn.2026-06.io.ioutgt:test" ]
-    }
+      "subsystems": [ "nqn.2026-06.io.ioutgt:test" ] }
   ],
   "subsystems": [
-    {
-      "attr": { "allow_any_host": "1", "serial": "IOUTGT0001" },
+    { "attr": { "allow_any_host": "1", "serial": "IOUTGT0001" },
       "allowed_hosts": [],
       "namespaces": [
         { "nsid": 1, "enable": 1,
           "device": { "path": "/var/lib/ioutgt/ns1.img",
-                      "uuid": "6c1f8f26-8d94-46a1-9e2f-7f5a1c2d3e4f" } }
-      ],
-      "nqn": "nqn.2026-06.io.ioutgt:test"
-    }
+                      "uuid": "6c1f8f26-8d94-46a1-9e2f-7f5a1c2d3e4f" } } ],
+      "nqn": "nqn.2026-06.io.ioutgt:test" }
   ]
 }
 ```
 
-The file owns the target model, the flags own engine tuning — the same
-split as configfs vs module parameters in the kernel. Each port
-matching the binary's fabric (`tcp` here, `rdma` for the RDMA binary)
-supplies a listen address; its exported subsystems are served with
-their host ACLs (`attr.allow_any_host` + `allowed_hosts`),
-serial/model, and file/bdev-backed namespaces (`device.path`;
-`device.uuid` pins the host-visible identity, `"enable": 0` keeps a
-namespace invisible, as in the kernel). Attributes with no ioutgt
-counterpart (`param.*`, ANA groups, referrals, PI/cntlid tuning,
-`nguid`) are accepted and ignored, like nvmetcli's own error-skipping
-restore.
+The file owns the target model; flags own engine tuning (like configfs
+vs module parameters).
 
-A config defining several ports for the fabric is served one process
-per port: the foreground process takes the lowest `portid`, one forked
-child serves each further port (children die with the parent), and
-engine flags apply to every port process alike. Each forked port's
-control socket gets a `.port<id>` suffix. One process per port also
-means one subsystem *instance* per port: a subsystem exported on two
-ports is served independently by each — runtime `ctl` namespace
-changes act on that port only. Each port process allocates controller
-IDs from a disjoint slice of the cntlid space, so a multipath host
-reaching one subsystem through several ports never sees a duplicate
-cntlid (which it would reject).
+| Key | Meaning |
+|-----|---------|
+| `ports[].addr` | only ports whose `trtype` matches the binary (`tcp` / `rdma`) are used; `traddr` + `trsvcid` = listen address |
+| `ports[].portid` | unique per fabric |
+| `ports[].subsystems` | exported NQNs; each must be defined |
+| `subsystems[].attr.allow_any_host` | `"1"` = any host; otherwise only `allowed_hosts` (kernel default: deny) |
+| `subsystems[].attr.serial` | default `IOUTGT0001` |
+| `subsystems[].attr.model` | parsed but not used: hosts always see `ioutgt` |
+| `namespaces[].device.path` | required: file or block device |
+| `namespaces[].device.uuid` | fixes the host-visible UUID (else derived from NQN + nsid) |
+| `namespaces[].enable` | `0` hides the namespace (default `1`) |
 
-Memory/null-backed namespaces cannot be expressed in this schema
-(kernel namespaces are always device-backed); use `--backend
-memory|null` or the runtime control API for those.
+Ignored, like nvmetcli's error-skipping restore: `hosts`, `param.*`,
+ANA groups, referrals, PI / cntlid tuning, `nguid`. Config namespaces
+are always device-backed (as in the kernel); for `memory` / `null` use
+`--backend` or `ADD_NAMESPACE`.
 
-Validation runs before any thread spawns; duplicate or reserved NSIDs,
-malformed addresses or UUIDs, and ports exporting undefined subsystems
-are rejected with the offending item named. A working example lives at
-`testing/example-config.json`.
+The file is checked before any thread starts. Errors name the item: no
+port for the fabric, duplicate portid, bad address, undefined exported
+subsystem, NQN not 1..=223 chars, nsid 0 / 0xFFFFFFFF / duplicate,
+missing device path, bad UUID.
 
-## Runtime control: `ioutgt ctl`
+**Several ports = one process per port.** The parent keeps the lowest
+`portid` and the given socket path. It forks one child per extra port;
+each child uses socket `<path>.port<id>` and dies with the parent.
+Engine flags apply to all. A subsystem on two ports is two independent
+instances, so a runtime `ctl` namespace change affects one port only.
+Each process gets a disjoint cntlid range, so a multipath host never
+sees a duplicate cntlid.
 
-One JSON request per invocation against a running target's control
-socket; the response prints on stdout and the exit code reflects
-`"ok"`.
+## Runtime control: `ctl`, `list`, `stat`
+
+All three take `--socket <path>`; otherwise they use `--control-socket`,
+then the default path.
+
+### `ctl`
+
+Sends one JSON request and prints the reply. Exit code 0 only if
+`"ok": true`. The protocol is newline-delimited JSON (`nc -U` works);
+unknown fields are rejected.
 
 ```sh
-ioutgt ctl '{"op":"LIST_NAMESPACE"}'
-ioutgt ctl \
+ioutgt-nvme-tcp ctl \
     '{"op":"ADD_NAMESPACE","nsid":4,"backend":{"type":"memory","size_mb":32}}'
-ioutgt ctl '{"op":"REMOVE_NAMESPACE","nsid":4}'
-ioutgt ctl '{"op":"GET_STATS"}'
-ioutgt ctl '{"op":"LIST_CONTROLLER"}'
-ioutgt list                                     # human-readable form
+ioutgt-nvme-tcp ctl '{"op":"REMOVE_NAMESPACE","nsid":4}'
+ioutgt-nvme-tcp ctl '{"op":"LIST_NAMESPACE"}'
 ```
 
-Operations: `ADD_NAMESPACE`, `REMOVE_NAMESPACE`, `LIST_NAMESPACE`,
-`LIST_CONTROLLER`, `GET_STATS`. `subsysnqn` is optional while a single
-subsystem is configured. Namespace changes propagate to connected hosts
-via the NS_ATTR_CHANGED async event — hosts rescan without reconnecting.
-The protocol is plain newline-delimited JSON, so `nc -U` works too.
+| Op | Fields (`?` = optional) |
+|----|-------------------------|
+| `ADD_NAMESPACE` | `nsid`, `backend`, `subsysnqn?` |
+| `REMOVE_NAMESPACE` | `nsid`, `subsysnqn?` |
+| `LIST_NAMESPACE` | `subsysnqn?` |
+| `GET_STATS` | `clear?` |
+| `LIST_CONTROLLER` | — |
 
-`LIST_CONTROLLER` reports each live controller's cntlid, subsystem and
-host NQNs, granted KATO, installed queues — including the queue depth
-the kernel tid of the serving queue thread (`top -H` / `perf -t`
-friendly), and its live CPU affinity (`*` = unpinned, e.g. with `--no-pin`; by default
-each IO queue shows its `spread_cpus` CPU) — plus the target
-pid and the namespaces visible through the controller. The response also carries the port's
-discoverable inventory (listen address, subsystems, namespaces), which
-`ioutgt list` prints before the controller list — so an idle target
-shows what hosts would discover rather than only `no controllers`.
-(`list-ctrl` remains as an alias for `list`.)
+- `subsysnqn` is needed only with more than one subsystem.
+- `backend`: `{"type":"memory","size_mb":N}`, `{"type":"null","size_mb":N}`,
+  or `{"type":"file","path":"…"}`. Runtime namespaces get the derived UUID.
+- Namespace changes reach hosts via the NS_ATTR_CHANGED async event;
+  hosts rescan without reconnecting.
 
-## Counters: `ioutgt stat`
+`LIST_CONTROLLER` returns the pid, the port inventory (address,
+subsystems, namespaces — shown even with no host connected), and per
+controller: cntlid, subsystem and host NQN, KATO, namespaces, and per
+queue: qid, depth, serving thread tid (for `top -H` / `perf -t`), peer,
+live CPU affinity (`*` = all CPUs), and the IO thread's CPU group.
 
-`GET_STATS` carries a `controller_info` array (which controller —
-subsystem and host NQN — each cntlid below belongs to) and a `threads`
-array: one entry per queue thread with its ring counters (`parks` =
-idle `io_uring_enter` waits, `sqes` with its `send_sqes`/`recv_sqes`
-network split and `read_sqes`/`write_sqes` backend split, `cqes`) and
-per-queue IO
-counters (read/write/flush/other commands, read/write bytes, errors —
-IO-path failures only, admin and fabrics rejections are not counted —
-keyed by cntlid+qid; correlate with `LIST_CONTROLLER` for tid/cpus).
-Counts from disconnected queues fold into the thread's monotonic
-`retired` totals. Counters are plain per-thread `Cell`s snapshotted
-via a mailbox round trip — the IO path pays no atomics or locks for
-them, and a wedged thread degrades to an `"error": "thread
-unresponsive"` entry after 500 ms rather than hanging the API.
-`{"op":"GET_STATS","clear":true}` zeros every counter (queues, retired,
-ring) after the snapshot — the reply still carries the final totals.
+### `list` (alias `list-ctrl`)
+
+Prints `LIST_CONTROLLER` for humans. Queues show as
+`qid:depth@tid cpus <group>`, with the pinned CPU in brackets, e.g.
+`0,[1],32,33`.
+
+### `stat`
 
 ```sh
-ioutgt stat            # lifetime totals
-ioutgt stat -i 2       # per-second rates every 2 s (iostat-style)
-ioutgt stat --clear    # print the final totals, then zero everything
+ioutgt-nvme-tcp stat           # lifetime totals
+ioutgt-nvme-tcp stat -i 2      # per-second rates every 2 s
+ioutgt-nvme-tcp stat --clear   # print final totals, then zero all counters
 ```
 
 ```text
@@ -160,18 +162,23 @@ ioutgt-io0  tid 12345  parks/s 8011  sqes/s 282600  sqes/park 35.3  send/s 16010
   cntlid 1 qid 1   read 250310/s (977.8 MiB/s)  write 0/s (0.0 MiB/s)  flush 0/s  other 0/s  err 0/s
 ```
 
-`sqes/park` is the park-batching amortization (SQEs per `io_uring_enter`,
-i.e. ops per syscall) — shown directly, and scale-free so it reads the
-same in totals and rate mode. The SQE split shows the op mix:
-`send`/`recv` are the network ops (the
-gather keeps `send` far below the response count), `read`/`write` are
-the backend storage ops (one ring op per command on the file/bdev
-backend — `0` for memory/null, which serve in-CPU); the remainder
-`sqes − send − recv − read − write` is keep-alive timers (the admin
-watchdog and each IO connection's traffic beacon, one op per keep-alive
-tick) + the mailbox doorbell. Rates are computed client-side from the monotonic counters,
-so a target restart
-between samples shows zeros, never garbage.
+| Field | Meaning |
+|-------|---------|
+| `parks` | idle `io_uring_enter` waits |
+| `sqes/park` | SQEs per syscall (batching); same meaning in totals and rates |
+| `send` / `recv` | network SQEs; gather send keeps `send` far below the response count |
+| `read` / `write` | backend storage SQEs: one per command on `file`, `0` on memory / null |
+| other SQEs | `sqes − send − recv − read − write` = keep-alive timers + mailbox doorbell |
+| queue rows | per cntlid + qid: read / write / flush / other commands, bytes, errors (IO path only; admin and fabrics rejects not counted). RDMA adds a WR row. |
+
+- Disconnected queues fold into the thread's `retired` totals.
+- Counters are per-thread `Cell`s read through a mailbox round trip; the
+  IO path pays no atomics or locks. A thread silent for 500 ms shows
+  `thread unresponsive`.
+- Rates are computed by the client; a target restart between samples
+  shows zeros, not garbage. `-i` cannot be combined with `--clear`.
+- `{"op":"GET_STATS","clear":true}` replies with totals, then zeros
+  everything.
 
 ## Connecting a Linux host
 
@@ -180,10 +187,10 @@ modprobe nvme-tcp
 nvme discover -t tcp -a <target-ip> -s 4420
 nvme connect  -t tcp -a <target-ip> -s 4420 -n nqn.2026-06.io.ioutgt:test \
               --nr-io-queues 4 [--hdr-digest] [--data-digest]
-nvme list
-…
 nvme disconnect -n nqn.2026-06.io.ioutgt:test
 ```
+
+For RDMA: `modprobe nvme-rdma`, `-t rdma`, no digest options.
 
 ## Load generator (development tool)
 
@@ -192,31 +199,34 @@ cargo run --release --example loadgen -- \
     --addr 127.0.0.1:14420 --conns 4 --qd 32 --bs 4096 --secs 10 --rw randread
 ```
 
-Raw NVMe/TCP client on the project's own codec: pipelines `--qd`
-commands per connection (`--conns` connections, one IO queue each)
-and reports IOPS plus p50/p99/p999 latency. `--rw randwrite` uses
-in-capsule writes for blocks ≤ 16 KiB and R2T-solicited H2CData for
-larger blocks (e.g. `--bs 131072`). Intended for loopback A/B
-work on the target itself — see `docs/perf-notes.md` for why fio
-through the test VM is not a useful target benchmark.
+A raw NVMe/TCP client on the project's codec. It opens `--conns` IO
+queues (default 4), keeps `--qd` commands in flight on each (32), and
+reports IOPS, bandwidth, and p50/p99/p999 latency. Other flags:
+`--addr` (`127.0.0.1:4420`), `--bs` (4096), `--secs` (10), `--rw
+randread|randwrite`, `--sqsize` (0 = qd; must be ≤ the target's
+`--io-queue-size`). Writes ≤ 16 KiB go in-capsule, larger ones use one
+R2T. It always connects to `nqn.2026-06.io.ioutgt:test`. Use it for
+loopback A/B work; `docs/perf-notes.md` explains why fio through the
+test VM is not a useful target benchmark.
 
 ## Test harnesses
 
 ```sh
-cargo test --workspace            # unit + in-process integration suites
-                                  #   (incl. io_verify: concurrent mixed-size
-                                  #    data-integrity torture on both write paths)
-testing/run_interop.sh            # full VM interop: discover/connect, fio
-                                  #   --verify matrix, mkfs/mount/fstrim/fsck
-testing/run_interop.sh ioutgt_fio # ONLY the fio data-integrity verify stage
-                                  #   IOUTGT_BACKEND=file|null|memory
-                                  #   IOUTGT_ENABLE_KILL=1  (kill/recovery test)
-                                  #   IOUTGT_SOAK_ONLY=N    (reconnect-leak gate)
-                                  #   IOUTGT_SOAK_CYCLES=N  (matrix soak length)
+cargo test --workspace             # unit + in-process tests (incl. io_verify)
+testing/run_interop.sh             # VM: discover/connect, fio --verify, fsck
+testing/run_interop.sh ioutgt_fio  # only the fio data-integrity stage
 sudo testing/capture-nvmet-fixtures.sh   # optional: kernel-nvmet pcap fixtures
 ```
 
-The VM harness binds port **14420** (4420 is the canonical NVMe port
-and is frequently owned by other targets on a development box) and
-publishes the port to the guest through the 9p marker
-directory; results land in `…/vmtest/data/tmp/ioutgt_result`.
+`run_interop.sh` runs the target on the host and the initiator in a
+virtme-ng guest, on port **14420** (4420 is often taken on a dev box).
+Host knobs: `IOUTGT_BACKEND=memory|null|file`, `IOUTGT_ENABLE_KILL=1`
+(kill/recovery), `IOUTGT_SOAK_ONLY=N` (N reconnects, then check RSS is
+flat), `IOUTGT_SEND_ZC=1`, `IOUTGT_IO_QUEUE_SIZE=N`,
+`IOUTGT_RECV_BUF_MB=N`, `IOUTGT_IO_THREADS=N`, `IOUTGT_PORT=N`.
+
+Env vars do not reach the guest. The port goes through the 9p marker
+directory `testing/vmtest/data/tmp/`, where guest results also land
+(`ioutgt_result`). Guest-side knobs such as `IOUTGT_SOAK_CYCLES`
+(connect-matrix soak length, default 100) need
+`VMTEST_GUEST_ENV="IOUTGT_SOAK_CYCLES=N"`.

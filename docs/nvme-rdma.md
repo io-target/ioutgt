@@ -1,329 +1,262 @@
 # NVMe/RDMA transport (`ioutgt-nvme-rdma`)
 
-Status: **built** (M15 transport + M16 perf + M17 adaptive `--poll`).
-A standalone binary on the shared `ioutgt-harness` pool; kernel-host
-interop green on soft-RoCE (VM gates) and mlx5 (two-NIC box), matching
-or beating nvmet-rdma on every single-job fio_perf phase on the test box
-(64k +38-44%, 4k within ±3%).
+A standalone binary on the shared `ioutgt-harness` queue-thread pool.
+Kernel-host interop works on soft-RoCE (rxe, VM tests) and mlx5.
 
-This doc covers only the RDMA-specific layer — memory registration, CQ
-draining through the reactor, RDMA-CM acceptance, and the recv/reap
-machinery. The machinery it sits on is documented elsewhere:
-
-- thread model, reactor, slot engine, transport contract —
-  [`architecture.md`](architecture.md) (§2, §4, §5.1)
-- NVMe model / dispatch / backends, reused unchanged from TCP —
-  [`architecture.md`](architecture.md) (§6, §7)
-- where this transport plugs into the shared base —
-  [`architecture.md`](architecture.md) (§5.1.2)
-- flow control vs nvmet / SPDK —
-  [`rdma-flow-control-nvmet-vs-spdk.md`](rdma-flow-control-nvmet-vs-spdk.md)
-
-Wire behavior mirrors kernel nvmet-rdma (`drivers/nvme/target/rdma.c`).
-Errors produce typed NVMe status CQEs or CM rejects, not panics or silent
-closes — except the paths the "Known v1 divergences" below call out, which
-surface as a torn-down queue.
+This doc covers only the RDMA layer. Shared parts:
+[`architecture.md`](architecture.md) §2, §4, §5.1 (threads, reactor,
+slots, transport contract), §5.1.2 (how RDMA plugs in), §6–§7 (NVMe
+model and backends, same as TCP);
+[`rdma-flow-control-nvmet-vs-spdk.md`](rdma-flow-control-nvmet-vs-spdk.md);
+[`usage.md`](usage.md) (flags). Wire behavior mirrors kernel nvmet-rdma
+(`drivers/nvme/target/rdma.c`). Errors become NVMe status CQEs or CM
+rejects, except the cases in [Known divergences](#known-divergences),
+which end as a torn-down queue.
 
 ## Wire protocol
 
-Mirrors kernel `drivers/nvme/target/rdma.c`. The host SENDs a command
-capsule (SQE + keyed SGL `{addr, rkey, len}` naming its registered
-buffer — the 16-byte keyed descriptor in the SQE `dptr` at offset 24:
-`addr@0`, 24-bit `len@8`, `rkey@11`; `parse_keyed_sgl`); the target
-moves data one-sided and SENDs the CQE back. No R2T, no C2HData PDUs,
-no digests.
+The host SENDs a command capsule. For host-resident data the SQE `dptr`
+(byte 24) holds a keyed SGL: `addr`@0 (le64), `len`@8 (24-bit),
+`rkey`@11, type@15 (`parse_keyed_sgl`). The target moves data one-sided
+and SENDs the CQE. No R2T, no data PDUs, no digests.
 
 ```text
  WRITE (host → target)               READ (target → host)
-
  host ──SEND capsule──► target       host ──SEND capsule──► target
-         claim tag, lease pool buf           claim tag, dispatch,
-         RDMA READ host buf → slot           backend fills slot
-         READ completion → submit            RDMA WRITE slot → host
-         dispatch, backend                   │
- host ◄──SEND CQE────── target       host ◄──SEND CQE (QP-ordered
-                                             after the WRITE)
+   claim tag, lease pool buffer        claim tag, dispatch,
+   RDMA READ host buf ─► slot          backend fills slot
+   READ done ─► submit, dispatch       RDMA WRITE slot ─► host
+ host ◄──SEND CQE────── target       host ◄──SEND CQE (QP-ordered after WRITE)
 ```
 
-Write-data placement forks on size:
+Host-to-target data (IO-queue `WRITE` / `DSM`) arrives one of two ways:
 
-- **≤ 4 KiB — inline in the capsule.** IOCCSZ advertises
-  `RDMA_INLINE_DATA_SIZE` (4 KiB) and SGLS sets the address-as-offset bit
-  (SAOS — what actually gates the host's `use_inline_data`). One ~100 ns
-  copy capsule → pool lease, no RDMA READ round-trip; the capsule's RECV
-  re-post is deferred until the copy (ring-safe: no response yet, so the
-  host can't reuse that SQ slot). This closed the last single-flow
-  4k-randwrite deficit vs nvmet.
-- **Larger — one-sided RDMA READ.** The target posts an RDMA READ into
-  the slot's pool-registered segments *without submitting the slot*;
-  submission defers to the READ completion (`submit_pending`), which wakes
-  the slot task against the now-filled slot.
+- **In-capsule, ≤ 4 KiB.** IOCCSZ advertises `RDMA_INLINE_DATA_SIZE`
+  (4 KiB); SGLS sets the address-as-offset bit, which makes the host use
+  inline data. The target copies the payload into a pool lease and
+  submits; no RDMA READ round trip. The capsule's RECV is re-posted
+  after the copy. That is safe: with no response yet, the host cannot
+  reuse the slot.
+- **Keyed SGL.** The target posts RDMA READs into the slot's pool
+  segments without submitting. The READ completion submits the slot
+  (`submit_pending`).
 
-Malformed SGLs (bad descriptor, out-of-bounds offset, zero length) fail
-without dispatch via a queued error CQE (`SGL_INVALID_TYPE` /
-`DATA_SGL_LEN_INVALID`).
+Bad SGLs fail without dispatch via a queued error CQE: wrong in-capsule
+descriptor type → `SGL_INVALID_TYPE|DNR`; zero length or past 4 KiB →
+`DATA_SGL_LEN_INVALID|DNR`.
 
 ## Bindings: sideway (verbs) + rdma-mummy-sys (CM)
 
+**Why not `ibverbs-sys` / `rdma-sys`?** Neither builds on the dev
+boxes: `ibverbs-sys` vendors rdma-core via cmake and needs libnl dev
+packages; `rdma-sys` pins a bindgen too old for current headers.
+
 **[`sideway`](https://github.com/RDMA-Rust/sideway)** (pinned `=0.4.3`)
-covers verbs: device / PD / MR / CQ + completion channel / RC QP. It
-links system rdma-core via pkg-config with a current bindgen — the
-`*-sys` alternatives don't build on the dev boxes (vendored cmake needs
-libnl dev packages; `rdma-sys` pins a bindgen too old for modern
-headers).
+links the system rdma-core via pkg-config with a current bindgen. It
+covers verbs: device, PD, MR, CQ + completion channel, RC QP.
 
-sideway's **CM** API can't do what an NVMe target needs — read
-CONNECT_REQUEST private data (`nvme_rdma_cm_req` carrying the qid),
-reply with private data, `reject` — so `cm.rs` drives librdmacm
-directly over `rdma-mummy-sys` (sideway's own FFI backend; types
-unify), mirroring sideway's naming for a mechanical future swap back
-once upstream grows `Event::private_data()`,
-`ConnectionParameter::setup_private_data`, `Identifier::reject`,
-`setup_send_with_inv`, and pre-established `DeviceContext` access.
-Three seams:
+sideway's CM API cannot read CONNECT_REQUEST private data
+(`nvme_rdma_cm_req`, which carries the qid), reply with private data, or
+`reject`. So `cm.rs` calls librdmacm through **`rdma-mummy-sys`**,
+sideway's own FFI layer (the types unify). It also supplies the CQ-event
+calls sideway does not wrap (req_notify / get_cq_event / ack). `cm.rs`
+copies sideway's names, so it can move back once sideway gains
+`Event::private_data()`, `ConnectionParameter::setup_private_data`,
+`Identifier::reject`, `setup_send_with_inv`, and access to an existing
+`DeviceContext`.
 
-- `Identifier::get_device_context()` — layout-asserted transmute to a
-  sideway `DeviceContext` (why the `=0.4.3` pin).
-- `get_qp_attr` wraps `rdma_init_qp_attr`; attrs applied via raw
-  `ibv_modify_qp` through sideway's `qp()` accessor.
-- `SEND_WITH_INV` — one raw extended-verbs pair
-  (`wr.rs::wr_send_with_inv`); used when the host's SGL requests
-  remote invalidation (`SGL_FMT_INVALIDATE`).
+| Raw seam | Where |
+|----------|-------|
+| cm_id `ibv_context` → sideway `DeviceContext` (layout-asserted transmute; reason for the exact pin) | `Identifier::get_device_context()` |
+| CM QP attributes: `rdma_init_qp_attr`, applied with raw `ibv_modify_qp` | `get_qp_attr` |
+| `SEND_WITH_INV` when the host SGL asks for remote invalidation | `wr.rs::wr_send_with_inv` |
 
 ## Threading: CM thread → control thread → queue thread
 
-The binary runs on the shared harness pool via
-`ioutgt_harness::spawn::<RdmaTransport>` — multi-core queues, control
-socket, `ConnPermit`, idle-teardown, same as TCP. Where TCP hands a socket
-straight from the control thread to a queue thread, RDMA inserts a third
-thread first. The reason: the RDMA-CM event channel is awaited by parking
-its fd on an io_uring `POLL_ADD` (`CmChannel::next_event`), but the harness
-control loop is plain Tokio with no reactor. So `bind` spawns a dedicated
-**CM reactor thread**, and a connection crosses all three — one job each:
-
-- **CM thread** (`cm_thread_main`, own reactor) — owns the one CM event
-  channel (it multiplexes every cm_id) and runs `RdmaListener::accept`:
-  validate + adopt (or typed-`rdma_reject`) each `CONNECT_REQUEST`, ack
-  `ESTABLISHED`, and on `DISCONNECTED` send the DREP + fire the queue's
-  `stop` + prune. Emits one `RdmaRaw` per good connect; never touches a QP.
-- **Control thread** (harness plain-Tokio loop, shared with TCP) — bridges
-  CM → queue: `accept` drains the CM→control mpsc, `handshake` wraps the
-  `RdmaRaw` as an `RdmaConn` (no wire I/O — the fabrics Connect arrives later
-  over the QP), and the harness routes by qid, exactly as TCP: **qid 0 →
-  admin thread, qid n → io thread `(n-1) % N`**.
-- **Queue thread** (pinned; owns this queue's io_uring) — `run_conn` does
-  everything verbs-bound: build the QP on the cm_id's device, drive
-  `INIT → RTR → RTS`, prime RECVs + arm the CQ *before* `rdma_accept`, then
-  run the reap loop + slot tasks (the "Queue pipeline" section below).
+The CM event channel is awaited with io_uring `POLL_ADD`, but the
+harness control loop is plain Tokio without a reactor. So `bind` starts
+a **CM thread** (`ioutgt-rdma-cm`) with its own reactor:
 
 ```text
-  CM thread — cm_thread_main, own io_uring reactor
-  │ RdmaListener::accept   (one CM channel multiplexes all cm_ids)
-  │   CONNECT_REQUEST → parse CmReq; bad recfmt/len → typed
-  │                     rdma_reject; else adopt the child cm_id
-  │   ESTABLISHED     → ack
-  │   DISCONNECTED    → DREP, fire the conn's stop, prune conns
-  ▼   RdmaRaw { id (cm_id), qid, hsqsize, stop } ─ bounded mpsc (≤256) ─►
+ CM thread (own io_uring)
+ │ bind: retry rdma_bind_addr up to 120 × 250 ms (rxe GID may be late)
+ │ RdmaListener::accept   (one CM channel serves all cm_ids)
+ │   CONNECT_REQUEST ─► parse CmReq; bad recfmt / length ─► typed reject
+ │                      ok ─► adopt child cm_id, keep a ConnSlot
+ │   ESTABLISHED     ─► ack
+ │   DISCONNECTED    ─► DREP, fire `stop`, drop the ConnSlot
+ ▼ RdmaRaw {cm_id, qid, hsqsize, stop} ── bounded mpsc (256) ──►
 
-  control thread — harness plain-Tokio loop (shared with TCP)
-  │ accept()     drain the mpsc → one RdmaRaw
-  │ handshake()  wrap as RdmaConn   (no wire I/O; Connect comes later)
-  │ route by qid    qid 0 → admin thread,   qid n → io thread (n-1) % N
-  ▼   RdmaConn (Send) ──────────────────────────────────────────────►
+ control thread (harness plain Tokio, same as TCP)
+ │ handshake = wrap as RdmaConn (no wire IO; Connect comes over the QP)
+ ▼ route: qid 0 ─► admin thread, qid n ─► IO thread (n-1) % N ──►
 
-  queue thread — pinned; its io_uring reaps this queue's completions
-  │ run_conn:
-  │   build PD / comp-channel / CQ / QP on the cm_id's device
-  │   INIT → RTR → RTS         (CM-derived QP attributes)
-  │   prime RECVs + arm CQ     ── BEFORE rdma_accept, so the host's
-  │                               first capsule is never lost
-  │   rdma_accept              (reply CmRep{crqsize}; initiator_depth arg)
-  │   run(): reap loop + per-tag slot tasks
+ queue thread (pinned)  run_conn:
+   clamp depth (admin ≤ 32, IO ≤ --io-queue-size)
+   build PD, comp channel, CQ, QP on the cm_id's device
+   INIT ─► RTR ─► RTS (CM attributes)
+   post all RECVs + arm CQ   ← before rdma_accept: first capsule is safe
+   rdma_accept (CmRep crqsize = depth-1)
+   run(): bootstrap Connect, then reap loop + slot tasks
 ```
 
-The cm_id makes both hops: created and pumped for lifecycle events on the
-CM thread, but its QP is built and `rdma_accept`ed on the queue thread. It
-travels as the `Send` `RdmaRaw`/`RdmaConn` (`Identifier: Send + Sync`;
-librdmacm cm_id operations are thread-safe).
+The cm_id crosses threads inside the `Send` types `RdmaRaw` /
+`RdmaConn`; librdmacm cm_id calls are thread-safe.
 
-Accept-time QP details: admin depth clamped to 32; the reply's
-`initiator_depth` = the QP's real `max_rd_atomic` (a hardcoded value
-here once caused reconnect storms);  CQs are spread across completion
-vectors (admin on 0, IO by qid; rxe falls back to 0).
+## QP and CQ sizing
+
+| Item | Value | Why |
+|------|-------|-----|
+| `max_send_sge`, `max_recv_sge` | 1 | Every WR is single-SGE. A bigger cap enlarges each mlx5 send WQE; `max_send_wr` × WQE then overruns `max_qp_wr` (8192) and `ibv_create_qp` fails `EINVAL`. rxe does not check this. |
+| `max_send_wr` | 2 × pool pages + depth + 16, clamped to 2 × depth + 8 ..= 16384 | one data WR per contiguous pool run + one SEND per slot |
+| `max_recv_wr` | depth + 8 | |
+| CQ entries | send WRs + depth + 24 | a flush reports every WR |
+| Completion vector | qid; 0 if rejected (rxe) | spreads interrupts; admin keep-alive is not starved by IO |
+| `initiator_depth` (accept) | the QP's `max_rd_atomic` | must match, or the host NAKs extra READs → reconnect storm |
+| `responder_resources` | 0 | the host never READs the target |
+| RC ACK timeout | IO: 20 (≈ 4.3 s); admin: CM default | long write bursts no longer exhaust retries; admin keep-alive recovers fast |
+
+`post_sge_runs` posts one RDMA READ/WRITE per contiguous pool run (an
+unfragmented lease is one WR). This also avoids an rdma-core rxe
+multi-SGE bug.
 
 ## Queue pipeline (`target.rs`)
 
-`RdmaQueue` joins `QueueCore<Sqe>` with the QP and four MRs:
+`RdmaQueue` = `QueueCore<Sqe>` + QP + four MRs:
 
 | MR | Covers | Used by |
 |----|--------|---------|
-| pool arena | data pool (also an io_uring fixed buffer) | RDMA READ target, RDMA WRITE source |
-| recv bufs | per-slot command-capsule buffers | RECV |
-| resp bufs | per-slot CQE staging | SEND |
-| cdata buf | admin Connect-data landing zone | RDMA READ (keyed-SGL ConnectData) |
+| pool arena | data pool (also an io_uring fixed buffer) | READ target, WRITE source |
+| recv bufs | per slot: 64 B SQE + 4 KiB | RECV |
+| resp bufs | per slot: 16 B CQE | SEND |
+| cdata buf | admin Connect data | READ |
 
-(Connect carries a 1024-byte `ConnectData`: IO queues send it
-in-capsule; the admin host sends it host-resident via keyed SGL, RDMA
-READ into the cdata buffer before controller bootstrap.)
+**Bootstrap.** The first RECV is the Connect. IO queues send its 1024 B
+data in-capsule; the admin host sends it by keyed SGL, so the target
+RDMA-READs it into the cdata buffer first.
 
-Work-request ids encode the WR class + owner, the same trick as TCP's
-TTAG = slot index (no lookup maps):
+**wr_id** = `kind << 40 | low32` (no lookup maps): RECV (1) → recv
+buffer index; SEND (2), WRITE (3), READ (4) → tag. READ is a request WR
+and is not counted in `inflight[]`.
 
-```text
- wr_id = kind << 40 | low32      RECV         → recv-buffer index
-                                 SEND / WRITE → tag
-                                 READ         → tag  (request WR — not
-                                                counted in inflight[])
-```
-
-The **reap loop** is the sole owner of the QP, `inflight[]`, and the
-recv/response buffers; slot tasks only hold `Rc<QueueCore>` + the
-`SendList` and post nothing. Commands execute on preallocated per-tag
-tasks (as on TCP) — required, not a perf choice: a parked Async Event
-Request would stall inline dispatch, but only idles its own slot task.
-A per-tag `JoinSet` aborts every slot task when it drops at `run()`
-exit.
+**Ownership.** The reap loop alone owns the QP, `inflight[]`, and the
+recv/response buffers. One preallocated task per tag runs
+`await_command → dispatch::execute → begin_respond → push`; slot tasks
+post nothing. This is required: a parked Async Event Request must idle
+only its own task. A `JoinSet` aborts them when `run()` exits.
 
 ```text
- run() — select! over five arms:
-   comp-channel readiness (multishot POLL_ADD) ─► poll CQ, process CQEs
-   park-probe staged CQEs (--poll spin)        ─► same drain
-   SendList.next()                             ─► post responses
-   stop.notified()                             ─► teardown
-   backstop timer (1 s)                        ─► keep-alive watchdog
-                                                  every 2nd tick ≈ 2 s
+ run(): select! over
+   comp channel ready (multishot POLL_ADD) ─► poll CQ, handle CQEs
+   park-probe staged CQEs                  ─► same
+   response SendList                       ─► yield once, take all,
+                                              post on one doorbell
+   stop.notified() (CM DISCONNECTED)       ─► teardown
+   backstop, every 1 s                     ─► re-arm + re-drain CQ,
+                                              watchdog every 2nd tick
+ any failed completion (flush or error)    ─► teardown
 ```
 
-Doorbells are batched: all RDMA READs from one CQ drain go out on one
-`ibv_post_send`, and all drained responses (WRITE + SEND pairs) on
-another. Per-class WR counts and log2 batch-size histograms are
-exported in `GET_STATS` under `"wr"`.
-
-A tag is released only when **both** signaled response WRs (WRITE and
-SEND; SEND alone for data-less commands) have completed —
-`inflight[tag]` — i.e. when the NIC provably no longer references slot
-memory (transport-contract obligation 5). The response SEND carries
-the Solicited flag (host solicited-only CQs take an interrupt) and
-becomes SEND_WITH_INV when the host requested invalidation.
+- **Park probe:** at the reactor's sleep point the probe drains the CQ,
+  so under load no comp-channel event is needed. Before sleep it arms
+  the CQ and drains again. The backstop covers lost events (userspace
+  verbs has no `IB_CQ_REPORT_MISSED_EVENTS`).
+- **Doorbells:** per CQ poll, all RDMA READs go on one
+  `ibv_post_send`; per wake, all responses (WRITE + SEND) on another.
+  `GET_STATS` shows WR counts and batch histograms under `"wr"`.
+- **Tag release:** only when **both** signaled response WRs complete
+  (WRITE + SEND; SEND alone without data). Then the NIC no longer reads
+  slot memory (transport contract, obligation 5). The SEND sets
+  `IBV_SEND_SOLICITED` (the host CQ wakes only on solicited events) and
+  becomes `SEND_WITH_INV` when the host asked for invalidation.
 
 ## Backpressure: park, never drop
 
-Two transient-full conditions defer a command instead of failing it,
-mirroring nvmet's `rsp_wr_wait_list` / SPDK's pending queues (see
-`rdma-flow-control-nvmet-vs-spdk.md`):
+Like nvmet's `rsp_wr_wait_list` and SPDK's pending queues:
 
-- **`parked` — all slot tags held.** The response SEND frees the
-  host's SQ slot before our own SEND completion releases the tag, so a
-  conforming host at full depth can deliver command N+1 while every
-  tag is busy. Capsules park and drain oldest-first as tags free;
-  exceeding the negotiated depth outright stays fatal.
-- **`pool_wait` — pool lease unavailable.** A write's lease must come
-  from the registered arena (it is the RDMA READ's local target; heap
-  would be unregistered) and the pool is deliberately smaller than
-  depth × MDTS. The command parks (tag already claimed) and retries
-  front-only as completions release leases. The old
-  fail-with-`DATA_XFER_ERROR|DNR` turned full-depth write bursts into
-  host EIOs.
+| Queue | When | Behavior |
+|-------|------|----------|
+| `parked` | no free tag | The response SEND frees the host's SQ slot before our SEND completion frees the tag, so a correct host can send one more command. Park; drain oldest-first. More parked than the depth → host broke the depth → fatal. |
+| `pool_wait` | write lease does not fit | The lease must be in the registered arena (heap is not registered), and the pool is smaller than depth × MDTS on purpose. Keep the tag; retry front-first as leases free. |
+
+After each CQ poll: retry `pool_wait`, then un-park, then flush READs —
+so freed pages go first to commands that hold tags, and un-parked
+writes share the READ doorbell.
 
 ## Teardown and host loss
 
-Our QP is built manually and bound via `rdma_accept`'s `qp_num`, so it
-is *not* cm_id-associated: `rdma_disconnect` doesn't flush it and a
-host disconnect produces no flushed completions. Teardown signals:
+The QP is built by hand and passed to `rdma_accept` by number, so it is
+not tied to the cm_id: `rdma_disconnect` does not flush it.
 
-- **Graceful (DREQ)**: the CM thread's Disconnected arm sends the DREP,
-  prunes the connection's `ConnSlot` from `conns` (bounded across
-  reconnect churn — soak-tested), and fires the connection's
-  `stop: Arc<Notify>`. The reap loop ends on `stop`, resolves parked
-  AERs (`ctx.close()`), and drains in-flight dispatches
-  (`executing() > 0`, bounded) before freeing — a backend op can't
-  target the pool arena as it's freed. The stop is a bare `Notify`
-  (not the mailbox doorbell), so a fully idle queue may only observe
-  it at the ~1 s park backstop; routing it through the mailbox would
-  make teardown prompt (the harness mailbox-only invariant covers the
-  data path, and this is a second cross-thread wake channel).
-- **Abrupt (host vanishes, no DREQ)**: nothing on the QP or CM
-  notices, so the backstop's keep-alive watchdog (every 2nd tick,
-  ≈ 2 s) covers it: an admin queue silent past KATO×2 + one keep-alive
-  tick tears down and removes its controller from the registry; IO
-  queues whose controller has left the registry follow — a dead host's QPs, permits
-  and slots all recycle. "Silent" here means the admin queue alone: this
-  transport does not publish IO-queue traffic to the watchdog, so (unlike
-  TCP) it does not advertise `CTRATT.TBKAS` and its hosts keep sending
-  Keep Alive commands.
+| Trigger | Path |
+|---------|------|
+| Graceful (DREQ) | CM thread sends DREP, drops the `ConnSlot`, fires `stop` |
+| Failed completion | reap loop ends; non-flush errors log WR class + stashed SGL |
+| Host vanished | watchdog (≈ 2 s): admin silent > KATO×2 + one tick → down; IO queue whose controller left the registry → down |
 
-`RdmaQueue::drop` drains the comp channel before destroying the CQ
-(`ibv_destroy_cq` hangs on unacked events); field order in the struct
-is the verbs destruction order and is load-bearing.
+`stop` is a bare `Notify`, not the mailbox, so a fully idle queue may
+see it only at the next backstop (≤ 1 s). The watchdog sees only admin
+traffic, so RDMA does **not** advertise `CTRATT.TBKAS`; hosts keep
+sending Keep Alive.
+
+Teardown: remove the park probe → `ctx.close()` (resolve AERs) → admin
+removes its controller from the registry (so IO queues follow fast) →
+wait up to 10 s for executing slots (a backend op may target the arena)
+→ timed out: leak queue and tasks; else unregister the pool buffer and
+drop. `Drop` drains the comp channel before the CQ is destroyed
+(`ibv_destroy_cq` hangs on unacked events). Struct field order is the
+verbs destroy order; do not change it.
 
 ## Poll mode (`--poll`)
 
-Opt-in adaptive busy-poll: while a queue has commands in flight (plus
-a 200 µs grace), the reactor's park hook spins — draining the CQ via
-the park-probe each pass and entering the kernel with `GETEVENTS` so
-`DEFER_TASKRUN` completions (backend IO, mailbox) keep flowing —
-instead of sleeping on comp-channel events. An idle queue stops
-burning its core within the grace; the next comp event resumes the
-spin. The admin queue never spins. Measured (single job 4k, SSD): qd1
-randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs; qd128 unchanged.
-A spinning io-thread owns its core — don't share it with benchmark
-clients.
+IO queues only. While commands are in flight, plus 200 µs
+(`SPIN_GRACE`), the park hook spins: it drains the CQ and enters the
+kernel with `GETEVENTS`, so `DEFER_TASKRUN` work (backend IO, mailbox)
+keeps flowing. When idle it sleeps on events again. The admin queue
+never spins (its parked AER keeps a slot busy). A spinning thread owns
+its core; keep benchmark clients off it.
 
 ## CLI
 
-Mirrors the TCP binary (`--config`, `--listen`, `--subsys-nqn`,
-`--backend`, `--mem-size-mb`, `--io-queue-size`, `--queue-buf-mb`,
-`--io-threads`, `--no-pin`, `--control-socket`,
-`--idle-teardown-secs`), plus `--poll`; TCP-only knobs (digests,
-`--send-zc`, `--recv-buf-mb`) are absent. The `ctl`/`list`/`stat`
-subcommands are shared through `ioutgt_harness::client`.
+Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
+`--recv-buf-mb`; plus `--poll`. Default socket
+`$XDG_RUNTIME_DIR/ioutgt-rdma.sock` (else `/tmp/ioutgt-rdma.sock`).
+`ctl` / `list` / `stat` are shared (`ioutgt_harness::client`). See
+[`usage.md`](usage.md).
 
-## Known v1 divergences (deferred)
+## Known divergences
 
-- `conns` is pruned only on a graceful Disconnected; an abrupt host
-  loss leaves the listener-side `ConnSlot` (the queue itself tears
-  down via the watchdog). A periodic weak-ref sweep would bound it.
-- `staged_len` clamps to `min(keyed SGL len, MDTS)` but never
-  cross-checks the command's NLB-derived length; an undersized host
-  SGL surfaces as an RDMA remote-access-error completion (→ queue
-  teardown), not a clean NVMe `DATA_XFER_ERROR`. RDMA protection
-  prevents any local memory-safety issue.
-- Over `MAX_CONNECTIONS` the harness drops the connection without
-  `rdma_reject`, so the host times out instead of a clean CM reject.
-  (Malformed connects *do* get a typed reject.)
-- `bind` reports the configured listen address verbatim — `--listen
-  …:0` would misadvertise port 0.
+| Gap | Effect |
+|-----|--------|
+| `conns` pruned only on graceful DISCONNECTED | abrupt host loss leaves its `ConnSlot` (the queue still tears down via the watchdog); a weak-ref sweep would fix it |
+| `staged_len` = min(SGL len, MDTS), not checked against NLB | an undersized host SGL ends in an RDMA remote-access error → queue teardown, not `DATA_XFER_ERROR`; RDMA protection keeps local memory safe |
+| over `MAX_CONNECTIONS` (256) the harness drops the connection without `rdma_reject` | host times out instead of a CM reject (malformed connects *do* get one) |
+| `bind` returns the configured address | `--listen …:0` would advertise port 0 |
 
 ## Testing
 
-| Gate | Script | What it proves |
-|------|--------|----------------|
-| verbs loopback | `testing/run_rdma_loopback.sh` | the verbs layer alone, rxe loopback in the VM |
-| bring-up | `testing/run_rdma_connect.sh` | rxe + kernel host: discover → connect → write/read-back `cmp` → fio verify → disconnect |
-| A/B correctness | `testing/run_rdma_compare.sh` | same driver against ioutgt **and** nvmet-rdma (loop bdev backends; guest tmpfs can't host either file backend) |
-| box perf | `testing/two_nic/realwire_rdma.sh` | two real mlx5 NICs, forced wire, fio/fio_perf vs nvmet-rdma |
+| Gate | Script | Proves |
+|------|--------|--------|
+| verbs loopback | `testing/run_rdma_loopback.sh` | verbs layer alone, rxe in the VM |
+| bring-up | `testing/run_rdma_connect.sh` | rxe + kernel host: discover, connect, write/read-back `cmp`, fio verify, disconnect |
+| A/B | `testing/run_rdma_compare.sh` | same driver vs ioutgt **and** nvmet-rdma (loop bdevs; guest tmpfs cannot back either file backend) |
+| box perf | `testing/two_nic/realwire_rdma.sh` | mlx5, fio / fio_perf vs nvmet-rdma; `ibperf` = raw link baseline |
 
-VM gotcha: the guests re-add the netdev IP after `rdma link add` to
-force the rxe RoCEv2 GID to populate, which otherwise races bind on
-some boots.
+`testing/common/common.sh` picks the fabric with `TRANSPORT=tcp|rdma`;
+for rdma it ignores the digest and send-zc knobs. The `fio_verify` verb
+is the data-integrity gate.
 
-`testing/common/common.sh` selects the fabric via `TRANSPORT=tcp|rdma`
-(binary, kernel modules, `addr_trtype`, `nvme -t`; forces digests +
-zero-copy send off for rdma). The `fio_verify` verb is the
-data-integrity gate (mixed 4k–128k writes at pool-exhausting pressure
-+ crc32c read-back); `ibperf` is the raw link baseline.
+Gotchas:
 
-Box gotchas baked into the two-NIC driver:
-
-- nvmet-rdma's CM listener is hardcoded to `init_net`, so the target
-  stays in the root netns and only the initiator NIC is isolated
-  (`rdma system set netns exclusive` — which needs a quiesced host:
-  any other netns, e.g. systemd `PrivateNetwork`, makes it `EBUSY`).
-- A freshly-added RoCEv2 GID reaches the rdma_cm cache only after a
-  netdev **carrier** event; the driver link-flaps and re-adds the IP,
-  else `rdma_bind_addr` returns `EADDRNOTAVAIL` (identical for ioutgt,
-  nvmet-rdma, and `rping`).
-- Host network management can destroy the fabric mid-run: the
-  historical "64k congestion wedge" was NetworkManager's DHCP loop
-  flushing the test IP/GID — see `rdma-64k-congestion-wedge.md`.
-
+- **rxe (VM):** the guest re-adds the netdev IP after `rdma link add` so
+  the RoCEv2 GID appears; otherwise bind can race it.
+- **nvmet-rdma** listens only in `init_net`, so the target stays in the
+  root netns and only the initiator NIC moves. `rdma system set netns
+  exclusive` fails with `EBUSY` if any other netns exists (e.g. systemd
+  `PrivateNetwork`).
+- **New RoCEv2 GID** reaches the rdma_cm cache only after a carrier
+  event. The driver flaps the link and re-adds the IP; else
+  `rdma_bind_addr` fails `EADDRNOTAVAIL` (same for nvmet-rdma, `rping`).
+- **Network managers** can remove the test IP/GID mid-run; the old
+  "64k congestion wedge" was NetworkManager's DHCP loop
+  ([`rdma-64k-congestion-wedge.md`](rdma-64k-congestion-wedge.md)).
