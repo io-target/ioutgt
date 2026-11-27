@@ -147,7 +147,8 @@ fn ddgst_mismatch_fails_command_keeps_connection() {
     io.stream().write_all(&frame).unwrap();
 
     // The command fails with DATA_XFER_ERROR; the connection stays up,
-    // as nvmet does (there is no NVMe/TCP data-digest-error FES).
+    // by design: kernel nvmet raises a fatal controller error instead
+    // (there is no NVMe/TCP data-digest-error FES).
     let cqe = io.recv_response();
     assert_eq!(cqe.cid.get(), 5);
     assert_eq!(

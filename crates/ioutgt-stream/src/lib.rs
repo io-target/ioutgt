@@ -18,7 +18,7 @@
 //!
 //! Sits above `ioutgt-core` (slot engine) and `ioutgt-uring` (reactor)
 //! in the DAG, keeping both leaves free of each other — see the crate
-//! map in `docs/architecture.md` §4.
+//! map in `docs/architecture.md` §3.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};

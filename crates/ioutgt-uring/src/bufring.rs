@@ -310,7 +310,7 @@ impl BufRing {
         let i = (bid & BUF_MASK) as usize;
         self.awaiting[i].set(false);
         // Fresh buffer: the kernel restarts its per-buffer offset at 0, so the
-        // shared running offset must reset in lockstep.
+        // running offset must reset in lockstep.
         self.recv_off[i].set(0);
         #[cfg(any(test, feature = "test-helpers"))]
         self.provided_count[i].set(self.provided_count[i].get() + 1);
