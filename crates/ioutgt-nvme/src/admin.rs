@@ -18,7 +18,8 @@ use crate::dispatch::{AdminState, ConnCtx, Outcome};
 use ioutgt_core::backend::{Backend, Topology};
 use ioutgt_core::subsystem::TransportType;
 
-/// KAS granularity: 10 seconds in 100ms units, as nvmet.
+/// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
+/// `NVMET_KAS` = 10, i.e. 1 second.)
 const KAS_UNITS: u16 = 100;
 
 fn ascii_pad(dst: &mut [u8], src: &str) {

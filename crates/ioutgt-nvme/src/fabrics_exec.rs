@@ -197,7 +197,7 @@ fn property<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe, fct: u8) -> Outcome {
     if fct == fctype::PROPERTY_GET {
         let value: u64 = match offset {
             prop::CAP => admin.regs.borrow().cap,
-            // NVMe 1.3.0, as kernel nvmet.
+            // NVMe 1.3.0. (Kernel nvmet reports NVMET_DEFAULT_VS = 2.1.0.)
             prop::VS => 0x0001_0300,
             prop::CC => u64::from(admin.regs.borrow().cc()),
             prop::CSTS => u64::from(admin.regs.borrow().csts()),

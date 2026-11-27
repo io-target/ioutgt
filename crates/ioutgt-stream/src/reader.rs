@@ -20,9 +20,10 @@
 //!
 //! - **Classic**: one scratch buffer refilled by a plain `recv`; the
 //!   direct-into-caller `recvmsg` path lives here.
-//! - **Ring**: a multishot `recv` drawing from the thread's shared
-//!   [`BufRing`]; each [`fill`](StreamReader::fill) hands back the next
-//!   ring chunk and recycles the previous one. No per-recv submission and
+//! - **Ring**: a multishot `recv` drawing from this connection's own
+//!   [`BufRing`] (one ring per connection, never shared); each
+//!   [`fill`](StreamReader::fill) hands back the next ring chunk and
+//!   recycles the previous one. No per-recv submission and
 //!   (a later phase) the chunk can be retained zero-copy for write payloads.
 //!
 //! The reader holds no protocol or slot state: it deals in raw byte
@@ -64,10 +65,9 @@ struct Cur {
 /// Provided-buffer-ring backing: a multishot recv plus the chunk in hand.
 ///
 /// The per-buffer running offset under the incremental ring lives on the
-/// shared [`BufRing`], not here: every connection on this reactor thread
-/// draws from the same `bgid`, and the kernel advances one offset per buffer
-/// shared by all of them — a per-reader offset would desync the moment two
-/// connections touch the same buffer.
+/// [`BufRing`], not here. The ring belongs to this one connection (its own
+/// `bgid`), so it is the ring's only consumer and the offset it tracks can
+/// never desync.
 struct RingMode {
     ring: Rc<BufRing>,
     /// Armed multishot recv; `None` between (re-)arms.
@@ -126,7 +126,7 @@ impl StreamReader {
         matches!(self.mode, Mode::Ring(_))
     }
 
-    /// The thread's ring (ring mode only) — for re-providing a retained
+    /// This connection's ring (ring mode only) — for re-providing a retained
     /// chunk and querying geometry.
     pub fn ring(&self) -> Option<&Rc<BufRing>> {
         match &self.mode {
@@ -270,7 +270,7 @@ impl RingMode {
                 let start = cur.off + cur.pos;
                 let len = cur.len - cur.pos;
                 // SAFETY: [start, start+len) lies within buffer `bid` (the
-                // kernel filled it at the shared running offset), alive until
+                // kernel filled it at the ring's running offset), alive until
                 // we re-provide it (only once fully consumed).
                 let win =
                     unsafe { std::slice::from_raw_parts(self.ring.buf(cur.bid).add(start), len) };
@@ -302,8 +302,8 @@ impl RingMode {
                     }
                     let len = chunk.len as usize;
                     // This chunk begins at the buffer's running offset; advance it
-                    // now (while BUF_MORE keeps the buffer filling) so a sibling
-                    // drawing the next chunk sees the right offset. A retired
+                    // now (while BUF_MORE keeps the buffer filling) so the
+                    // next chunk drawn from it sees the right offset. A retired
                     // buffer (BUF_MORE clear) isn't advanced — recv_done
                     // re-provides it and the offset resets.
                     let off = self.ring.recv_off(chunk.bid);

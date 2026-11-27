@@ -213,7 +213,7 @@ fn tail_zero_whole_payload_with_header() {
 
 /// DDGST mismatch confined to the direct tail: payload bytes intact,
 /// digest corrupted. The command fails with DATA_XFER_ERROR|DNR and
-/// the connection stays up (as nvmet) — both for a single-segment tail
+/// the connection stays up (unlike nvmet) — both for a single-segment tail
 /// and for a tail delivered as multiple short chunks (the kernel
 /// assembles them under MSG_WAITALL before the warm CRC pass).
 #[test]

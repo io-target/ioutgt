@@ -106,8 +106,9 @@ pub struct AdminState<B> {
 impl<B> AdminState<B> {
     /// Keep-alive verdict: `Some(silent_ms)` when the host has been quiet
     /// past KATO×2 + one [`keepalive_tick`] of grace for the poll
-    /// granularity (mirrors nvmet's timer). `None` when KATO is disabled
-    /// (0, e.g. a persistent discovery controller) or still alive.
+    /// granularity. Deliberately longer than nvmet, whose timer is armed at
+    /// 1×KATO. `None` when KATO is disabled (0, e.g. a persistent discovery
+    /// controller) or still alive.
     ///
     /// Called only from this controller's keep-alive watchdog, once per
     /// tick: it consumes the traffic flag, so two callers would race for

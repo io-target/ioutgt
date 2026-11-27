@@ -67,7 +67,8 @@ pub(crate) fn sqsize_cap(qid: u16, io_queue_size: u16) -> u16 {
     }
 }
 
-/// MAXH2CDATA we advertise in ICResp (16 MiB, as kernel nvmet).
+/// MAXH2CDATA we advertise in ICResp: 16 MiB. Kernel nvmet advertises
+/// `NVMET_TCP_MAXH2CDATA` = 0x400000 (4 MiB; its comment says "16M").
 pub const MAX_H2C_DATA: u32 = 0x40_0000 * 4;
 
 #[cfg(test)]

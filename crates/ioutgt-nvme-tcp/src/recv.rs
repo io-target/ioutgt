@@ -209,9 +209,12 @@ impl DdgstPhase {
         }
         let wire = u32::from_le_bytes(self.have);
         if wire != self.expected {
-            // There is no NVMe/TCP "data digest error" FES; nvmet
+            // There is no NVMe/TCP "data digest error" FES. ioutgt
             // completes the offending command with
-            // NVME_SC_DATA_XFER_ERROR and keeps the connection.
+            // NVME_SC_DATA_XFER_ERROR and keeps the connection; kernel
+            // nvmet instead sets NVME_SC_CMD_SEQ_ERROR and returns
+            // -EPROTO (nvmet_tcp_try_recv_ddgst), which raises a fatal
+            // controller error and kills the whole controller.
             // Executing the write is skipped so corrupt data never
             // reaches the backend.
             let cid = queue.slot(self.tag).cmd().cid.get();
@@ -650,7 +653,8 @@ async fn handle_capsule_cmd(
     // within the negotiated depth (max outstanding <= sqsize < tag count).
     // await_tag cannot deadlock (release never depends on the recv path);
     // even a genuinely over-submitting host is correctly flow-controlled,
-    // not killed. This mirrors kernel nvmet, which never terms on depth.
+    // not killed. Kernel nvmet differs: out of commands, nvmet_tcp_get_cmd
+    // fails and the receive path errors out with -ENOMEM.
     let tag = queue.await_tag().await;
     let slot = queue.slot(tag);
     if data_len > 0 {
