@@ -1,464 +1,300 @@
 # ioutgt vs Linux kernel nvmet — design comparison
 
-Reference sources: `drivers/nvme/target/{core.c,tcp.c,fabrics-cmd.c,
-admin-cmd.c,discovery.c,io-cmd-bdev.c,io-cmd-file.c,nvmet.h}` (studied
-at the start of the project and mirrored where interop depends on it).
-Format per the project specification: for each subsystem — Linux
-design, ioutgt design, differences, benefits, risks.
+This file maps ioutgt's design onto kernel nvmet, subsystem by subsystem:
+what each side does, and why ioutgt differs. For *what is missing* and
+*where ioutgt is ahead*, ranked, see
+[`nvmet-gap-analysis.md`](nvmet-gap-analysis.md).
 
-Status: current as of the gather-send and direct-to-slot recv work
-(2026-06; §2 reflects both), the nvmet-JSON multi-port config
-work (2026-07; §9) and the VWC / bdev discard / LBA-probe / topology
-series (2026-08; §4, §5). Benchmark-backed claims are limited
-to ioutgt-internal A/B measurements (`docs/perf-notes.md`); the
-head-to-head against nvmet is deferred (`docs/benchmark-plan.md`).
+- **nvmet source:** `drivers/nvme/target/` (`core.c`, `tcp.c`, `rdma.c`,
+  `admin-cmd.c`, `fabrics-cmd.c`, `discovery.c`, `io-cmd-bdev.c`,
+  `io-cmd-file.c`, `nvmet.h`), checked against v7.4-rc2. References name
+  functions, not line numbers.
+- **ioutgt source:** `crates/` on `main` at `e12c64b` (2026-08-30).
+- **Performance:** head-to-head real-wire numbers against nvmet are the
+  README tables (method: `docs/benchmark-plan.md`); internal A/B numbers
+  are in `docs/perf-notes.md`.
 
 ---
 
 ## 1. Command lifecycle and request tracking
 
-**Linux.** `struct nvmet_req` embedded in a transport command
-(`nvmet_tcp_cmd`), preallocated per queue at install time
-(`nvmet_tcp_alloc_cmds`, one per SQ entry). Lifecycle:
-`nvmet_req_init → req->execute() → nvmet_req_complete`, with a
-`percpu_ref` per SQ guarding teardown, `cmpxchg`-based sqhd
-accounting, and a lock-free `llist` carrying completions from
-executor context to the send side.
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Per-command state | `struct nvmet_req` inside `nvmet_tcp_cmd`; `nvmet_tcp_alloc_cmds` preallocates `2 × sqsize` per queue | `Slot<Sqe>` array sized from the negotiated sqsize, preallocated at queue install |
+| Execution model | explicit state machine, driven from work-queue context | one persistent async task per tag: await command → dispatch → complete |
+| Flow | `nvmet_req_init` → `req->execute()` → `nvmet_req_complete` | `claim_tag`/`submit` → `await_command` → `dispatch::execute` → `complete()` |
+| CID handling | lookup by command index | TCP transfer tag = slot index; the host CID is stored and echoed, never looked up |
+| SQ head | `nvmet_update_sq_head`: `try_cmpxchg` loop | plain `Cell<u16>` |
+| Completions to send side | lock-free `llist` (`resp_list`) | queue-local `SendList<SendWork>` |
+| Teardown guard | `percpu_ref` per SQ (`nvmet_sq_init`) | executing-slot counter and a drain loop |
 
-**ioutgt.** Preallocated `Slot<Sqe>` array sized by the negotiated
-sqsize, plus **one persistent async task per tag** that loops
-await-command → dispatch → complete. The TCP transfer tag *is* the
-slot index; the host CID is stored and echoed, so no CID lookup
-structure exists anywhere. Slot doorbells are same-thread
-`Cell<Option<Waker>>`; sqhd is a plain `Cell<u16>`; completions ride a
-queue-local `VecDeque`. Teardown uses an executing-slot counter and a
-drain loop instead of percpu_ref.
+**Why the difference.** nvmet's atomics exist because the executor and
+the transport can run on different CPUs. ioutgt pins a whole queue to one
+thread, so the same invariants hold with no atomics.
 
-**Differences.** nvmet expresses per-command state as an explicit
-state machine driven from work-queue context; ioutgt expresses it as
-suspended stack frames. nvmet's atomics (percpu_ref, cmpxchg sqhd,
-llist) exist because executor and transport contexts can run on
-different CPUs; ioutgt pins the whole queue to one thread, so the
-same invariants hold with zero atomics.
+**Trade-off.** The data path reads as straight-line async Rust: R2T, AER
+parking and backend waits are each one `.await`. Cancellation safety lives
+in one place (the reactor's orphan protocol). The cost: a suspended task
+is opaque. nvmet can dump `cmd->state` per command; ioutgt can only infer
+stuck commands from slot-state counters.
 
-**Benefits.** The data path reads as straight-line async Rust — the
-R2T flow, AER parking, and backend waits are all just `.await`s.
-Bounded concurrency makes the steady state allocation-free without a
-request mempool. Cancellation correctness is centralized in one place
-(the reactor's orphan protocol) rather than scattered per state.
+## 2. Transport: receive and send
 
-**Risks.** A suspended task is opaque compared to an inspectable state
-enum: nvmet can dump `cmd->state` for every command; ioutgt currently
-infers stuck commands from slot-state counters only. Per-tag tasks
-cost ~0.5 KiB each of future state (negligible at NVMe depths, but
-real). Hidden wake-ordering bugs are subtler than missed `queue_work`
-calls — this is why M1 stress-tested the reactor before anything was
-built on it.
+| Aspect | nvmet (`tcp.c`) | ioutgt (`ioutgt-nvme-tcp`) |
+|---|---|---|
+| Driver | socket callbacks queue `io_work` on `queue_cpu()` = `sk->sk_incoming_cpu` (`nvmet_tcp_wq`) | io_uring completions on a pinned queue thread |
+| Batching | budget loop in `nvmet_tcp_io_work`: recv 8, send 8, total 64 per wakeup | drain *all* pending responses/R2Ts into one gather `sendmsg`; park once per batch |
+| Wire states | recv {PDU, DATA, DDGST}; send {DATA_PDU, DATA, R2T, DDGST, RESPONSE} | same state machines, on purpose |
+| Receive buffering | per-command bounded `kernel_recvmsg` into the command's SG list | one 64 KiB connection buffer feeding the sans-IO decoder; large H2C tails recv straight into the slot (`MSG_WAITALL`) |
+| Write payload copies | none beyond the one socket → SG copy | same for large H2C tails; in-capsule data and buffered prefixes copy once more (unless `--recv-buf-mb` keeps them in ring memory) |
+| Read payload send | `sock_sendmsg` with `MSG_SPLICE_PAGES`: pages by reference, no copy | default `sendmsg` copies the slot into the socket; `--send-zc` (`SENDMSG_ZC`) sends by reference when the batch averages ≥ 12 KiB (`DEFAULT_ZC_MIN_BYTES`) |
+| MAXH2CDATA (ICResp) | `NVMET_TCP_MAXH2CDATA` = `0x400000` (4 MiB; the source comment says "16M") | 16 MiB (`MAX_H2C_DATA`) |
+| In-capsule data (IOCCSZ) | `NVMET_TCP_DEF_INLINE_DATA_SIZE` = 4 pages (16 KiB) | 16 KiB TCP, 4 KiB RDMA (`INLINE_DATA_SIZE`, `RDMA_INLINE_DATA_SIZE`) |
+| R2T | one R2T for the whole remainder (`nvmet_setup_r2t_pdu`) | same; MAXR2T is stored but unused |
+| DDGST mismatch | `nvmet_tcp_try_recv_ddgst` sets `CMD_SEQ_ERROR`, returns `-EPROTO`: fatal controller error (`nvmet_ctrl_fatal_error`), the whole controller goes; CQE never sent | command fails with `DATA_XFER_ERROR`, connection stays (`recv.rs`) |
+| Protocol errors | never sends C2HTermReq, never parses H2CTermReq; `nvmet_tcp_socket_error` → socket shutdown or `nvmet_ctrl_fatal_error` | C2HTermReq with typed FES codes; H2CTermReq is logged, then the connection closes |
+| No free command slot | `nvmet_tcp_get_cmd` fails → `-ENOMEM` → connection error | recv parks until a tag frees (TCP backpressure), never terminates (`handle_capsule_cmd`) |
 
-## 2. TCP transport: receive and send
+**Why batching differs.** Both designs amortize wakeups. nvmet caps how
+much work it does per wakeup; ioutgt caps how often it sleeps. Submission
+batching comes for free: SQEs pile up while tasks run, and one
+`io_uring_enter` flushes them all. The M9 change from one send op per
+response to one per batch is in `docs/perf-notes.md`.
 
-**Linux.** Socket callbacks schedule `io_work` on a CPU chosen from
-the queue index; `io_work` runs budgeted recv/send loops
-(`NVMET_TCP_RECV_BUDGET`/`SEND_BUDGET` 8, total budget 64) using
-`kernel_recvmsg`/`sendpage`. Recv states {PDU, DATA, DDGST}; send
-states {DATA_PDU, DATA, R2T, DDGST, RESPONSE} walked one command at a
-time. MAXH2CDATA 16 MiB, inline data 16 KiB, CRC32C digests optional.
+**`--send-zc` side effects.** A payload slot is reused only after the
+kernel's notification CQE (roughly the host's ACK). Small batches stay on
+the copy path, because the per-send IOMMU map costs more than the copy.
 
-**ioutgt.** Identical wire-state machines (deliberately), but driven
-by io_uring completions on a pinned thread. Receive: one in-flight
-recv into a 64 KiB connection buffer feeding the sans-io header
-decoder; in-capsule payloads and buffered prefixes copy into slot
-buffers with incremental CRC32C, while large H2C payload tails land
-**directly in the slot** via a `MSG_WAITALL` raw recv — matching
-nvmet's no-second-copy property (`kernel_recvmsg` into the command's
-SG list after the header) for the bytes that dominate large writes.
-Send: the loop drains *all* pending completions/R2Ts into one gather
-batch (headers/digests in a small arena, payload iovecs pointing into
-slot buffers) and ships a single sendmsg op — ordering on the socket
-is preserved by construction, and the queue thread parks once per
-batch instead of once per response (the M9 finding: the naive
-one-op-per-response loop cost a full park/`io_uring_enter` cycle per
-IO and capped a connection at ~85K 4K IOPS; batching took it to 202K
-single-connection, 506K at four).
-
-**Differences.** nvmet's budget loop and ioutgt's batch drain solve
-the same problem (amortize wakeups, bound latency injection) from
-opposite directions: nvmet caps how much it does per wakeup, ioutgt
-caps how often it sleeps. ioutgt additionally offers opt-in
-`SENDMSG_ZC` (`--send-zc`) — nvmet has no zero-copy send. Two
-ZC-mode behavioral divergences: payload slot reuse waits for the
-kernel's notification CQE (≈ the host's ACK), and a host exceeding
-the negotiated queue depth is stalled by TCP backpressure instead of
-receiving a C2HTermReq — the notification races the host's next
-command, making a legitimate command indistinguishable from a depth
-violation at the target. Payload copies now match nvmet on both
-directions' hot paths: reads go by reference via the gather iovecs
-(nvmet: `sendpage`), large write tails land direct (nvmet:
-`recvmsg` into SG); ioutgt still copies in-capsule writes and
-buffered prefixes (nvmet copies neither, at the price of
-per-command bounded recvs — ioutgt's 64 KiB batched recv buys
-cross-command batching for small IO instead).
-
-**Benefits.** Submission batching is automatic (SQEs accumulate while
-tasks run; one `io_uring_enter` flushes the lot — measured 0.065
-syscalls/op on the echo fixture). No softirq sharing: the thread's
-cycles are entirely its own.
-
-**Risks.** DDGST failure fails the affected command with
-`NVME_SC_DATA_XFER_ERROR` and keeps the connection — gentler than
-nvmet, which sets `NVME_SC_CMD_SEQ_ERROR` and then tears the connection
-down before the CQE is ever sent (`nvmet_tcp_try_recv_ddgst` returns
-`-EPROTO`); nvmet likewise never emits a C2HTermReq and does not parse
-H2CTermReq, so every protocol error there is a socket shutdown or a
-controller fatal error, where ioutgt answers with typed FES codes.
-The remaining copy asymmetry vs nvmet is the small-write/prefix copy
-noted above — accepted deliberately for the batching win
-(`docs/perf-notes.md` has the A/B numbers).
+**RDMA in brief** (details: `docs/nvme-rdma.md`). Both targets use one
+keyed SGL per command (`msdbd = 1`), advertise one page of in-capsule
+data, and reply with `SEND_WITH_INV` when the host asks. nvmet-rdma
+offers SRQ (`use_srq`) and PI; ioutgt offers neither, but has an
+adaptive busy-poll mode (`--poll`).
 
 ## 3. Fabrics connect and controller model
 
-**Linux.** Connect allocates `nvmet_ctrl` (cntlid from an IDA),
-validates subsysnqn/hostnqn ACLs, installs queues with sqsize
-validation against MQES; property get/set implement the register
-surface (CAP/VS/CC/CSTS) with the enable/shutdown state machine;
-keep-alive is a delayed work item firing fatal error on expiry, with
-traffic-based keep-alive (`CTRATT.TBKAS`) letting any command on any
-queue stand in for a Keep Alive (`sq->ctrl->reset_tbkas`).
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Who reads Connect | the queue's own `io_work`, on whatever CPU the socket lands | control thread (plain Tokio) does ICReq and reads Connect, then routes the socket by qid; Connect replays as the queue's first command |
+| Queue → CPU | dynamic, follows `sk_incoming_cpu` | fixed: qid 0 → admin thread, qid n → IO thread `(n-1) % N`, pinned by `spread_cpus` |
+| Controller lifetime | `nvmet_ctrl` (kref) on `subsys->ctrls` | lives and dies with the admin-queue connection; a mutex registry (control-plane rate) maps cntlid → identity |
+| Host ACL | `nvmet_host_allowed`: `allow_any_host` or a linked host | `Subsystem::admits`: `allow_any_host` or listed in `allowed_hosts`, else `CONNECT_INVALID_HOST`; nvmetcli config denies unless listed |
+| CAP | `nvmet_init_cap`: CSS NVM (bit 37) + multi-CSS (bit 43), TO = 15 (7.5 s), MQES = max_queue_size − 1 (1023 on TCP), no CQR | `RegisterState::new`: MQES 255, CQR set, TO = 30 (15 s), no CSS bits |
+| VS / VER | `NVMET_DEFAULT_VS` = 2.1.0 | 1.3.0 |
+| CC write | `nvmet_update_cc`; enable checks IOSQES/IOCQES/MPS/AMS/CSS (`nvmet_start_ctrl`) and sets CFS on bad values | `write_cc`: EN/SHN state only, no field checks |
+| CC.SHN | `nvmet_clear_ctrl` clears RDY and CC, sets SHST_CMPLT; queues stay ("XXX: tear down queues?") | sets SHST_COMPLETE; RDY and queues stay |
+| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | ring-timer watchdog closes the admin socket after 2 × KATO + one tick |
+| TBKAS | `ctrl->reset_tbkas` set by any command on any queue (`nvmet_req_init`) | IO queues publish "saw traffic" to a shared flag once per tick, never per command; TCP only (RDMA does not publish, so it does not advertise the bit) |
+| KAS | `NVMET_KAS` = 10 (1 s) | 100 (10 s) |
 
-**ioutgt.** The control thread performs the ICReq handshake and reads
-the first (Connect) capsule on plain Tokio sockets — the qid decides
-which queue thread receives the socket; the Connect command then
-replays through the normal slot pipeline as the queue's first
-command. Controllers live and die with their admin-queue connection;
-a mutex-guarded registry (control-plane rate only) maps cntlid →
-identity for IO-queue Connect validation. Register state machine and
-CAP values mirror nvmet (MQES 0-based, CQR, TO=15s). Keep-alive is a
-ring-timer watchdog that closes the socket past 2×KATO+grace. TBKAS
-works the same way as nvmet's but arrives by a different route: the
-controller's queues sit on different threads, so an IO queue publishes
-"I saw traffic" into a shared flag once per keep-alive tick (never per
-command) and the admin queue's watchdog consumes it. Only the TCP
-transport publishes, so only it advertises the bit; RDMA still relies on
-Keep Alive commands.
-
-**Differences.** nvmet routes raw connections to whatever CPU the
-socket callback lands on and learns the qid later; ioutgt pays one
-control-thread hop to learn the qid first, so admin queues never
-occupy IO threads and qid→core mapping is deterministic (lining up
-with the host's per-CPU queue placement).
-
-**Benefits.** Deterministic placement; the handshake (control-plane
-rate) keeps queue threads free of accept/negotiation states entirely.
-
-**Risks.** The control thread is a connect-rate serialization point —
-irrelevant for storage workloads (hundreds of connections), but a
-difference from nvmet's fully distributed accept. Host ACLs are
-enforced at Connect like nvmet's `nvmet_host_allowed`: a subsystem
-admits a hostnqn when `allow_any_host` is set or it is listed in
-`allowed_hosts` (`Subsystem::admits`), else the Connect fails with
-`CONNECT_INVALID_HOST`; the nvmetcli config defaults to deny unless
-listed. Host ACL *objects* mutable at runtime (nvmet's `hosts/`
-symlinks) remain absent — see §9.
+**Why a control-thread hop.** ioutgt learns the qid before the socket
+reaches a queue thread. So admin queues never occupy IO threads, and
+qid → core mapping is deterministic, matching the host's per-CPU queue
+placement. The cost: the control thread serializes connects. That rate is
+irrelevant for storage (hundreds of connections), but nvmet accepts fully
+distributed.
 
 ## 4. Admin commands, discovery, async events
 
-**Linux.** Identify/features/log pages in `admin-cmd.c` with
-carefully chosen values (sqes/cqes 0x66/0x44, IOCCSZ from inline
-size, KAS); discovery subsystem in `discovery.c`; AER pool of 4 with
-`nvmet_async_events_failall` on teardown; changed-NS log with RAE
-semantics.
+Both serve the same core admin surface. ioutgt copies nvmet's values
+where the host depends on them (SQES/CQES 0x66/0x44, AERL 3, IOCCSZ from
+the inline size). Two fields were found the hard way:
 
-**ioutgt.** The same command surface with values copied where the
-host depends on them — including two found-the-hard-way fields:
-**OAES must advertise NS_ATTR** (the host masks its AEC against OAES;
-without it, namespace-change notices are never enabled) and subnqn
-must be NUL-terminated rather than space-padded. AERs park as
-unresolved futures inside their slot tasks; namespace changes
-complete one with the NS_ATTR notice; teardown fails parked AERs
-(`ConnCtx::close`, the analog of `nvmet_async_events_failall`) — the
-omission of which was a 389 KB-per-disconnect leak caught by the M8
-RSS gate. Changed-NS log reports the 0xFFFFFFFF sentinel and clears
-on read (RAE is not yet honored). Like nvmet, it advertises multi-path
-capability — Identify Controller **CMIC** multi-controller (bit 1) and
-Identify Namespace **NMIC** shared (bit 0) — so the host's NVMe-multipath
-layer (`nvme_mpath_alloc_disk`, gated on `CMIC_MULTI_CTRL`) folds each
-connection's path into one namespace head and exposes a per-controller
-path device (`/dev/nvmeXcYnZ`); the namespace UUID from CNS 0x03 gives
-that head its identity.
+- **OAES must include NS_ATTR.** The host masks its AEC against OAES;
+  without the bit it never enables namespace-change notices.
+- **subnqn is NUL-terminated**, not space-padded.
 
-**Differences/Risks.** Log pages are minimal (zeroed error/SMART/FW);
-RAE handling, SMART data, and multi-page error logs are future work.
-Discovery log windowing (LPO) is implemented; generation-counter
-churn protection is simplistic (static genctr). Unlike nvmet, **ANA is
-not advertised** (CMIC bit 3 clear): ioutgt serves no ANA log page, so
-the host runs plain (non-ANA) multipath — paths are all optimized.
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| AERs | up to `NVMET_ASYNC_EVENTS` = 4, else `ASYNC_LIMIT`; failed by `nvmet_async_events_failall` at SQ teardown | parked futures inside slot tasks; `ConnCtx::close` resolves them at teardown (forgetting this once leaked memory per disconnect, caught by the M8 RSS gate) |
+| Namespace change | `nvmet_ns_changed` → NS_ATTR AEN + changed-NS list | `fire_ns_changed` → one coalesced NS_ATTR notice |
+| Changed-NS log | real list, 0xFFFFFFFF on overflow; RAE honoured (`nvmet_clear_aen_bit`) | always the 0xFFFFFFFF "rescan all" sentinel, cleared on read; RAE ignored |
+| Other logs | real error log (128 slots), SMART from `part_stat`, CMD_EFFECTS, ANA, … | ERROR / SMART / FW_SLOT zero-filled |
+| Discovery log | `nvmet_execute_disc_get_log_page`, LPO windowed, live `nvmet_genctr` | LPO windowed; static `genctr` 1 |
+| Multipath | CMIC = MULTI_PORT \| MULTI_CTRL \| ANA; NMIC shared | CMIC = MULTI_CTRL (bit 1); NMIC shared; no ANA |
+
+**Multipath without ANA.** CMIC bit 1 makes the Linux host build one
+namespace head per namespace (`nvme_mpath_alloc_disk`) with a path device
+per controller (`/dev/nvmeXcYnZ`). The CNS 0x03 UUID gives the head its
+identity. ioutgt serves no ANA log page, so the host runs plain multipath
+and treats every path as optimized.
 
 ## 5. IO backends
 
-**Linux.** Two backends with different kernel machinery: `io-cmd-bdev`
-builds bios onto the block layer; `io-cmd-file` uses kiocbs with a
-buffered-IO fallback workqueue. Status mapping from blk_status_t;
-ONCS advertises DSM/Write Zeroes.
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Structure | two backends: `io-cmd-bdev.c` (bios), `io-cmd-file.c` (kiocbs + `buffered_io_wq`) | one `Backend` trait (async fn, enum-dispatched, no per-IO boxing): null, memory (lazy 2 MiB chunks), file |
+| bdev vs file | different machinery | one `FileBackend`; only the geometry probe differs (`st_size` vs `BLKGETSIZE64`) |
+| Request split | bios the block layer may split and parallelize | one ring op per command region; short transfers resume |
+| FUA | `REQ_FUA` (bdev) / `IOCB_DSYNC` (file) | write, then flush (one extra round trip) |
+| Flush | `REQ_PREFLUSH`, no-op if `!bdev_write_cache` (bdev); `vfs_fsync` (file) | `fsync` through the ring |
+| Discard (DSM AD) | `__blkdev_issue_discard` (bdev); `PUNCH_HOLE` (file) | `BLOCK_URING_CMD_DISCARD` (bdev, Linux ≥ 6.12); `PUNCH_HOLE` (file). `EOPNOTSUPP`/`EBUSY` = hint declined, success; other errors surface |
+| Write Zeroes | `__blkdev_issue_zeroout` (bdev); `ZERO_RANGE` (file) | bdev: `ZERO_RANGE` (→ `blkdev_issue_zeroout`), then zero writes; file: `ZERO_RANGE` → `PUNCH_HOLE` → zero writes; only `EOPNOTSUPP` advances |
+| Status mapping | `blk_to_nvme_status` | `io::nvme_status`, same codes |
 
-**ioutgt.** One trait (`Backend`, async fn, monomorphized via an enum
-— no per-IO boxing), four implementations: null, memory (sharded 2 MiB
-lazily-allocated chunks), and one file/bdev backend — in userspace the
-two collapse to "open O_DIRECT, probe geometry differently"
-(st_size vs BLKGETSIZE64), with buffered fallback where O_DIRECT is
-refused. Discard is punch-hole on files and `BLOCK_URING_CMD_DISCARD`
-(the block layer's `IORING_OP_URING_CMD`, Linux ≥ 6.12) on bdevs, both
-with hint semantics — a store that cannot unmap succeeds untouched, a
-store that can and fails reports the IO error; write-zeroes falls back
-ZERO_RANGE → PUNCH_HOLE → zero-chunk writes on both kinds (on a bdev
-`blkdev_fallocate` turns those into the same `blkdev_issue_zeroout`
-bios nvmet submits). Slot buffers are
-4 KiB-aligned for O_DIRECT, and teardown waits for executing slots
-(the kernel may be DMAing into slot memory) with a deliberate
-leak-on-wedge instead of a use-after-free.
+**Direct IO.** Both default to direct IO. nvmet splits it by backend
+through the per-namespace `buffered_io` attribute (default `false`): a
+bdev namespace submits bios below the page cache, so it has no buffered
+mode at all; a file namespace opens `O_DIRECT` unless `buffered_io` is
+set. `buffered_io=1` on a bdev makes `nvmet_bdev_ns_enable` return
+`-ENOTBLK`, so nvmet falls back to the file backend over the bdev.
+ioutgt keeps default-direct but has no buffered opt-in. It goes buffered
+(`RWF_DONTCACHE`, then plain) only when the store refuses `O_DIRECT`
+(e.g. tmpfs), or, with the recv ring on, when `statx STATX_DIOALIGN`
+reports a memory alignment coarser than 4 bytes. `FileBackend::is_direct`
+shows the mode in effect. Check it when you set up A/B benchmarks.
 
-**Direct-IO defaults.** Both targets default to direct IO, but nvmet
-splits it across the two backends via the per-namespace `buffered_io`
-configfs attribute (default `false`, `core.c`): a bdev namespace
-`submit_bio()`s below the page cache — direct *by construction*, no
-buffered mode at all — while a file namespace opens
-`O_RDWR | O_DIRECT` unless `buffered_io` is set (`io-cmd-file.c`).
-`buffered_io=1` is really a backend *selector*: `nvmet_bdev_ns_enable`
-returns `-ENOTBLK`, so a "buffered block device" quietly means the
-file backend over the bdev. ioutgt's single `FileBackend` keeps the
-same default-direct-with-an-opt-out shape but with no buffered opt-in
-— the buffered fallback engages only when the store refuses O_DIRECT
-(e.g. tmpfs), and the mode that took effect is observable via
-`FileBackend::is_direct`. Worth remembering when configuring A/B
-benchmarks.
+**LBA size.** Both probe it from the store, floored at 512 B:
 
-**Differences.** nvmet submits bios that the block layer may split
-and parallelize; ioutgt issues one ring op per command region
-(resuming short transfers). nvmet's FUA maps to REQ_FUA; ioutgt
-flushes after the write — correct but one round trip more expensive.
+| Store | nvmet | ioutgt |
+|---|---|---|
+| Block device | `bdev_logical_block_size()`, uncapped | `BLKSSZGET`, uncapped |
+| File | inode `i_blkbits`, capped at 4 KiB | `statx` DIO offset alignment (else `st_blksize`, e.g. btrfs), capped at 4 KiB |
+| Memory / null | — | 512 B |
 
-**LBA size.** Both probe it from the store rather than assume it.
-Block devices: the logical sector, uncapped on both sides
-(`bdev_logical_block_size()` / `BLKSSZGET` — LBS drives have 8–64 KiB
-sectors). Files: nvmet takes the inode's `i_blkbits`; ioutgt takes the
-`statx STATX_DIOALIGN` offset alignment — the actual O_DIRECT
-constraint, so a file on a 512e disk stays 512 B where nvmet would
-advertise the filesystem's 4 KiB block — and falls back to `st_blksize`
-where the filesystem reports none (btrfs); both cap files at 4 KiB.
-Floored at 512 B; memory/null stores use 512 B. Below the LBA, both
-forward a block device's topology in Identify Namespace the way
-`nvmet_bdev_set_limits` does — NSFEAT atomics + OPTPERF, NAWUN/NAWUPF/
-NACWU from the physical block, NPWG/NPWA from `io_min`, NPDG/NPDA from
-the discard granularity, NOWS from `io_opt` (ioutgt: `BLKPBSZGET`/
-`BLKIOMIN`/`BLKIOOPT` + sysfs `discard_granularity`, `Backend::topology`)
-— so a 512e drive's 4 KiB physical block reaches the host's
-`physical_block_size`/`io_min` instead of the host assuming physical ==
-logical. Files and memory advertise none, like nvmet's file backend.
+ioutgt's file rule follows the real O_DIRECT limit. A file on a 512e disk
+stays at 512 B, where nvmet advertises the filesystem's 4 KiB block.
 
-**Risks.** No metadata/PI, no zoned support. The bdev path — LBA-size
-probing, discard and write-zeroes reaching the store — is gated in the
-VM on a loop device at both 512 B and 4096 B sectors
-(`testing/vmtest/ioutgt_bdev_discard.sh`, root in the guest).
+**Topology.** For block devices both fill Identify Namespace the way
+`nvmet_bdev_set_limits` does: NSFEAT atomics + OPTPERF, NAWUN/NAWUPF/NACWU
+from the physical block, NPWG/NPWA from `io_min`, NPDG/NPDA from the
+discard granularity, NOWS from `io_opt`. ioutgt reads them with
+`BLKPBSZGET`/`BLKIOMIN`/`BLKIOOPT` and sysfs `discard_granularity`
+(`Backend::topology`). Files and memory advertise none, like nvmet's file
+backend. So a 512e drive's 4 KiB physical block reaches the host's
+`physical_block_size` and `io_min`.
+
+**Safety.** Slot buffers are page-aligned for O_DIRECT. Teardown waits for
+executing slots, because the kernel may still DMA into slot memory. If a
+backend op wedges, teardown leaks the queue on purpose instead of risking
+a use-after-free.
+
+**Tests.** The bdev path (LBA probe, discard, write zeroes) is gated in
+the VM on a loop device at 512 B and 4096 B sectors
+(`testing/vmtest/ioutgt_bdev_discard.sh`); topology on a scsi_debug 512e
+disk (`testing/vmtest/ioutgt_bdev_topology.sh`).
 
 ## 6. Threading and synchronization
 
-**Linux.** Work-queue execution with queue→CPU binding by index;
-correctness across contexts via percpu_ref, cmpxchg, llist; file IO
-hops through a second workqueue.
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Execution | per-queue `io_work` on the shared `nvmet_tcp_wq`; file IO may hop to `buffered_io_wq` | each queue pinned to one OS thread, which may serve several queues: Tokio current-thread runtime + `LocalSet`, one `SINGLE_ISSUER \| DEFER_TASKRUN` ring, no Tokio IO/time driver; `io_uring_enter` is the park |
+| Cross-context sync | `percpu_ref`, `cmpxchg`, `llist`, RCU | mailboxes only (mutex queue + eventfd doorbell, control-plane rate); `!Send` handles make other paths compile errors |
+| Namespace lookup | `xa_load` under RCU + `percpu_ref_tryget_live_rcu` per command (`nvmet_req_find_ns`) | versioned table: one atomic generation load per command (`NsCache`) |
+| Subsystem ↔ threads | `nvmet_subsys` has no thread or workqueue of its own | same: one per-port pool (1 admin + N IO threads, `build_pool`), lazy start, idle teardown after 30 s; the subsystem is resolved per connection from Connect's `subsysnqn` |
 
-**ioutgt.** One OS thread per NVMe queue: Tokio current-thread
-runtime, `LocalSet`, one `SINGLE_ISSUER | DEFER_TASKRUN` ring, no
-Tokio IO/time drivers. `io_uring_enter` *is* the park primitive.
-Cross-thread input exists only as eventfd-doorbell mailboxes; the
-namespace table is the one shared read-mostly structure, versioned
-behind a generation counter so the per-command cost is a single
-atomic load. Everything else on the data path is `Cell`/`RefCell`.
+**Placement, not granularity, is the difference.** Two controllers on
+different subsystems of one port can share an IO thread on both targets.
+nvmet steers `io_work` to the socket's RX CPU at run time; ioutgt pins
+with `spread_cpus` and hashes qid → thread.
 
-**Multiple subsystems share one pool — there is no pool-per-subsystem.**
-A port may serve several subsystems, but they are all served by a single
-fixed per-port pool: 1 admin thread + N IO threads (`build_pool` in
-`crates/ioutgt-harness/src/lib.rs`), lazily spawned on the first connection and
-reclaimed after an idle grace period. Connections hash onto it by qid
-(`(qid−1) % N`); the subsystem is resolved **per connection** from the
-Connect capsule's `subsysnqn` (`fabrics_exec.rs` → `PortConfig::subsystem`)
-and carried on the controller, never on the thread. So two controllers on
-different subsystems of the same port can land on the same IO thread, and
-a `Subsystem` owns no execution context — only namespaces, serial/model,
-and its host-allow flag. This mirrors nvmet exactly: `nvmet_subsys` is a
-logical config object (namespaces, ACLs, `ctrls` list) with no kthread or
-workqueue of its own; TCP I/O is per-queue `io_work` on one shared global
-`nvmet_tcp_wq`, and the controller's subsystem is chosen at Connect via
-`nvmet_find_get_subsys`. The one divergence is placement policy, not
-granularity: nvmet steers each queue's `io_work` to the socket's RX CPU
-(`sk_incoming_cpu`) dynamically, whereas ioutgt uses a fixed `spread_cpus`
-pinning with deterministic qid→thread hashing.
-
-**Benefits.** The "no locks on the hot path" claim is checkable by
-construction (`!Send` types make violations compile errors). CPU
-accounting is exact: a queue's cycles are its thread's cycles.
-
-**Risks.** A blocking backend op stalls every queue on that thread
-(nvmet's workqueues would just grow); the wedge path leaks by design
-rather than stalls forever, but a slow disk degrades all connections
-sharing the thread. The DEFER_TASKRUN park integration is the
-project's most safety-critical code and carries a 1 s backstop
-against missed-wakeup bugs.
+**Trade-off.** "No locks on the hot path" is checked by the compiler, and
+CPU accounting is exact: a queue's cycles are its thread's cycles. But
+queues that share a thread share its CPU: one busy or slow queue delays
+the others, where nvmet's workqueue would spread them. The
+`DEFER_TASKRUN` park hook is the most safety-critical code; it has a 1 s
+backstop against missed wakeups (`reactor.rs`).
 
 ## 7. Configuration and control plane
 
-**Linux.** configfs: mkdir/echo per subsystem/namespace/port; runtime
-namespace enable/disable fires AENs; nvmetcli wraps it.
-
-**ioutgt.** One JSON file creates the whole target (validated before
-any thread spawns); a Unix-socket JSON API (ADD/REMOVE/LIST_NAMESPACE,
-LIST_CONTROLLER, GET_STATS) mutates the versioned namespace table at
-runtime and
-nudges controllers' AERs — verified end-to-end: a connected Linux
-host saw the hot-added namespace appear without reconnecting.
-
-**Differences/Risks.** Far smaller surface than configfs (no port
-management at runtime, no host ACL objects, no passthru). GET_STATS
-lacks per-queue IO counters until the deferred stats work lands.
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-control/src/nvmet.rs`); validated before any thread starts |
+| Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
+| Namespace-change AEN | `nvmet_ns_changed` | the API nudges connected controllers' AERs; a Linux host sees a hot-added namespace without reconnecting |
+| Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |
+| Stats | debugfs state only | `GET_STATS`: per-queue command/byte/error counters per thread, plus RDMA WR stats |
 
 ## 8. Error handling and teardown
 
-**Linux.** Per-command status mapping; transport-fatal errors raise
-CSTS.CFS or tear the queue down; `nvmet_ctrl_fatal_error` on KA
-expiry; release paths quiesce via percpu_ref kill+drain.
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Bad PDU | socket shutdown or `nvmet_ctrl_fatal_error` | C2HTermReq with a spec FES code; the hardening suite (`tests/hardening.rs`) asserts the code and that the target stays healthy |
+| KA expiry | `nvmet_ctrl_fatal_error`: CSTS.CFS, then `ops->delete_ctrl` kills every queue of the controller | admin socket closes and the controller is reaped; TCP IO queues close only when the host closes them; RDMA IO queues poll `Registry::contains` and follow |
+| Teardown | `percpu_ref` kill + drain | `close()` (resolve AERs) → drain executing slots → abort tasks → registry removal; the reactor reclaims orphaned ops on their terminal CQEs |
+| Connect sqsize too big | `CONNECT_INVALID_PARAM` | TCP: connection closed during handshake, no Connect response; RDMA: clamped in the CM reply |
 
-**ioutgt.** Malformed PDUs draw C2HTermReq with spec FES codes (8
-abuse tests assert both the code and that the target stays healthy);
-KA expiry closes the connection and reaps the controller; teardown
-is close() (fail AERs) → drain executing slots → abort tasks →
-registry removal, with the reactor reclaiming orphaned ops on their
-terminal CQEs. The whole workspace runs clean under AddressSanitizer.
-
-**Risks.** Termination is used in a few places where nvmet degrades
-more gracefully (queue-depth overrun; DDGST mismatch is already
-per-command, §2); a hostile or buggy host gets disconnected rather
-than per-command errors. Defensible for a v1, but the gentler
-responses are catalogued in the roadmap.
+M8 ran the whole workspace under AddressSanitizer clean. The open error
+gaps are ranked in [`nvmet-gap-analysis.md`](nvmet-gap-analysis.md)
+(rank 3).
 
 ## 9. Target object model: ports, subsystems, controllers
 
-The nouns first. A **port** is a listening address; a **subsystem** is
-a named (NQN) set of namespaces plus a host ACL; a **namespace** binds
-an NSID to storage; a **controller** is one host's live session with a
-subsystem, created by an admin-queue Connect and gone with that
-connection. Ports, subsystems, and namespaces come from configuration
-and outlive connections; only the controller is dynamic. Both targets
-share these nouns — the NVMe-oF spec fixes them — so the comparison
-is about how each represents the *links* between them. (The Connect
-flow that creates a controller is §3's topic; this section is about
-the resulting structure.)
+Both targets use the nouns the NVMe-oF spec fixes:
 
-**Linux.** A global, mutable object graph rooted in configfs.
-`nvmet_port` and `nvmet_subsys` are directories; the port↔subsystem
-link is a symlink (`ports/<id>/subsystems/<nqn>`, backed by
-`nvmet_subsys_link`), and host ACLs are `nvmet_host` objects
-symlinked into `subsystems/<nqn>/allowed_hosts`. All of it is mutable
-on a live target. `nvmet_ctrl` is allocated at admin Connect
-(`nvmet_alloc_ctrl`): cntlid from a global IDA within the subsystem's
-`cntlid_min/max` window, an entry on `subsys->ctrls`, lifetime
-kref-counted against its queues.
+- **port** — a listening address;
+- **subsystem** — an NQN-named set of namespaces plus a host ACL;
+- **namespace** — an NSID bound to storage;
+- **controller** — one host's live session with a subsystem, created by an
+  admin-queue Connect and gone with that connection.
 
-**ioutgt.** The same graph, flattened at startup and split per
-process. The config file's `ports[].subsystems` NQN list *is* the
-symlink, in JSON (`crates/ioutgt-control/src/nvmet.rs`); parsing
-resolves it into one self-contained bundle per port, each served by
-its own process (§7). At startup `build_port`
-(`crates/ioutgt-harness/src/lib.rs`) freezes the bundle into
-`PortConfig`: an immutable NQN → `Arc<Subsystem>` map shared
-read-only with every queue thread. `Subsystem` itself
-(`crates/ioutgt-core/src/subsystem.rs`) is immutable identity
-(NQN/serial/model/ACL) around the one mutable part, the versioned
-namespace table (§6). The controller is not one struct but three
-pieces, split by which thread must see them:
+Ports, subsystems and namespaces come from config and outlive
+connections; only controllers are dynamic. The difference is how each
+target stores the links between them. (§3 covers the Connect flow.)
 
-```
-port ──exports──▶ subsystem ──contains──▶ namespace ──backs──▶ backend
-  │                   ▲
-  │ admin Connect:    │ Arc<Subsystem>, bound per connection
-  │ resolve NQN,      │
-  ▼ admits(), cntlid  │
-controller ───────────┘
-  ├─ Registry[cntlid]  routing: hostnqn, queues   (all threads, mutex)
-  ├─ AdminState        CC/CSTS, KATO, AERs        (the qid-0 connection)
-  └─ IoState × N       cached ns table (NsCache)  (one per IO connection)
+| Aspect | nvmet | ioutgt |
+|---|---|---|
+| Graph | global, mutable configfs tree | flattened at startup, split per process |
+| Port ↔ subsystem link | symlink `ports/<id>/subsystems/<nqn>` (`nvmet_port_subsys_allow_link`), live | the JSON `ports[].subsystems` list; `build_port` freezes it into `PortConfig`: an immutable NQN → `Arc<Subsystem>` map, read-only on every queue thread |
+| Multiple ports | one kernel, many ports | one process per port (`fork_extra_ports`) |
+| Hosts | `nvmet_host` objects symlinked into `allowed_hosts` | plain strings in `allowed_hosts` |
+| Subsystem | config object with a `ctrls` list | immutable identity (NQN, serial, model, ACL) around one mutable part: the versioned namespace table |
+| Controller | one kref-counted `nvmet_ctrl` | three pieces split by which thread sees them (diagram) |
+| cntlid | `ida_alloc_range(cntlid_min, cntlid_max)` per subsystem | a disjoint slice per port process, so two paths to one subsystem never share a cntlid (Linux hosts reject duplicates: `nvme_validate_cntlid`) |
+| Discovery | real subsystem object `nvmet_disc_subsys` | a flag plus `Option<Arc<Subsystem>>` in `AdminState` |
+
+```text
+port --exports--> subsystem --contains--> namespace --backs--> backend
+  |                   ^
+  | admin Connect:    | Arc<Subsystem>, bound per connection
+  | resolve NQN,      |
+  v admits(), cntlid  |
+controller -----------+
+  +- Registry[cntlid]  hostnqn, queues        (all threads, mutex)
+  +- AdminState        CC/CSTS, KATO, AERs    (the qid-0 connection)
+  +- IoState x N       NsCache                (one per IO connection)
 ```
 
-The `Registry` (`crates/ioutgt-core/src/registry.rs`) is the
-cross-thread record — control-plane rate only, so a mutex is fine —
-and it names the subsystem by NQN string, keeping it protocol-neutral.
-The per-connection pieces live in `ConnCtx`
-(`crates/ioutgt-nvme/src/dispatch.rs`) as plain `Cell`/`RefCell`
-state on their own thread. cntlids come from a per-process disjoint
-slice rather than a per-subsystem window: a subsystem exported on two
-ports is two independent instances in two processes but one subsystem
-on the wire, and Linux hosts reject duplicate cntlids across paths
-(`nvme_validate_cntlid`).
+The `Registry` (`ioutgt-core/src/registry.rs`) is the cross-thread
+record. It runs at control-plane rate, so a mutex is fine, and it names
+the subsystem by NQN string to stay protocol-neutral. `AdminState` and
+`IoState` live in `ConnCtx` (`ioutgt-nvme/src/dispatch.rs`) as plain
+`Cell`/`RefCell` state on their own thread. No cross-thread teardown
+command exists (the mailbox rule); see §8 for how IO queues end.
 
-**Differences.** (1) Link mutability: nvmet can symlink a subsystem
-into a live port; ioutgt fixes the port↔subsystem map at startup, so
-runtime mutation exists only inside a subsystem (the namespace table,
-§7) and changing the export set means restarting that port's process.
-(2) Controller shape: one kref-counted struct on `subsys->ctrls`
-versus three thread-scoped pieces with no controller list on the
-subsystem at all — and no cross-thread teardown command either
-(§6's mailbox rule): on TCP the host closes its own IO-queue sockets
-when the admin path dies (each recv loop exits on EOF) and registry
-removal is admin-teardown cleanup; the RDMA transport's IO queues,
-with no socket EOF to lean on, poll `Registry::contains` and follow
-their controller down. (3) Hosts
-are plain strings in `allowed_hosts`, not linked objects.
+**Benefits.** Connect resolves the subsystem with a lock-free read of a
+frozen map. The `Arc` graph is acyclic and its long-lived nodes are
+immutable, so there is no port/subsystem/controller teardown ordering
+problem; nvmet needs kref and `percpu_ref` for that. A process per port
+makes port isolation an OS guarantee.
 
-**Benefits.** Connect-time resolution is a lock-free read of a frozen
-map. There is no teardown-ordering problem between port, subsystem,
-and controller — the `Arc` graph is acyclic and the long-lived nodes
-immutable, where nvmet needs kref + percpu_ref choreography. Process
-per port makes port isolation an OS guarantee.
+**Costs.** No live re-export: changing a port's subsystem set means
+restarting that port's process. A subsystem on several ports is
+duplicated state. Its identity stays consistent only because every copy
+comes from the same config (deterministic namespace UUIDs), and a runtime
+namespace add must be sent to each port's control socket.
 
-**Risks.** No live re-export, as above. A subsystem on several ports
-is duplicated state: serial/model/identity stay consistent only
-because they derive from the same config (deterministic namespace
-UUIDs, §4), and a runtime namespace add must be replayed against each
-port's control socket.
-
-**Could it be simpler?** One candidate found and applied, one
-considered-and-kept, one that only looks redundant.
-`Subsystem::max_qid` was a port-wide value (always the port's
-IO-thread count) duplicated into every subsystem; it now lives on
-`PortConfig`, leaving `Subsystem` pure NVM-subsystem identity —
-discovery controllers keep their explicit zero-IO-queue special case
-in `admin.rs` / `fabrics_exec.rs` either way. The discovery
-controller is the opposite call: nvmet models discovery as a real
-subsystem object (`nvmet_disc_subsys`); ioutgt uses a flag plus
-`Option<Arc<Subsystem>>` in `AdminState` — a namespace-less
-`Subsystem` would delete those branches, but discovery's
-Identify/log-page behavior diverges enough that the flag is the
-smaller special case today. And the three subsystem representations
-(serde shape → `SubsystemConfig` → `Subsystem`) are not duplication:
-each conversion is the single place its invariants are enforced;
-collapsing them would leak kernel-JSON quirks inward.
+**Simplifications considered.** `max_qid` moved from `Subsystem` to
+`PortConfig` (it was always the port's IO-thread count). Discovery stays
+a flag: a namespace-less `Subsystem` would remove some branches, but
+discovery's Identify and log-page behavior differ enough that the flag is
+smaller. The three subsystem forms (serde shape → `SubsystemConfig` →
+`Subsystem`) are kept: each conversion is the one place its invariants
+are enforced.
 
 ---
 
-## What ioutgt deliberately does differently — summary
+## Summary: what ioutgt does differently on purpose
 
-1. **Task-per-tag instead of state machines** — NVMe's bounded CID
-   space turns "async task per request" from an anti-pattern into a
-   preallocation strategy; this is the project's central bet and the
-   main readability win over both nvmet and SPDK.
-2. **No CID lookup anywhere** — TTAG = slot index; the CID is data,
-   not a key.
-3. **Park-driven batching instead of budget loops** — submission and
-   completion batching fall out of the runtime-idle hook; the send
-   side completes the picture by draining per batch (one syscall
-   amortized over the whole burst in each direction).
-4. **One backend implementation where the kernel needs two** —
-   userspace O_DIRECT erases most of the bdev/file split.
-5. **Generation-cached namespace tables instead of RCU** — the same
-   read-mostly semantics with one atomic load, no RCU machinery.
-6. **A startup-frozen object graph instead of live configfs** — the
-   port↔subsystem link is resolved once at parse time and the
-   controller is decomposed by thread visibility; runtime mutability
-   is confined to the namespace table and the controller registry.
+1. **Task per tag, not a state machine.** NVMe's bounded CID space turns
+   "one async task per request" into a preallocation strategy. This is
+   the project's central bet.
+2. **No CID lookup.** TTAG = slot index; the CID is data, not a key.
+3. **Park-driven batching, not budget loops.** Submission and send
+   batching both fall out of the runtime's idle hook.
+4. **One backend where the kernel needs two.** Userspace O_DIRECT erases
+   most of the bdev/file split.
+5. **Generation-cached namespace tables, not RCU + a refcount.** One
+   atomic load per command.
+6. **A startup-frozen object graph, not live configfs.** Runtime change is
+   limited to the namespace table and the controller registry.
