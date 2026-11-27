@@ -1,38 +1,35 @@
 # Benchmark plan
 
-Status: **execution deferred** (by decision, 2026-06). The methodology
-below stands; internal A/B numbers from the M9 pass live in
-`docs/perf-notes.md`. When picked up again, prerequisites are: root on
-the host (nvmet configfs, loop devices), a quiet machine, and ideally a
-real NIC pair for the zero-copy items. Results will land in
-`docs/benchmark-report.md`.
+How ioutgt is compared with kernel nvmet. The real-wire A/B part runs
+today; its results are the README performance tables. Internal A/B
+numbers live in [`perf-notes.md`](perf-notes.md).
 
-## Systems under test
-1. **ioutgt** (this project), null / memory / file / block backends.
-2. **Kernel nvmet** via configfs (`bench/setup-nvmet.sh`), null_blk / file /
-   block backends — configured identically (inline data size, queue count,
-   MDTS, digests off unless stated).
+## What runs today
 
-## Load generation
-- fio with the kernel NVMe host driver, from the vmtest VM (interop-true
-  path) and from host loopback (higher ceiling, lower variance).
-- Job files in `bench/fio/`: 4k-randread, 4k-randwrite, 128k-read,
-  128k-write, randrw-70-30; QD ∈ {1, 32, 128}; numjobs ∈ {1, 4}; 60 s
-  runs, 10 s ramp, 3 repetitions.
+| Piece | As built |
+|-------|----------|
+| Driver | `testing/run_fio_perf.sh <target> <transport>`: up → start → connect → fio_perf → disconnect → stop → down |
+| Targets | `ioutgt`, `nvmet`, `ioutgt_nvmet` (both, back to back), `spdk` |
+| Transports | `tcp`, `rdma` (`testing/two_nic/realwire_{tcp,rdma,spdk}.sh`) |
+| Wire | two cabled NIC ports, each in its own network namespace. TCP crosses the cable. RDMA does **not**: when both ports are on one HCA (as on the test box), the HCA loops RoCE internally (`*_bytes_phy` counters stay flat). A ping across the namespaces does not prove the RDMA path is on the wire. |
+| Backends | same kind for both targets (`IOUTGT_BACKEND`, `NVMET_BACKEND`) (use the same drive model for both) |
+| Workloads | `fio_perf` (`testing/common/fio.sh`): randread / randwrite × 4k / 64k, io_uring, direct; `FIO_JOBS`, `FIO_QD`, `FIO_SECS` |
+| Metrics | IOPS, bandwidth, fio user/sys CPU; for ioutgt also the busiest queue thread's user/sys CPU |
+| Controls | NIC IRQ / RX-queue placement after connect is **ioutgt-only**, except the RDMA initiator CQ IRQs, which are placed for nvmet too. For an equal A/B, run with `NIC_TUNE=0` or tune nvmet by hand. The target io-thread is pinned with `taskset` (`testing/common/nic.sh`). Keep fio off the io-thread's CPU. |
+| Fairness | configure nvmet the same way: inline data size, queue count, MDTS, digests, IRQ placement, same drive model |
 
-## Metrics (CSV via bench/run.sh)
-IOPS, throughput, mean/p99/p99.9 latency, target CPU per IOP (pidstat),
-RSS, syscalls/sec (strace -c sampling run), context switches.
+## Still open
 
-## Profiling
-perf record + flamegraph on both targets at 4k-randread QD32 and
-128k-read QD32; blktrace on backend device where applicable.
+| Gap | Plan |
+|-----|------|
+| Workloads | add 128k sequential read/write and a 70/30 randrw mix; QD ∈ {1, 32, 128}; numjobs ∈ {1, 4}; 3 repetitions with ramp |
+| Latency | mean / p99 / p99.9 from fio clat |
+| Cost | target CPU per IOP for both targets (nvmet via system CPU), RSS, syscalls/s, context switches |
+| Profiling | perf record + flamegraph on both targets at 4k randread QD32 and 128k read QD32 |
+| Run record | kernel version, mitigations, NIC offloads, CPU governor for every run |
 
-## Controls
-- CPU governor performance; pinned target threads; irqbalance off.
-- Document kernel version, mitigations, NIC offloads for every run.
+## Optimization gate
 
-## Optimization gates (M9)
-Each candidate (fixed buffers, multishot recv, SEND_ZC, budget tuning) is
-merged only if it improves ≥ one primary metric at no p99 regression on
-the 4 primary workloads.
+A performance change is merged only if it improves at least one primary
+metric with no p99 regression on the primary workloads. Compare runs
+from the same session.
