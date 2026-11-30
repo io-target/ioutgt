@@ -229,8 +229,8 @@ impl BufRing {
         // Reset test counters so they reflect only post-construction provides.
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            for i in 0..NBUFS as usize {
-                br.provided_count[i].set(0);
+            for count in &br.provided_count {
+                count.set(0);
             }
         }
         Ok(br)
