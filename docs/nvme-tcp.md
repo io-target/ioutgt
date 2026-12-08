@@ -225,10 +225,10 @@ discovery controllers): IO traffic counts as "heard from".
 
 ```text
  IO thread                                admin thread
- submit() sets a Cell on the queue
+ SlotArray::submit() marks activity
  beacon, once per tick:
-   Cell set? ─► TrafficFlag.set() ──────► watchdog: flag.take()
-                (one relaxed store)        ─► reset last_heard
+   take_activity()? ─► TrafficFlag.set() ─► watchdog: flag.take()
+                       (one relaxed store)     ─► reset last_heard
 ```
 
 A busy host then stops sending Keep Alive. An IO queue's teardown sets

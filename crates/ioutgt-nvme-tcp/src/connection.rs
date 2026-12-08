@@ -325,8 +325,9 @@ fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: RawFd) -> JoinH
 /// A controller's IO queues run on other threads than its admin queue, so
 /// they cannot touch its keep-alive deadline — and writing the shared flag
 /// per command would bounce its cacheline between the two threads. Instead
-/// [`NvmeTcpQueue::submit`] marks a thread-local `Cell`, and this task
-/// forwards the mark once per keep-alive tick into the controller's shared
+/// every `SlotArray::submit` marks the queue's thread-local activity `Cell`,
+/// and this task forwards the mark (`take_activity`) once per keep-alive
+/// tick into the controller's shared
 /// [`TrafficFlag`](ioutgt_core::registry::TrafficFlag): one relaxed store
 /// per tick per busy queue, and the admin watchdog takes it as "the host is
 /// alive". That is what lets a host with IO in flight stop sending Keep
@@ -361,7 +362,7 @@ fn spawn_traffic_beacon<B: Backend>(
                 }
                 continue;
             };
-            if queue.take_traffic() {
+            if queue.take_activity() {
                 traffic.set();
             }
         }

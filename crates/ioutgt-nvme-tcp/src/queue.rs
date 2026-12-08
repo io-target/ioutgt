@@ -7,7 +7,6 @@
 //! no R2T; an NBD transport has no CQE — the work type is transport
 //! property).
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use ioutgt_core::queue::QueueCore;
@@ -42,15 +41,14 @@ pub enum SendWork {
 }
 
 /// The connection's shared queue state: the transport's view of an
-/// `ioutgt_queue::Queue<Sqe, SendWork>`.
+/// `ioutgt_queue::Queue<Sqe, SendWork>`. The core is reached through
+/// `Deref` (`submit`, `claim_tag`, `take_activity`, ...); the methods
+/// here are the ones that also push this transport's send work.
 pub struct NvmeTcpQueue {
     /// Core-side NVMe queue context (slots, sqhd, stats).
-    pub nvme: Rc<QueueCore<Sqe>>,
+    nvme: Rc<QueueCore<Sqe>>,
     /// This transport's send list, which the slot tasks also push to.
     pub send: Rc<SendList<SendWork>>,
-    /// A command was submitted since the traffic beacon last looked
-    /// ([`submit`](Self::submit) / [`take_traffic`](Self::take_traffic)).
-    traffic: Cell<bool>,
 }
 
 impl std::ops::Deref for NvmeTcpQueue {
@@ -65,29 +63,7 @@ impl NvmeTcpQueue {
     /// Wrap a queue's slot engine and send list (`Queue::core` /
     /// `Queue::send`) for the recv and send paths.
     pub fn new(nvme: Rc<QueueCore<Sqe>>, send: Rc<SendList<SendWork>>) -> Rc<NvmeTcpQueue> {
-        Rc::new(NvmeTcpQueue {
-            nvme,
-            send,
-            traffic: Cell::new(false),
-        })
-    }
-
-    /// Deliver a fully received command to its slot task (recv path),
-    /// noting the traffic on the way through.
-    ///
-    /// Shadows [`SlotArray::submit`][ioutgt_core::slotq::SlotArray::submit],
-    /// which this forwards to: every command on this connection passes
-    /// here, which makes it the one place the traffic-based keep-alive
-    /// beacon needs — a thread-local `Cell` store of a constant, the same
-    /// point nvmet sets `reset_tbkas` from (`nvmet_req_init`).
-    pub fn submit(&self, tag: u16, cmd: Sqe) {
-        self.traffic.set(true);
-        self.nvme.submit(tag, cmd);
-    }
-
-    /// Consume the "commands were submitted" mark (traffic beacon).
-    pub fn take_traffic(&self) -> bool {
-        self.traffic.replace(false)
+        Rc::new(NvmeTcpQueue { nvme, send })
     }
 
     /// Fail a command still in the receive phase (payload/digest)

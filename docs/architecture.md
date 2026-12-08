@@ -262,7 +262,10 @@ A transport supplies six pieces (authoritative statement):
    2 × sqsize commands; it does not wait). Intake
    that may block parks in `await_tag` (TCP, NBD); intake that must not
    uses `claim_tag` and parks the command (RDMA `parked`). Then fill the
-   slot and `submit`. A per-command error calls `respond_receiving` and
+   slot and `submit`. `submit` also marks the queue's activity (one
+   `Cell` store, no atomics); keep-alive reads it once per tick with
+   `take_activity`, so every submit path, Connect included, counts as
+   traffic. A per-command error calls `respond_receiving` and
    pushes an error item; a protocol violation terminates (C2HTermReq /
    close). Never a panic or silent drop.
 4. **Slot task**: `await_command` → dispatch → `begin_respond` → push
