@@ -111,14 +111,15 @@ pub(crate) struct RdmaWrStats {
     /// `(read+write+send)_posted / sq_doorbells` is the submission batch size —
     /// 1.0 with one WR per post, higher once WRs are chained per doorbell.
     pub(crate) sq_doorbells: Cell<u64>,
-    /// WRs chained per read-batch doorbell (`post_reads_batch`).
+    /// WRs chained per read-batch doorbell (`Verbs::post_reads`).
     pub(crate) read_db: BatchHist,
     /// WRs chained per response-batch doorbell (`post_responses_batch`;
     /// a response is 1 SEND, or WRITE+SEND when it carries read data).
     pub(crate) resp_db: BatchHist,
     /// RECV WRs per repost doorbell (the recv queue's doorbell, not counted in
     /// `sq_doorbells`). Always singletons BY DESIGN — see the RNR note in
-    /// `handle_recv`; this column is the canary that keeps it that way.
+    /// `RdmaQueue::process_cqes`' RECV repost; this column is the canary that
+    /// keeps it that way.
     pub(crate) recv_db: BatchHist,
     /// CQEs reaped per non-empty CQ poll.
     pub(crate) poll: BatchHist,

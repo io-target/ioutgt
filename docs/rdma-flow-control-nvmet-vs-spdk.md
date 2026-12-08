@@ -2,7 +2,8 @@
 
 Read from source: Linux `drivers/nvme/target/rdma.c` (tree
 `v7.4-rc2-717`) and SPDK `lib/nvmf/rdma.c` (tree `v23.05-pre-636`).
-Line numbers are for those trees. ioutgt: `crates/ioutgt-nvme-rdma/src/target.rs`.
+Line numbers are for those trees. ioutgt: `crates/ioutgt-nvme-rdma/src/flow.rs`
+(`CommandFlow`, the decisions) and `target.rs` (the verbs shell).
 See also `docs/rdma-64k-congestion-wedge.md`.
 
 ## Summary
@@ -84,7 +85,7 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
           ▲                       │ yes ─► try_lease()
           │                       │         │ ok ─► RDMA READ
           │                       │         └ full ─► pool_wait
- reap loop, after each CQ poll:
+ CommandFlow::flush, after each CQ poll:
    1. retry pool_wait, front only (leases freed)
    2. un-park `parked`, oldest first (tags freed)
 ```
