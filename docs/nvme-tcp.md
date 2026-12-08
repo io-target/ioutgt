@@ -267,8 +267,11 @@ could expire the controller before the IO ticks had reported.
 2. `ctx.close()`: resolve parked AERs and mark the controller gone, so
    its IO queues close on their next tick (admin); or mark the
    controller's traffic (IO).
-3. `Queue::shutdown`, given the socket and the permit: wait (up to 10 s)
-   until no slot is executing; close the send list; abort the
+3. `Queue::shutdown`, given the socket and the permit: close the buffer
+   pool, so a read parked on a full pool fails (`ABORT_QUEUE`) rather
+   than wait for pages held by responses a dead or stalled send task
+   will not release; wait (up to 10 s) until no slot is executing; close
+   the send list; abort the
    connection with `connect(fd, AF_UNSPEC)` (a TCP disconnect: RST, the
    write and retransmit queues purged, the fd left open); wait (up to
    10 s) for the send task and any slot that started late. The abort,

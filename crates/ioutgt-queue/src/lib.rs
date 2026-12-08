@@ -18,7 +18,9 @@
 //! - **The caller stops intake first.** For NVMe that means `ctx.close()`.
 //!   The drain itself only waits.
 //! - **[`Queue::shutdown`] runs these steps:**
-//!   1. quiesce until `executing == 0`;
+//!   1. close the buffer pool, so a slot parked on a full pool gives up
+//!      instead of waiting for pages that only the send path frees, then
+//!      quiesce until `executing == 0`;
 //!   2. `send.close()`;
 //!   3. `unwedge()`;
 //!   4. quiesce until the sender has finished and no slot is executing

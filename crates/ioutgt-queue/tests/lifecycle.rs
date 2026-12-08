@@ -836,3 +836,62 @@ fn drop_disarms_poison_hook() {
         assert!(!fired.get(), "hook ran after the queue was dropped");
     });
 }
+
+/// A slot task parked on a full pool, waiting for pages that only a send
+/// path that is gone could free, must not hold up the drain. Both shapes
+/// of a dead send path: no sender at all (RDMA, whose reap loop has
+/// already returned) and a sender that returned without draining the list
+/// (TCP after a send error).
+#[test]
+fn pool_waiter_does_not_hold_up_teardown() {
+    let rt = runtime();
+    rt.block_on(async {
+        for with_sender in [false, true] {
+            let mut q: Queue<Req, Reply> = Queue::install(QueueConfig {
+                teardown_budget: BUDGET,
+                ..cfg(4)
+            });
+            let core = Rc::clone(q.core());
+            // Every exec leases the whole pool, as a read leases its buffer,
+            // and logs whether it got it.
+            let leases = Rc::new(RefCell::new(Vec::new()));
+            q.start({
+                let (core, leases) = (Rc::clone(&core), Rc::clone(&leases));
+                async move |tag, req: Req| {
+                    let leased = core.lease_await(tag, POOL_BYTES).await;
+                    leases.borrow_mut().push((req.id, leased));
+                    Reply { tag, id: req.id }
+                }
+            });
+            if with_sender {
+                q.spawn_sender(async {});
+            }
+            let send = Rc::clone(q.send());
+
+            // The first exec takes every page, and its reply is never sent:
+            // the send path is gone, so nothing releases its tag.
+            let first = core.claim_tag().expect("free tag");
+            core.submit(first, Req { id: 1, delay_ms: 0 });
+            wait_until("the first reply", || {
+                core.slot(first).state() == SlotState::Responding
+            })
+            .await;
+            // The second parks on the empty pool, counted as executing.
+            submit_executing(&core, Req { id: 2, delay_ms: 0 }).await;
+
+            let (r, dropped) = resources();
+            let t = q.shutdown(|| {}, r).await;
+            assert_eq!(t, Teardown::Clean, "with_sender={with_sender}");
+            assert!(dropped.get(), "R released (with_sender={with_sender})");
+            assert_eq!(
+                *leases.borrow(),
+                [(1, true), (2, false)],
+                "the parked lease was refused, not served"
+            );
+            let ids: Vec<u32> = std::iter::from_fn(|| send.try_next())
+                .map(|r| r.id)
+                .collect();
+            assert_eq!(ids, [1, 2], "the parked exec ended and was answered");
+        }
+    });
+}

@@ -114,8 +114,8 @@ fn unacked_zc_teardown(queue_buf_bytes: usize) {
 /// registration fails and the IO queue sends plain `SENDMSG_ZC`; a 6 MiB
 /// pool registers, and the IO queue sends vectored fixed-buffer ZC. (With
 /// a larger limit both register; the test still holds.) 6 MiB also keeps
-/// the 4 MiB of reads clear of pool pressure, so no read parks on a lease
-/// that only the teardown's abort can free.
+/// the 4 MiB of reads clear of pool pressure; reads parked on a full pool
+/// at teardown are `io_pool_wait_teardown.rs`'s case.
 #[test]
 fn zc_teardown_with_unacked_sends_returns_permit() {
     unacked_zc_teardown(ioutgt_core::pool::DEFAULT_POOL_MB * 1024 * 1024);

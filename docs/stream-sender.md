@@ -419,6 +419,11 @@ with the socket and the permit:
 ```text
   recv loop ends (EOF / error / protocol term)
         |
+  close the buffer pool       -> BufPool::close(): reads parked on a
+                                 full pool give up (ABORT_QUEUE); the
+                                 pages they wait for are held by
+                                 responses this sender may never send
+        |
   quiesce: wait for executing slots == 0
         |
   send.close()                -> SendList::close()

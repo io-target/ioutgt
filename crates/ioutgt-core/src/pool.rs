@@ -279,6 +279,9 @@ pub struct BufPool {
     free_pages: Cell<u32>,
     /// Tasks parked waiting for pages; woken on any free.
     waiters: RefCell<Vec<Waker>>,
+    /// Set by [`Self::close`] at queue teardown: an [`Self::alloc_await`]
+    /// that cannot be served at once returns `None` instead of parking.
+    closed: Cell<bool>,
     /// io_uring fixed-buffer index for the whole arena, set once the
     /// transport registers it (`None` until then, or when the kernel lacks
     /// fixed-buffer support). Pool leases carry it to the backend so disk IO
@@ -321,6 +324,7 @@ impl BufPool {
             }]),
             free_pages: Cell::new(npages),
             waiters: RefCell::new(Vec::new()),
+            closed: Cell::new(false),
             buf_index: Cell::new(None),
             send_arena: Cell::new(None),
         })
@@ -468,17 +472,39 @@ impl BufPool {
     }
 
     /// Lease `len` bytes, parking until enough pages free up. Backpressure
-    /// for an oversubscribed pool; never deadlocks because frees never
-    /// depend on the parked task.
-    pub async fn alloc_await(self: &Rc<Self>, len: usize) -> SlotData {
+    /// for an oversubscribed pool; never deadlocks while the queue's send
+    /// path runs, because frees never depend on the parked task.
+    ///
+    /// `None` once the pool is [closed](Self::close) and cannot serve
+    /// `len` at once: the send path that would free pages is gone or going.
+    pub async fn alloc_await(self: &Rc<Self>, len: usize) -> Option<SlotData> {
         std::future::poll_fn(|cx| match self.alloc(len) {
-            Some(d) => Poll::Ready(d),
+            Some(d) => Poll::Ready(Some(d)),
+            None if self.closed.get() => Poll::Ready(None),
             None => {
                 self.waiters.borrow_mut().push(cx.waker().clone());
                 Poll::Pending
             }
         })
         .await
+    }
+
+    /// Queue teardown: stop waiting for pages. Every task parked in
+    /// [`Self::alloc_await`], and every later call that cannot be served
+    /// at once, gets `None` instead of parking. The pages it waits for are
+    /// leased by commands whose responses the send path holds; once that
+    /// path has failed, or is about to be aborted, nothing returns them.
+    ///
+    /// Frees nothing: leases already handed out stay valid until dropped,
+    /// and free pages are still handed out. Like
+    /// [`SendList::close`](crate::slotq::SendList::close), which still
+    /// delivers queued work. Irreversible.
+    pub fn close(&self) {
+        self.closed.set(true);
+        let woken = std::mem::take(&mut *self.waiters.borrow_mut());
+        for w in woken {
+            w.wake();
+        }
     }
 
     /// Return leased pages to the free list (called from `SlotData::drop`).
@@ -640,7 +666,54 @@ mod tests {
         assert!(poll(fut.as_mut()).is_pending());
 
         drop(held); // frees the page and wakes waiters
-        assert!(matches!(poll(fut.as_mut()), Poll::Ready(d) if d.len() == PAGE));
+        assert!(matches!(poll(fut.as_mut()), Poll::Ready(Some(d)) if d.len() == PAGE));
+    }
+
+    /// A waker that counts its wakes.
+    struct CountWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn close_fails_waiters_but_still_serves_free_pages() {
+        let p = BufPool::new(2 * PAGE);
+        let held = p.alloc(2 * PAGE).unwrap();
+        let wakes = std::sync::Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(std::sync::Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let parked = p.alloc_await(PAGE);
+        let mut parked = std::pin::pin!(parked);
+        assert!(parked.as_mut().poll(&mut cx).is_pending());
+
+        p.close();
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "close wakes the parked waiter"
+        );
+        assert!(
+            matches!(poll(parked.as_mut()), Poll::Ready(None)),
+            "the woken waiter gives up"
+        );
+        let late = p.alloc_await(PAGE);
+        let mut late = std::pin::pin!(late);
+        assert!(
+            matches!(poll(late.as_mut()), Poll::Ready(None)),
+            "a later wait gives up at once"
+        );
+
+        // Closing frees nothing, and free pages are still handed out.
+        assert_eq!(held.len(), 2 * PAGE);
+        assert_eq!(p.free_pages(), 0);
+        drop(held);
+        let fresh = p.alloc_await(PAGE);
+        let mut fresh = std::pin::pin!(fresh);
+        assert!(matches!(poll(fresh.as_mut()), Poll::Ready(Some(d)) if d.len() == PAGE));
     }
 
     // A ring-backed SlotData reports the provider's fixed-buffer index and

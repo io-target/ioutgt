@@ -276,8 +276,10 @@ ghost controller in the registry:
 3. `ctx.close()` resolves parked AERs; on the admin queue it also
    marks the controller gone, so its IO queues follow on their next
    liveness tick.
-4. `Queue::shutdown` waits up to 10 s for executing slots (a backend op
-   may target the arena). Drained: it unregisters the pool buffer, then
+4. `Queue::shutdown` closes the buffer pool, so a read parked on a full
+   pool fails (`ABORT_QUEUE`) instead of waiting for pages held by
+   responses the stopped reap loop will never complete, then waits up to
+   10 s for executing slots (a backend op may target the arena). Drained: it unregisters the pool buffer, then
    drops `RdmaQueue` (QP, CQ, MRs) and the permit, then the queue.
    Timed out: it leaks the queue, its tasks, `RdmaQueue` and the permit.
 5. The admin queue's `ctx.retire()` removes its controller from the
