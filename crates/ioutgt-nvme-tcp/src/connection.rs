@@ -67,7 +67,7 @@ pub struct QueueConn<B> {
 pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<ConnCtx<B>>)) {
     // From here on the socket and the permit are freed only by
     // `Queue::shutdown`; see `ConnResources`.
-    let resources = ConnResources(Some((conn.fd, conn.permit)));
+    let mut resources = ConnResources::new(conn.fd, conn.permit);
     let fd = resources.raw_fd();
     // Admin: a pool sized so its (synchronous) data leases never block.
     // IO: a shared pool deliberately smaller than depth × MDTS — slots
@@ -183,16 +183,18 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // send-task panic. `Queue::shutdown` runs `unwedge` before it can drop
     // the resources, so `fd` is still the connection's socket.
     let unwedge = move || abort_connection(fd);
+    let teardown = q.shutdown(unwedge, resources.hand_over()).await;
+    resources.settle(teardown);
     if let Teardown::Leaked {
         executing,
         sender_running,
         sender_panicked,
-    } = q.shutdown(unwedge, resources.into_inner()).await
+    } = teardown
     {
         // A wedged backend op or send, or a send task that panicked past
         // its drain: the queue, its tasks, the socket and the permit are
         // leaked rather than freed under a kernel op that may still use
-        // them.
+        // them. `resources` counts the leak when it drops.
         warn!(
             qid = conn.qid,
             executing,
@@ -210,7 +212,8 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 }
 
 /// The connection's socket and permit, until `run_queue` hands them to
-/// `Queue::shutdown`, the one place that may free them.
+/// `Queue::shutdown`, the one place that may free them; and, from then
+/// on, whether it did.
 ///
 /// Once the queue has started, its tasks use the raw fd, and a started
 /// [`Queue`] dropped without `shutdown` (the `run_queue` future dropped
@@ -219,37 +222,67 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 /// leaked task, and the permit, never returned, keeps the queue-thread
 /// pool (and so the tasks' `LocalSet`) alive. It does shut the socket
 /// down, which only signals, so the host sees the connection end. The
-/// one exception: once `into_inner` has handed the pair to
+/// one exception: once `hand_over` has given the pair to
 /// `Queue::shutdown`, a `run_queue` dropped before `shutdown` has run its
 /// `unwedge` leaks the socket without shutting it down.
+///
+/// Every leak of the pair is counted once, when this guard drops
+/// ([`ioutgt_core::permit::leaked_connections`]): still held, or handed
+/// over to a `shutdown` that did not report [`Teardown::Clean`] (it
+/// returned `Leaked`, or its future was dropped).
 ///
 /// The controller is not leaked with them: `run_queue` also holds the
 /// context's `abandon_on_drop` guard, through the drain, which marks the
 /// controller gone and takes it out of the registry.
-struct ConnResources(Option<(OwnedFd, ConnPermit)>);
+struct ConnResources {
+    /// The socket and permit, until `hand_over`.
+    held: Option<(OwnedFd, ConnPermit)>,
+    /// `Queue::shutdown` drained cleanly and freed them.
+    freed: bool,
+}
 
 impl ConnResources {
-    /// The socket's raw fd, for the queue's tasks and the poison hook.
-    fn raw_fd(&self) -> RawFd {
-        self.0
-            .as_ref()
-            .map(|(fd, _)| fd.as_raw_fd())
-            .expect("held until into_inner")
+    fn new(fd: OwnedFd, permit: ConnPermit) -> Self {
+        ConnResources {
+            held: Some((fd, permit)),
+            freed: false,
+        }
     }
 
-    /// Hand the socket and permit over (to `Queue::shutdown`).
-    fn into_inner(mut self) -> (OwnedFd, ConnPermit) {
-        self.0.take().expect("held until into_inner")
+    /// The socket's raw fd, for the queue's tasks and the poison hook.
+    fn raw_fd(&self) -> RawFd {
+        self.held
+            .as_ref()
+            .map(|(fd, _)| fd.as_raw_fd())
+            .expect("held until hand_over")
+    }
+
+    /// Hand the socket and permit to `Queue::shutdown`. Until `settle`
+    /// sees a clean teardown, the pair counts as leaked.
+    fn hand_over(&mut self) -> (OwnedFd, ConnPermit) {
+        self.held.take().expect("handed over once")
+    }
+
+    /// Record how the `Queue::shutdown` given the pair ended.
+    fn settle(&mut self, teardown: Teardown) {
+        self.freed = teardown == Teardown::Clean;
     }
 }
 
 impl Drop for ConnResources {
     fn drop(&mut self) {
-        if let Some(resources) = self.0.take() {
-            // SAFETY: the fd is open (it is leaked just below, never
-            // closed); shutdown only signals.
-            unsafe { libc::shutdown(resources.0.as_raw_fd(), libc::SHUT_RDWR) };
-            std::mem::forget(resources);
+        match self.held.take() {
+            Some((fd, permit)) => {
+                // SAFETY: the fd is open (it is leaked just below, never
+                // closed); shutdown only signals.
+                unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+                std::mem::forget(fd);
+                permit.leak();
+            }
+            // `Queue::shutdown` forgot them: it returned `Leaked`, or its
+            // future was dropped before it finished.
+            None if !self.freed => ioutgt_core::permit::record_leaked_connection(),
+            None => {}
         }
     }
 }
@@ -431,6 +464,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ioutgt_backend::AnyBackend;
+    use ioutgt_core::permit::leaked_connections;
     use ioutgt_core::slotq::{SlotState, Violation};
     use ioutgt_core::subsystem::TransportType;
     use ioutgt_uring::{QueueRuntime, RingConfig};
@@ -611,6 +645,7 @@ mod tests {
             let id = file_id(fd).expect("socket open");
             let task = tokio::task::spawn_local(run_queue(conn, |_| {}));
             await_response(&mut peer).await;
+            let leaked = leaked_connections();
 
             // Dropped mid-recv: the started queue leaks with its tasks,
             // which still use the raw fd.
@@ -621,6 +656,8 @@ mod tests {
                 1,
                 "the permit leaks with the queue"
             );
+            // Process-wide and monotonic: other tests may add to it.
+            assert!(leaked_connections() > leaked, "the leak is counted");
             assert_eq!(
                 file_id(fd),
                 Some(id),
@@ -629,6 +666,44 @@ mod tests {
             // Shut down, though, so the host sees the connection end.
             await_eof(&mut peer).await;
         });
+    }
+
+    /// Resources handed to a `Queue::shutdown` that forgot them (it
+    /// returned `Leaked`, or its future was dropped) count as a leaked
+    /// connection when the guard drops; the permit stays taken.
+    #[test]
+    fn resources_forgotten_by_shutdown_count_as_leaked() {
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        let active = Arc::new(AtomicUsize::new(1));
+        let mut resources =
+            ConnResources::new(OwnedFd::from(ours), ConnPermit::new(Arc::clone(&active)));
+        let leaked = leaked_connections();
+
+        // What `Queue::shutdown` does with `R` on a leak.
+        std::mem::forget(resources.hand_over());
+        resources.settle(Teardown::Leaked {
+            executing: 0,
+            sender_running: true,
+            sender_panicked: false,
+        });
+        drop(resources);
+        assert!(leaked_connections() > leaked, "the leak is counted");
+        assert_eq!(active.load(Ordering::Relaxed), 1, "the permit stays taken");
+    }
+
+    /// A clean teardown freed the pair: nothing is leaked when the guard
+    /// drops after it.
+    #[test]
+    fn resources_freed_by_shutdown_return_the_permit() {
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        let active = Arc::new(AtomicUsize::new(1));
+        let mut resources =
+            ConnResources::new(OwnedFd::from(ours), ConnPermit::new(Arc::clone(&active)));
+
+        drop(resources.hand_over());
+        resources.settle(Teardown::Clean);
+        drop(resources);
+        assert_eq!(active.load(Ordering::Relaxed), 0, "the permit came back");
     }
 
     /// A connection future dropped after its Connect leaks its queue, but

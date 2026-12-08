@@ -448,8 +448,9 @@ fn get_stats_counts_ios_and_folds_retired() {
 
 /// Each IO connection registers its pool arena as a fixed buffer; closing
 /// the connection must hand the slot back (the queue thread's free count
-/// returns to its baseline). The admin connection stays open throughout so
-/// the lazily-spawned thread pool is not torn down by idle teardown.
+/// returns to its baseline), and leak nothing (`leaked_connections` stays
+/// 0). The admin connection stays open throughout so the lazily-spawned
+/// thread pool is not torn down by idle teardown.
 #[test]
 fn get_stats_fixed_bufs_free_returns_to_baseline() {
     let socket = std::env::temp_dir().join(format!("ioutgt-fixb-{}.sock", std::process::id()));
@@ -507,6 +508,10 @@ fn get_stats_fixed_bufs_free_returns_to_baseline() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // Five clean connect/disconnect cycles leaked nothing. The count is
+    // process-wide, and no test in this binary leaks a connection.
+    let resp = ctl(&socket, r#"{"op":"GET_STATS"}"#);
+    assert_eq!(resp["data"]["leaked_connections"], 0, "{resp}");
     drop(admin);
     let _ = std::fs::remove_file(&socket);
 }
