@@ -96,12 +96,14 @@ thread runs its own io_uring (`SINGLE_ISSUER | DEFER_TASKRUN`) under a
 Tokio current-thread runtime with no Tokio IO driver; the reactor hooks
 `on_thread_park` so idle waits become one `submit_and_wait` syscall.
 
-Per connection, `run_queue()` (ioutgt-nvme-tcp) spawns one persistent task per
-command slot ("task per tag"); the recv loop, slot tasks, and send loop
-never call each other — their only rendezvous is `NvmeTcpQueue`
-(ioutgt-nvme-tcp): `claim_tag`/`submit` → `await_command` →
-`dispatch::execute` → `complete()` (= `begin_respond` + push a
-`SendWork`) → the `StreamSender` send loop drains `queue.send` →
+Per connection, `run_queue()` (ioutgt-nvme-tcp) installs an
+`ioutgt_queue::Queue`, which spawns one persistent task per command slot
+("task per tag") and owns the drain-or-leak teardown; the recv loop, slot
+tasks, and send loop never call each other — their only rendezvous is the
+queue's slot engine and send list, which the recv and send paths reach
+through `NvmeTcpQueue` (ioutgt-nvme-tcp): `claim_tag`/`submit` →
+`await_command` → `dispatch::execute` → `begin_respond` + push a
+`SendWork` → the `StreamSender` send loop drains `queue.send` →
 `release_tag`.
 
 ### Invariants — do not break

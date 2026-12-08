@@ -1,8 +1,8 @@
 //! Send path: encode staged work (responses, R2Ts) into a gather batch and
-//! ship it. The recv loop, slot tasks, and send loop (this module) share one
-//! `Rc<NvmeTcpQueue>` and never call each other — [`send_loop`] only drains
-//! `queue.send` and drives [`StreamSender`], with zero references to the
-//! recv-side phase machine in `connection.rs`.
+//! ship it. The recv loop, slot tasks, and send loop (this module) share the
+//! queue's slot engine and send list and never call each other —
+//! [`send_loop`] only drains `queue.send` and drives [`StreamSender`], with
+//! zero references to the recv-side phase machine in `recv.rs`.
 
 use std::rc::Rc;
 
@@ -116,7 +116,7 @@ pub(crate) async fn send_loop(
     send_zc: bool,
 ) -> std::io::Result<()> {
     // The send arenas were reserved from the registered data pool at queue
-    // install (above), so headers and slot payloads share one buf_index —
+    // install (`run_queue`), so headers and slot payloads share one buf_index —
     // enabling vectored fixed-buffer ZC sends (no per-send IOMMU map). `None`
     // (pool unregistered) keeps the heap arena + plain SENDMSG_ZC path.
     let pool = queue.nvme.slots.pool();
@@ -180,9 +180,20 @@ pub(crate) async fn send_loop(
 #[cfg(test)]
 mod gather_tests {
     use crate::queue::Completion;
-    use ioutgt_nvme::spec::Cqe;
+    use ioutgt_core::queue::QueueCore;
+    use ioutgt_core::slotq::SendList;
+    use ioutgt_nvme::spec::{Cqe, Sqe};
 
     use super::*;
+
+    /// A queue as `run_queue` wires it, minus the `ioutgt_queue::Queue`
+    /// (no slot tasks, no registration): enough to stage send work.
+    fn test_queue(sqsize: u16, pool_bytes: usize, sqhd_disabled: bool) -> Rc<NvmeTcpQueue> {
+        NvmeTcpQueue::new(
+            QueueCore::new(1, sqsize, pool_bytes, sqhd_disabled, Sqe::zeroed()),
+            Rc::new(SendList::new(sqsize)),
+        )
+    }
 
     /// Sizing a test gather arena as the send path does for `sqsize`.
     fn gather_for(sqsize: u16) -> GatherBatch {
@@ -206,7 +217,7 @@ mod gather_tests {
     fn scattered_read_payload_linearizes() {
         use ioutgt_core::pool::PAGE;
         // Fragment a 4-page pool so a 2-page read lease must scatter.
-        let queue = NvmeTcpQueue::new(1, 8, 4 * PAGE, false);
+        let queue = test_queue(8, 4 * PAGE, false);
         let a = queue.pool().alloc(PAGE).unwrap();
         let _b = queue.pool().alloc(PAGE).unwrap();
         let c = queue.pool().alloc(PAGE).unwrap();
@@ -255,7 +266,7 @@ mod gather_tests {
 
     #[test]
     fn batch_matches_linear_encoding() {
-        let queue = NvmeTcpQueue::new(1, 4, 128 * 1024, false);
+        let queue = test_queue(4, 128 * 1024, false);
         #[allow(clippy::cast_possible_truncation)]
         let payload: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
         queue.lease_or_owned(2, 1000);
@@ -303,7 +314,7 @@ mod gather_tests {
     fn batch_elides_and_merges_without_digests() {
         // sqhd_disabled queue: a successful read elides the response
         // capsule; digests off exercises the bare-header layout.
-        let queue = NvmeTcpQueue::new(1, 4, 128 * 1024, true);
+        let queue = test_queue(4, 128 * 1024, true);
         let payload = [0xa5u8; 512];
         queue.lease_or_owned(1, 512);
         queue.slot(1).data().write_at(0, &payload);

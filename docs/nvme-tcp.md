@@ -32,18 +32,22 @@ moves with the socket and becomes the queue's first command.
 
 ## Per-connection task set
 
-`run_queue()` (`connection.rs`) builds `NvmeTcpQueue`
-(`QueueCore<Sqe>` + `SendList<SendWork>`) and starts the tasks. Tasks
-never call each other; `NvmeTcpQueue` is their only meeting point.
+`run_queue()` (`connection.rs`) installs an `ioutgt_queue::Queue<Sqe,
+SendWork>` (`QueueCore<Sqe>` + `SendList<SendWork>`, the pool's
+fixed-buffer registration, the slot tasks) and wraps its core and send
+list as `NvmeTcpQueue` for the recv and send paths. Tasks never call
+each other; the queue's core and send list are their only meeting point.
 
 ```text
 run_queue(QueueConn)
-  ├─ register pool arena as io_uring fixed buffer (best effort)
-  ├─ slot task × sqsize    loop { await_command ─► dispatch::execute
-  │                               ─► complete() }      "task per tag"
+  ├─ Queue::install        register pool arena as io_uring fixed buffer
+  │                        (best effort), reserve the send arena
+  ├─ Queue::start          slot task × sqsize: loop { await_command
+  │                        ─► dispatch::execute ─► begin_respond
+  │                        ─► push SendWork }          "task per tag"
   ├─ keep-alive watchdog   admin queue only
   ├─ traffic beacon        IO queues only (TBKAS)
-  ├─ send task             StreamSender loop
+  ├─ Queue::spawn_sender   send task: StreamSender loop
   ├─ submit(Connect SQE)
   └─ recv_loop (this task) ─► teardown on EOF / error
 ```
@@ -54,7 +58,7 @@ run_queue(QueueConn)
        │  solicit() (write) ──► │ ── SendWork::R2t ──────► │ R2T
        │  submit(tag, sqe) ───► │ wake slot task:          │
        │                        │   dispatch, backend IO   │
-       │                        │   complete(tag) ───────► │ encode,
+       │                        │   push Response ───────► │ encode,
        │                        │ ◄──── release_tag ────── │ gather sendmsg
 ```
 
@@ -132,7 +136,7 @@ may be freed):
   thread still share one `io_uring_enter` at park.
 - **Tag release is the memory-safety line.** The kernel reads slot
   pages during the send. Teardown waits for the send task before
-  freeing the queue.
+  freeing the queue, or leaks it.
 - C2H DDGST is computed over the slot at staging time.
 - **`c2h_success`:** if the host turned off SQ flow control (Connect
   CATTR bit 2), a successful read sets SUCCESS on the C2HData and sends
@@ -232,15 +236,27 @@ the flag once more (as nvmet's `nvmet_sq_destroy()`).
 
 **Send-task death** shuts the socket down, so recv sees EOF at once.
 
-**Teardown** (`connection.rs::teardown`):
+**Teardown** (`run_queue` after the recv loop, then
+`ioutgt_queue::Queue::shutdown`):
 
-1. `ctx.close()`: resolve parked AERs (admin) or set the traffic flag (IO).
-2. Wait (up to 10 s) until no slot is executing.
-3. Close the send list, `shutdown(fd)`, wait (up to 10 s) for the send task.
-4. Still busy → **leak** queue and tasks (`mem::forget`); never free
-   memory the kernel may touch. Else abort tasks, unregister the pool
-   buffer.
+1. Abort the keep-alive watchdog (it holds the raw fd) or the traffic
+   beacon (nothing left to do: `ctx.close()` sets the traffic flag).
+2. `ctx.close()`: resolve parked AERs (admin) or set the traffic flag (IO).
+3. `Queue::shutdown`, given the socket and the permit: wait (up to 10 s)
+   until no slot is executing; close the send list, `shutdown(fd)`;
+   wait (up to 10 s) for the send task and any slot that started late.
+4. Still busy, or the send task panicked (a panic can skip its ZC
+   drain) → **leak** queue, tasks, socket and permit; never free
+   memory the kernel may touch, and never let the fd number be reused
+   under a leaked task. Else abort tasks, unregister the pool buffer,
+   close the socket, return the permit.
 5. Admin queue: remove the controller from the registry.
+
+If `run_queue` itself is dropped mid-flight, the started queue leaks, and
+so do the socket and the permit. The socket is shut down, not closed, so
+the host sees the connection end, except when the drop lands inside
+`Queue::shutdown` before its `shutdown(fd)` in step 3: the socket then
+leaks without being shut down.
 
 There is no `--poll` on TCP; busy-poll is RDMA-only
 ([`nvme-rdma.md`](nvme-rdma.md)).

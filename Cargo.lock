@@ -458,6 +458,7 @@ dependencies = [
  "ioutgt-core",
  "ioutgt-harness",
  "ioutgt-nvme",
+ "ioutgt-queue",
  "ioutgt-stream",
  "ioutgt-uring",
  "libc",

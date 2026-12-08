@@ -1,9 +1,11 @@
 //! The NVMe/TCP per-connection rendezvous: the core's
 //! [`QueueCore<Sqe>`][QueueCore] plus this transport's ordered send
-//! list. The recv loop, slot tasks, and send loop share one
-//! `Rc<NvmeTcpQueue>` and never call each other, with the send-work
-//! types owned here (an NVMe/RDMA transport has no R2T; an NBD
-//! transport has no CQE — the work type is transport property).
+//! list, both owned by the connection's `ioutgt_queue::Queue`. The recv
+//! loop and the send loop share one `Rc<NvmeTcpQueue>`; the queue's slot
+//! tasks share the same core and send list. None of them call each
+//! other. The send-work types are owned here (an NVMe/RDMA transport has
+//! no R2T; an NBD transport has no CQE — the work type is transport
+//! property).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -39,12 +41,13 @@ pub enum SendWork {
     },
 }
 
-/// The connection's shared queue state.
+/// The connection's shared queue state: the transport's view of an
+/// `ioutgt_queue::Queue<Sqe, SendWork>`.
 pub struct NvmeTcpQueue {
     /// Core-side NVMe queue context (slots, sqhd, stats).
     pub nvme: Rc<QueueCore<Sqe>>,
-    /// This transport's send list.
-    pub send: SendList<SendWork>,
+    /// This transport's send list, which the slot tasks also push to.
+    pub send: Rc<SendList<SendWork>>,
     /// A command was submitted since the traffic beacon last looked
     /// ([`submit`](Self::submit) / [`take_traffic`](Self::take_traffic)).
     traffic: Cell<bool>,
@@ -59,12 +62,12 @@ impl std::ops::Deref for NvmeTcpQueue {
 }
 
 impl NvmeTcpQueue {
-    /// Allocate the queue pair for one connection. `pool_bytes` sizes the
-    /// shared data-buffer pool slots lease from.
-    pub fn new(qid: u16, sqsize: u16, pool_bytes: usize, sqhd_disabled: bool) -> Rc<NvmeTcpQueue> {
+    /// Wrap a queue's slot engine and send list (`Queue::core` /
+    /// `Queue::send`) for the recv and send paths.
+    pub fn new(nvme: Rc<QueueCore<Sqe>>, send: Rc<SendList<SendWork>>) -> Rc<NvmeTcpQueue> {
         Rc::new(NvmeTcpQueue {
-            nvme: QueueCore::new(qid, sqsize, pool_bytes, sqhd_disabled, Sqe::zeroed()),
-            send: SendList::new(sqsize),
+            nvme,
+            send,
             traffic: Cell::new(false),
         })
     }
@@ -85,15 +88,6 @@ impl NvmeTcpQueue {
     /// Consume the "commands were submitted" mark (traffic beacon).
     pub fn take_traffic(&self) -> bool {
         self.traffic.replace(false)
-    }
-
-    /// Queue a completion for the send path (slot task side).
-    pub fn complete(&self, tag: u16, cqe: Cqe, data_len: u32) {
-        if !self.nvme.begin_respond(tag) {
-            return;
-        }
-        self.send
-            .push(SendWork::Response(Completion { tag, cqe, data_len }));
     }
 
     /// Fail a command still in the receive phase (payload/digest)
@@ -128,10 +122,5 @@ impl NvmeTcpQueue {
             offset,
             length,
         });
-    }
-
-    /// Wake the send loop into orderly exit.
-    pub fn close_send(&self) {
-        self.send.close();
     }
 }

@@ -6,10 +6,11 @@
 //! ([`crate::slotq::SendList`] instantiated next to this in the
 //! transport's composite).
 //!
-//! The send-work types (`SendWork`, `Completion`) and the methods that
-//! push onto the list (`complete`, `solicit`, etc.) live in the
-//! transport-side composite (`NvmeTcpQueue` in `ioutgt-nvme-tcp`, or its
-//! equivalent for other transports), not here.
+//! The send-work types (`SendWork`, `Completion`) live in the transport,
+//! not here, and so do the methods that push transport work onto the list
+//! (`solicit`, `complete_receiving`, etc., on `NvmeTcpQueue` in
+//! `ioutgt-nvme-tcp`); each command's response is pushed by its slot task
+//! in `ioutgt-queue`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
