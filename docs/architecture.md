@@ -248,7 +248,19 @@ A transport supplies six pieces (authoritative statement):
    close). Never a panic or silent drop.
 4. **Slot task**: `await_command` → dispatch → `begin_respond` → push
    `W`. Only the slot task calls `begin_respond`; it decrements the
-   `executing` counter that gates teardown.
+   `executing` counter that gates teardown. `begin_respond` and
+   `respond_receiving` return `bool`: on `false` (refused) the caller
+   pushes no send work.
+   Every transition is state-checked in release builds too: an illegal
+   one (double `release_tag`, `begin_respond` outside `Executing`, ...)
+   is **refused** (no state or counter change; a refused `claim_tag` has
+   already popped the tag, unreachable today since freelisted tags are
+   always `Free`) and poisons the
+   array (`SlotArray::violation`, first one sticky; `await_tag` returns
+   `None`). Each transport checks once per loop iteration and closes the
+   connection with an `error!` log (no C2HTermReq: the host did nothing
+   wrong). RDMA also poisons on a response completion with nothing in
+   flight rather than releasing a slot the NIC may still read.
 5. **Send path**: drain and ship, then **`release_tag` only when the
    kernel or NIC no longer reads slot memory**: at the send CQE (copy),
    the ZC notification (`SENDMSG_ZC`), or the SEND completion (RDMA).

@@ -7,7 +7,7 @@
 //! ordered send path (C2HData, R2Ts, response capsules) lives in
 //! [`crate::send`]. This module only spawns and joins them.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +116,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         }
     };
     let fd = conn.fd.as_raw_fd();
+    close_on_poison(&queue, fd);
     let peer = peer_of(fd);
     let ctx = if conn.qid == 0 {
         ConnCtx::new_admin(
@@ -179,6 +180,17 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     teardown(&queue, &ctx, fd, send_task, tasks, fixed).await;
     // conn.fd drops here, closing the socket; in-flight ops orphan and
     // drain through the reactor.
+}
+
+/// Shut the socket down as soon as the queue is poisoned, so a recv loop
+/// parked on the socket completes and the normal teardown runs. Cleared at
+/// the start of `teardown`, before the fd can be closed.
+fn close_on_poison(queue: &NvmeTcpQueue, fd: RawFd) {
+    queue.set_poison_hook(Some(Box::new(move || {
+        // SAFETY: the hook is cleared before the fd is closed, so `fd` is
+        // still the connection's socket; shutdown only signals.
+        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+    })));
 }
 
 /// One persistent task per command slot: each waits for its tag's next
@@ -334,6 +346,9 @@ async fn teardown<B: Backend>(
     tasks: Vec<JoinHandle<()>>,
     fixed: Option<ioutgt_uring::FixedBuffer>,
 ) {
+    // Disarm the poison hook before the fd can be closed: a leaked task
+    // poisoning later must never shutdown a reused fd number.
+    queue.set_poison_hook(None);
     // Resolve parked AERs (their slots count as executing but reference
     // no kernel-visible memory) so the drain below terminates promptly.
     ctx.close();
@@ -428,5 +443,32 @@ fn peer_of(fd: std::os::fd::RawFd) -> String {
             format!("[{ip}]:{}", u16::from_be(a.sin6_port))
         }
         _ => "?".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use ioutgt_core::slotq::{SlotState, Violation};
+
+    use super::*;
+
+    #[test]
+    fn poison_shuts_down_socket() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let queue = NvmeTcpQueue::new(1, 4, 4096, false);
+        close_on_poison(&queue, a.as_raw_fd());
+        queue.poison(Violation {
+            tag: 0,
+            op: "test",
+            found: SlotState::Free,
+        });
+        let mut buf = [0u8; 1];
+        assert_eq!(b.read(&mut buf).unwrap(), 0);
     }
 }

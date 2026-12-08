@@ -22,7 +22,7 @@ use ioutgt_backend::AnyBackend;
 use ioutgt_core::pool::MAX_SEGS;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
-use ioutgt_core::slotq::SendList;
+use ioutgt_core::slotq::{SendList, Violation};
 use ioutgt_core::subsystem::PortConfig;
 use ioutgt_nvme::dispatch::{self, ConnCtx, Outcome, Role};
 use ioutgt_nvme::fabrics::ConnectData;
@@ -676,7 +676,18 @@ impl RdmaQueue {
     /// count and release the slot once both its responses have completed.
     fn on_response_done(&mut self, tag: u32) {
         let n = &mut self.inflight[tag as usize];
-        *n = n.saturating_sub(1);
+        if *n == 0 {
+            // A completion with nothing in flight: releasing now could hand
+            // the slot to a new command while the NIC still reads it.
+            let found = self.nvme.slots.slot(tag as u16).state();
+            self.nvme.slots.poison(Violation {
+                tag: tag as u16,
+                op: "rdma response completion",
+                found,
+            });
+            return;
+        }
+        *n -= 1;
         if *n == 0 {
             self.nvme.slots.release_tag(tag as u16);
         }
@@ -909,7 +920,9 @@ impl RdmaQueue {
     /// Fail a still-`Receiving` command without dispatching it (the slot task
     /// never sees it): step the slot to `Responding` and queue an error CQE.
     fn fail_recv(&self, ctx: &Rc<ConnCtx<AnyBackend>>, tag: u16, sqe: &Sqe, status: u16) {
-        self.nvme.slots.respond_receiving(tag);
+        if !self.nvme.slots.respond_receiving(tag) {
+            return;
+        }
         let cqe = ctx.cqe(0, sqe.cid.get(), status);
         self.responses.push(RdmaResp {
             tag,
@@ -955,6 +968,17 @@ impl RdmaQueue {
         }; MAX_SEGS];
         for resp in batch {
             let tag = resp.tag;
+            if inflight[tag as usize] != 0 {
+                // A response is already in flight for this tag: posting a
+                // second would let the first SEND completion release the slot
+                // under the second. Refuse it and poison the queue.
+                nvme.slots.poison(Violation {
+                    tag,
+                    op: "rdma response post",
+                    found: nvme.slots.slot(tag).state(),
+                });
+                continue;
+            }
             let mut pending = 1u8;
             if resp.outcome.data_len > 0 {
                 let n = fill_sges(
@@ -1011,6 +1035,11 @@ impl RdmaQueue {
         // on a post error it stays non-zero with no completion to clear it, but
         // that is harmless — a post error is fatal and tears the queue down,
         // discarding the residue. The stats below run only on the Ok path.
+        if writes + sends == 0 {
+            // Every response was refused above; nothing to flush (the guard
+            // aborts on drop).
+            return Ok(());
+        }
         g.post().map_err(oerr)?;
         stats.write.post_n(writes);
         stats.send.post_n(sends);
@@ -1096,7 +1125,9 @@ impl RdmaQueue {
         nvme.submit(tag, sqe);
         let cmd = nvme.await_command(tag).await;
         let outcome = dispatch::execute(&ctx, tag, &cmd).await;
-        nvme.begin_respond(tag);
+        if !nvme.begin_respond(tag) {
+            return Err(io::Error::other("slot lifecycle violation at bootstrap"));
+        }
         self.post_responses_batch(&[RdmaResp { tag, cmd, outcome }])?;
         Ok(ctx)
     }
@@ -1133,7 +1164,9 @@ impl RdmaQueue {
                 loop {
                     let cmd = nvme.await_command(tag).await;
                     let outcome = dispatch::execute(&ctx, tag, &cmd).await;
-                    nvme.begin_respond(tag);
+                    if !nvme.begin_respond(tag) {
+                        continue;
+                    }
                     responses.push(RdmaResp { tag, cmd, outcome });
                 }
             });
@@ -1408,11 +1441,25 @@ impl RdmaQueue {
                 }
             };
             match step {
-                Ok(false) => {}
+                Ok(false) => {
+                    // Logged once after the loop; `Ok` so the transport does
+                    // not log it again as a queue error.
+                    if self.nvme.slots.violation().is_some() {
+                        break Ok(());
+                    }
+                }
                 Ok(true) => break Ok(()),
                 Err(e) => break Err(e),
             }
         };
+
+        if let Some(v) = self.nvme.slots.violation() {
+            tracing::error!(
+                qid = self.nvme.qid,
+                ?v,
+                "slot lifecycle violation; closing connection"
+            );
+        }
 
         // The probe polls the CQ from the reactor; remove it before any
         // teardown of the resources it touches (both the normal drop and the

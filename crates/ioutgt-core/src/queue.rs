@@ -256,7 +256,7 @@ mod tests {
             };
         }
         assert_eq!(q.executing(), 1);
-        q.begin_respond(tag);
+        assert!(q.begin_respond(tag));
         assert_eq!(q.executing(), 0);
         assert_eq!(q.slot(tag).state(), SlotState::Responding);
         q.release_tag(tag);
