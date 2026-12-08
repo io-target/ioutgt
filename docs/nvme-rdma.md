@@ -131,6 +131,10 @@ multi-SGE bug.
 | resp bufs | per slot: 16 B CQE | SEND |
 | cdata buf | admin Connect data | READ |
 
+The pool arena's io_uring fixed-buffer slot is held by an RAII guard
+(`ioutgt_uring::FixedBuffer`) inside `RdmaQueue`, released on drop on every
+exit path; only the teardown-timeout leak path keeps it pinned.
+
 **Bootstrap.** The first RECV is the Connect. IO queues send its 1024 B
 data in-capsule; the admin host sends it by keyed SGL, so the target
 RDMA-READs it into the cdata buffer first.

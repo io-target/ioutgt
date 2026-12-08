@@ -271,7 +271,7 @@ TransportType::Rdma` sets the discovery TRTYPE. Details:
 | Host write | keyed SGL → RDMA READ into the slot's pool lease → `submit` on completion; small writes in-capsule; tag/pool exhaustion parks the command |
 | Host read | dispatch fills the slot → RDMA WRITE, then SEND with the CQE (QP ordering) |
 | Release | after both signaled response completions are reaped |
-| Memory | pool arena registered as an MR and an io_uring fixed buffer at install |
+| Memory | pool arena registered as an MR and an io_uring fixed buffer at install; the fixed-buffer slot is an RAII guard (`ioutgt_uring::FixedBuffer`) released on drop, so every early exit frees it (a teardown timeout leaks it deliberately) |
 | Wakeup | persistent multishot poll on the completion-channel fd + reactor park-probe |
 
 ## 6. NVMe model (`ioutgt-nvme`)
@@ -363,7 +363,7 @@ never block.
 | `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + AEN; hosts rescan without reconnect |
 | `LIST_NAMESPACE` | namespaces per subsystem |
 | `LIST_CONTROLLER` | live controllers: queues, thread ids, KATO, namespaces |
-| `GET_STATS` | per-thread snapshot, optional `clear` |
+| `GET_STATS` | per-thread snapshot, optional `clear`; each thread reports `fixed_bufs_free` (free io_uring fixed-buffer registrations on that thread; `null` while the pool is down) |
 
 Stats use no shared counters. `QueueStats` (per queue) and
 `ReactorStats` (enters, parks, SQEs, CQEs) are `Cell`s written only by

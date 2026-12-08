@@ -411,3 +411,68 @@ fn get_stats_counts_ios_and_folds_retired() {
 
     let _ = std::fs::remove_file(&socket);
 }
+
+/// Each IO connection registers its pool arena as a fixed buffer; closing
+/// the connection must hand the slot back (the queue thread's free count
+/// returns to its baseline). The admin connection stays open throughout so
+/// the lazily-spawned thread pool is not torn down by idle teardown.
+#[test]
+fn get_stats_fixed_bufs_free_returns_to_baseline() {
+    let socket = std::env::temp_dir().join(format!("ioutgt-fixb-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+
+    let mut config = ioutgt_nvme_tcp::TargetConfig::single_memory(NQN, 16);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 5;
+    // IO pools default to zero bytes (nothing to register); give them an arena.
+    config.queue_buf_bytes = 1 << 20;
+    config.control_socket = Some(socket.clone());
+    let addr = ioutgt_nvme_tcp::spawn_target(config).expect("target start");
+
+    let mut admin = Client::handshake(addr, false, false);
+    let cntlid = admin.connect(0, 32, 0xFFFF, 1);
+    admin.enable_controller(2);
+
+    // `fixed_bufs_free` for every live queue thread, by name.
+    let free_bufs = || -> Vec<(String, u64)> {
+        let resp = ctl(&socket, r#"{"op":"GET_STATS"}"#);
+        assert_eq!(resp["ok"], true, "{resp}");
+        resp["data"]["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .map(|t| {
+                (
+                    t["name"].as_str().unwrap_or("?").to_string(),
+                    t["fixed_bufs_free"]
+                        .as_u64()
+                        .unwrap_or_else(|| panic!("no fixed_bufs_free: {t}")),
+                )
+            })
+            .collect()
+    };
+    let baseline = free_bufs();
+
+    // Five IO queues, one per IO thread. A controller keeps each qid bound
+    // for its lifetime, so each connection uses a fresh qid.
+    for qid in 1..=5u16 {
+        let mut io = Client::handshake(addr, false, false);
+        io.connect(qid, 32, cntlid, 1);
+        drop(io);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let now = free_bufs();
+        if now == baseline {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixed_bufs_free did not return to baseline: {baseline:?} vs {now:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(admin);
+    let _ = std::fs::remove_file(&socket);
+}

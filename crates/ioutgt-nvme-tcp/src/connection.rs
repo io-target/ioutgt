@@ -72,12 +72,17 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED — the kernel
     // reuses the pre-pinned mapping instead of mapping the pages every IO.
     // Best-effort: a no-op on kernels without fixed-buffer support, and the
-    // backend then stays on plain readv/writev. Released at teardown.
-    {
+    // backend then stays on plain readv/writev. The guard releases the slot
+    // on drop; `teardown` consumes it.
+    let fixed = {
         let pool = queue.nvme.slots.pool();
         let (ptr, len) = pool.arena();
-        match ioutgt_uring::register_pool_buffer(ptr, len) {
-            Some(idx) => {
+        // SAFETY: the arena is owned by `queue`, which outlives the guard
+        // (`teardown` drops it before returning, or leaks it together with
+        // the queue and arena on timeout).
+        match unsafe { ioutgt_uring::register_fixed_buffer(ptr, len) } {
+            Some(guard) => {
+                let idx = guard.index();
                 pool.set_buf_index(idx);
                 // Reserve the send-path header arena (page-aligned) from the
                 // same registered buffer now, before any slot allocates, so a
@@ -89,20 +94,27 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
                     qid = conn.qid,
                     idx, reserved, "pool buffer registered: fixed disk IO + send arena"
                 );
+                Some(guard)
             }
             // Distinguish the two None causes: a full table is a capacity
             // event worth a warning (the connection loses the optimization);
             // no kernel support is expected and stays quiet.
-            None if ioutgt_uring::fixed_buffers_supported() => warn!(
-                qid = conn.qid,
-                "fixed-buffer table full; disk IO on plain readv/writev"
-            ),
-            None => debug!(
-                qid = conn.qid,
-                "no kernel fixed-buffer support; plain readv/writev"
-            ),
+            None if ioutgt_uring::fixed_buffers_supported() => {
+                warn!(
+                    qid = conn.qid,
+                    "fixed-buffer table full; disk IO on plain readv/writev"
+                );
+                None
+            }
+            None => {
+                debug!(
+                    qid = conn.qid,
+                    "no kernel fixed-buffer support; plain readv/writev"
+                );
+                None
+            }
         }
-    }
+    };
     let fd = conn.fd.as_raw_fd();
     let peer = peer_of(fd);
     let ctx = if conn.qid == 0 {
@@ -164,7 +176,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         debug!(qid = conn.qid, "connection closed: {err}");
     }
 
-    teardown(&queue, &ctx, fd, send_task, tasks).await;
+    teardown(&queue, &ctx, fd, send_task, tasks, fixed).await;
     // conn.fd drops here, closing the socket; in-flight ops orphan and
     // drain through the reactor.
 }
@@ -320,6 +332,7 @@ async fn teardown<B: Backend>(
     fd: i32,
     send_task: JoinHandle<()>,
     tasks: Vec<JoinHandle<()>>,
+    fixed: Option<ioutgt_uring::FixedBuffer>,
 ) {
     // Resolve parked AERs (their slots count as executing but reference
     // no kernel-visible memory) so the drain below terminates promptly.
@@ -360,6 +373,11 @@ async fn teardown<B: Backend>(
         for task in tasks {
             std::mem::forget(task);
         }
+        // The kernel may still reference the pinned arena: keep it registered
+        // (but release the guard's reactor reference).
+        if let Some(fixed) = fixed {
+            fixed.leak();
+        }
     } else {
         send_task.abort();
         for task in &tasks {
@@ -368,9 +386,8 @@ async fn teardown<B: Backend>(
         // All ops have drained: release the pool's fixed-buffer slot so the
         // index is reusable before the queue (and its arena) is freed on
         // return. The leak branch above intentionally keeps it pinned.
-        if let Some(idx) = queue.nvme.slots.pool().take_buf_index() {
-            ioutgt_uring::unregister_pool_buffer(idx);
-        }
+        queue.nvme.slots.pool().take_buf_index();
+        drop(fixed);
     }
     // Tear down the controller when its admin queue dies.
     if let Role::Admin(admin) = &ctx.role {
