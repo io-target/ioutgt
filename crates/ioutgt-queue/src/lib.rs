@@ -52,8 +52,10 @@ use std::time::Duration;
 
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::slotq::SendList;
+use tokio::task::JoinHandle;
 
 mod arena;
+mod slots;
 
 use arena::ArenaRegistration;
 
@@ -83,14 +85,31 @@ pub struct QueueConfig<C> {
     pub teardown_budget: Duration,
 }
 
-/// One connection's queue: the slot engine, the send list, and the pool
-/// arena's fixed-buffer registration.
+/// One connection's queue: the slot engine, the send list, the pool
+/// arena's fixed-buffer registration, and the slot tasks.
+///
+/// See the crate docs for the lifetime contract.
 pub struct Queue<C: Copy + 'static, W: 'static> {
     /// `None` when the registration was skipped (no reactor, no kernel
     /// support, or a full table).
     arena: Option<ArenaRegistration>,
     core: Rc<QueueCore<C>>,
     send: Rc<SendList<W>>,
+    /// One per slot once [`Queue::start`] has run.
+    tasks: Vec<JoinHandle<()>>,
+    phase: Phase,
+}
+
+/// Where a [`Queue`] is in its lifetime; decides what `Drop` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// No task spawned: nothing can reference slot memory, so dropping
+    /// releases normally.
+    Installed,
+    /// Tasks may still reference slot memory: dropping leaks.
+    Started,
+    /// Everything was already released or leaked.
+    Done,
 }
 
 impl<C: Copy + 'static, W: 'static> Queue<C, W> {
@@ -118,7 +137,13 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
             // unset, which the transport can see.
             let _ = core.slots.pool().reserve_arena(cfg.send_arena_bytes);
         }
-        Queue { arena, core, send }
+        Queue {
+            arena,
+            core,
+            send,
+            tasks: Vec::new(),
+            phase: Phase::Installed,
+        }
     }
 
     /// The slot engine, shared with the transport's intake and send path.
@@ -130,6 +155,45 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
     pub fn send(&self) -> &Rc<SendList<W>> {
         &self.send
     }
+
+    /// Spawn one task per slot. Each loops `await_command` →
+    /// `exec(tag, cmd)` → `begin_respond` → `send.push(work)`; when
+    /// `begin_respond` is refused (the queue is poisoned) it pushes
+    /// nothing and waits for the slot's next command.
+    ///
+    /// `exec` is stored once, in an `Rc<F>` the tasks share, and called
+    /// through its concrete type: no per-command allocation and no `dyn`.
+    /// Call it exactly once, before the first `submit`. From here on,
+    /// dropping the queue without [`shutdown`](Self::shutdown) leaks it.
+    ///
+    /// # Panics
+    ///
+    /// If called twice, or outside a `LocalSet` (the tasks are spawned
+    /// with `tokio::task::spawn_local`).
+    pub fn start<F>(&mut self, exec: F)
+    where
+        F: AsyncFn(u16, C) -> W + 'static,
+    {
+        assert!(self.tasks.is_empty(), "Queue::start called twice");
+        self.tasks = slots::spawn(&self.core, &self.send, exec);
+        self.phase = Phase::Started;
+    }
+
+    /// Leak everything a running task, or the kernel, may still
+    /// reference. The kernel slot stays registered (but its reactor
+    /// reference is released), the arena and the send list are never
+    /// freed, and the tasks are detached: they keep running in their
+    /// `LocalSet`.
+    fn leak(&mut self) {
+        if let Some(arena) = self.arena.take() {
+            arena.leak();
+        }
+        std::mem::forget(Rc::clone(&self.core));
+        std::mem::forget(Rc::clone(&self.send));
+        // Dropping a `JoinHandle` detaches its task; it does not abort it.
+        self.tasks.clear();
+        self.phase = Phase::Done;
+    }
 }
 
 impl<C: Copy + 'static, W: 'static> Drop for Queue<C, W> {
@@ -137,8 +201,14 @@ impl<C: Copy + 'static, W: 'static> Drop for Queue<C, W> {
         // The transport's poison hook may capture a raw fd: disarm it
         // before the transport can close that fd.
         self.core.set_poison_hook(None);
-        // Unstarted: nothing ever ran on the arena. Release the
-        // registration (take the index, then unregister) before the `Rc`s.
-        drop(self.arena.take());
+        match self.phase {
+            // Nothing ever ran on the arena. Release the registration
+            // (take the index, then unregister) before the `Rc`s.
+            Phase::Installed => drop(self.arena.take()),
+            // Dropped without `shutdown`: a task may be inside a backend
+            // op that references slot memory.
+            Phase::Started => self.leak(),
+            Phase::Done => {}
+        }
     }
 }

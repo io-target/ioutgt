@@ -14,7 +14,6 @@ use ioutgt_uring::FixedBuffer;
 /// (the kernel slot is unregistered); then `pool` drops, so the arena
 /// memory cannot be freed before the unregister.
 pub(crate) struct ArenaRegistration {
-    #[expect(dead_code, reason = "held for its Drop, which unregisters the slot")]
     fixed: FixedBuffer,
     pool: Rc<BufPool>,
 }
@@ -39,6 +38,21 @@ impl ArenaRegistration {
             fixed,
             pool: Rc::clone(pool),
         })
+    }
+
+    /// The leak path, for when the kernel may still use the arena: keep the
+    /// kernel slot pinned and the pool's `buf_index` set (no unregister,
+    /// no `take_buf_index`), and forget the pool `Rc` so the arena is never
+    /// freed. The guard's reactor reference is released
+    /// ([`FixedBuffer::leak`]): forgetting the guard itself would leak the
+    /// thread's whole ring.
+    pub(crate) fn leak(self) {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so each field is
+        // moved out exactly once, and `Drop` (`take_buf_index`) is skipped.
+        let (fixed, pool) = unsafe { (std::ptr::read(&this.fixed), std::ptr::read(&this.pool)) };
+        fixed.leak();
+        std::mem::forget(pool);
     }
 }
 
