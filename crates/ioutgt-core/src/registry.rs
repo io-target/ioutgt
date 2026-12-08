@@ -3,35 +3,80 @@
 //! (thread, CPUs, peer). Control-plane rate only (Connect / teardown).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Traffic-based keep-alive liveness bit, shared by every queue of one
-/// controller (Identify Controller `CTRATT.TBKAS`).
+/// A controller's liveness, shared by its admin queue and every IO queue
+/// (one `Arc` per controller, handed out by the [`Registry`]).
 ///
-/// A controller's queues live on different threads, so an IO queue cannot
-/// touch its admin queue's keep-alive deadline directly — this flag is the
-/// one place they meet. Queues [`set`](Self::set) it when they have seen
-/// command traffic; the admin queue's watchdog [`take`](Self::take)s it and
-/// treats a set flag as "the host is alive", exactly as nvmet's
-/// `reset_tbkas` does.
+/// A controller's queues live on different threads, so this is the one
+/// place they meet for keep-alive:
 ///
-/// Deliberately a flag and not a counter or a timestamp: it is written off
-/// the IO path (a queue publishes at most once per keep-alive tick, never
-/// per command), and "was there traffic since the last check" is all the
-/// watchdog asks.
+/// - `kato_ms`: the keep-alive timeout, granted at Connect and changed by
+///   Set Features KATO. Every queue reads the live value, so an IO queue
+///   follows a KATO set after it connected.
+/// - `traffic`: traffic-based keep-alive (Identify Controller
+///   `CTRATT.TBKAS`). Queues [`mark_traffic`](Self::mark_traffic) when they
+///   have seen commands; the admin queue's keep-alive check
+///   [`take_traffic`](Self::take_traffic)s it and treats a set flag as "the
+///   host is alive", exactly as nvmet's `reset_tbkas` does.
+/// - `gone`: set when the controller is removed from the registry, so a
+///   queue holding a clone learns its controller is gone without a
+///   registry lookup.
+///
+/// Touched only on the control and timer paths (Connect, Get/Set
+/// Features, keep-alive ticks, teardown), never per command: each submit
+/// marks only its queue's thread-local activity flag
+/// ([`SlotArray::take_activity`](crate::slotq::SlotArray::take_activity)),
+/// which the queue publishes here at most once per keep-alive tick. "Was there
+/// traffic since the last check" is all the keep-alive check asks. No
+/// data is published through these fields, so every access is
+/// `Relaxed`.
 #[derive(Debug, Default)]
-pub struct TrafficFlag(AtomicBool);
+pub struct Liveness {
+    kato_ms: AtomicU32,
+    traffic: AtomicBool,
+    gone: AtomicBool,
+}
 
-impl TrafficFlag {
-    /// Record that this controller's host has been heard from.
-    pub fn set(&self) {
-        self.0.store(true, Ordering::Relaxed);
+impl Liveness {
+    /// Liveness of a fresh controller granted `kato_ms` at Connect.
+    pub fn new(kato_ms: u32) -> Liveness {
+        Liveness {
+            kato_ms: AtomicU32::new(kato_ms),
+            ..Liveness::default()
+        }
     }
 
-    /// Consume the flag: whether traffic was recorded since the last take.
-    pub fn take(&self) -> bool {
-        self.0.swap(false, Ordering::Relaxed)
+    /// The current keep-alive timeout in milliseconds (0 = disabled).
+    pub fn kato_ms(&self) -> u32 {
+        self.kato_ms.load(Ordering::Relaxed)
+    }
+
+    /// Change the keep-alive timeout (Set Features KATO).
+    pub fn set_kato_ms(&self, ms: u32) {
+        self.kato_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Record that this controller's host has been heard from.
+    pub fn mark_traffic(&self) {
+        self.traffic.store(true, Ordering::Relaxed);
+    }
+
+    /// Consume the traffic mark: whether traffic was recorded since the
+    /// last take.
+    pub fn take_traffic(&self) -> bool {
+        self.traffic.swap(false, Ordering::Relaxed)
+    }
+
+    /// Record that the controller is gone (removed from the registry).
+    pub fn mark_gone(&self) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the controller is gone.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Relaxed)
     }
 }
 
@@ -65,8 +110,6 @@ pub struct ControllerEntry {
     pub hostnqn: String,
     /// Highest IO qid this controller may install (offered queue count).
     pub max_qid: u16,
-    /// Keep-alive timeout granted at Connect (ms).
-    pub kato_ms: u32,
     /// Installed queues, admin first (Connect-time duplicate detection
     /// and LIST_CONTROLLER reporting).
     pub queues: Vec<QueueInfo>,
@@ -74,11 +117,11 @@ pub struct ControllerEntry {
     /// log pages, no storage). Decided by the protocol layer at
     /// [`Registry::allocate`] time.
     pub discovery: bool,
-    /// Traffic-based keep-alive liveness, shared by every queue of this
-    /// controller: an IO queue sets it, the admin queue's keep-alive
-    /// watchdog takes it. Cloned along with the entry, so an IO queue gets
-    /// the flag straight out of [`Registry::install_io_queue`].
-    pub traffic: Arc<TrafficFlag>,
+    /// The controller's live KATO, traffic mark and gone flag, shared by
+    /// every queue of this controller. Cloned along with the entry, so an
+    /// IO queue gets it straight out of [`Registry::install_io_queue`],
+    /// and a snapshot reports the live KATO.
+    pub liveness: Arc<Liveness>,
 }
 
 /// Cross-thread controller registry. Control-plane rate only (Connect /
@@ -125,8 +168,10 @@ impl Registry {
 
     /// Allocate a cntlid for a new controller (admin Connect). `max_qid`
     /// is the highest IO queue id the controller may later install;
-    /// `admin_queue` is the admin queue's identity (qid 0); `discovery`
-    /// marks a controller bound to the well-known discovery subsystem.
+    /// `kato_ms` is the keep-alive timeout granted at Connect (it seeds
+    /// the controller's [`Liveness`]); `admin_queue` is the admin queue's
+    /// identity (qid 0); `discovery` marks a controller bound to the
+    /// well-known discovery subsystem.
     pub fn allocate(
         &self,
         subsys_nqn: &str,
@@ -151,10 +196,9 @@ impl Registry {
                         subsys_nqn: subsys_nqn.to_owned(),
                         hostnqn: hostnqn.to_owned(),
                         max_qid,
-                        kato_ms,
                         queues: vec![admin_queue.clone()],
                         discovery,
-                        traffic: Arc::new(TrafficFlag::default()),
+                        liveness: Arc::new(Liveness::new(kato_ms)),
                     });
                     true
                 }
@@ -198,25 +242,29 @@ impl Registry {
     }
 
     /// Remove a controller (shutdown, keep-alive expiry, admin
-    /// disconnect).
+    /// disconnect), marking its [`Liveness`] gone so every queue still
+    /// holding it can tell.
     pub fn remove(&self, cntlid: u16) -> Option<ControllerEntry> {
-        self.inner
+        let entry = self
+            .inner
             .lock()
             .expect("registry poisoned")
             .controllers
-            .remove(&cntlid)
+            .remove(&cntlid)?;
+        entry.liveness.mark_gone();
+        Some(entry)
     }
 
-    /// This controller's traffic-based keep-alive flag (the admin queue
-    /// picks it up right after [`allocate`](Self::allocate); IO queues get
-    /// it from their [`install_io_queue`](Self::install_io_queue) entry).
-    pub fn traffic(&self, cntlid: u16) -> Option<Arc<TrafficFlag>> {
+    /// This controller's shared [`Liveness`] (the admin queue picks it up
+    /// right after [`allocate`](Self::allocate); IO queues get it from
+    /// their [`install_io_queue`](Self::install_io_queue) entry).
+    pub fn liveness(&self, cntlid: u16) -> Option<Arc<Liveness>> {
         self.inner
             .lock()
             .expect("registry poisoned")
             .controllers
             .get(&cntlid)
-            .map(|entry| Arc::clone(&entry.traffic))
+            .map(|entry| Arc::clone(&entry.liveness))
     }
 
     /// Whether a controller is still live (IO-queue liveness watchdogs poll
@@ -288,7 +336,7 @@ mod tests {
             .unwrap();
         let snap = registry.snapshot();
         assert!(snap[0].discovery);
-        assert_eq!(snap[0].kato_ms, 120_000);
+        assert_eq!(snap[0].liveness.kato_ms(), 120_000);
         // max_qid 0: any IO-queue Connect must be rejected.
         assert_eq!(
             registry
@@ -380,7 +428,7 @@ mod tests {
         let snap = registry.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].cntlid, a);
-        assert_eq!(snap[0].kato_ms, 5000);
+        assert_eq!(snap[0].liveness.kato_ms(), 5000);
         let qids: Vec<u16> = snap[0].queues.iter().map(|q| q.qid).collect();
         assert_eq!(qids, vec![0, 1]);
         // Snapshot echoes the identity recorded at install time.
@@ -391,26 +439,60 @@ mod tests {
     }
 
     #[test]
-    fn traffic_flag_shared_by_all_queues() {
+    fn liveness_shared_by_all_queues() {
         let registry = Registry::new(1, super::CNTLID_MAX);
         let a = registry
             .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
             .unwrap();
-        let admin = registry.traffic(a).unwrap();
-        // The IO queue's entry carries the very same flag, which is the
-        // whole point: setting it there is visible to the admin watchdog.
+        let admin = registry.liveness(a).unwrap();
+        // The IO queue's entry carries the very same liveness, which is
+        // the whole point: marking it there is visible to the admin queue.
         let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
-        assert!(!admin.take());
-        io.traffic.set();
-        assert!(admin.take(), "io traffic visible to the admin queue");
-        assert!(!admin.take(), "take consumes the flag");
-        // Each controller gets its own flag.
+        assert!(!admin.take_traffic());
+        io.liveness.mark_traffic();
+        assert!(
+            admin.take_traffic(),
+            "io traffic visible to the admin queue"
+        );
+        assert!(!admin.take_traffic(), "take consumes the mark");
+        // Each controller gets its own.
         let b = registry
             .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
             .unwrap();
-        registry.traffic(b).unwrap().set();
-        assert!(!admin.take());
-        assert!(registry.traffic(0xBEEF).is_none());
+        registry.liveness(b).unwrap().mark_traffic();
+        assert!(!admin.take_traffic());
+        assert!(registry.liveness(0xBEEF).is_none());
+    }
+
+    #[test]
+    fn set_kato_visible_in_snapshot() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        let a = registry
+            .allocate("nqn.test", "nqn.host", 4, 0, qi(0), false)
+            .unwrap();
+        // A cloned entry (what a snapshot or an IO Connect hands out)
+        // shares the live value: Set Features KATO on the admin queue
+        // writes it, and every later reader sees it.
+        let entry = registry.snapshot().remove(0);
+        assert_eq!(entry.liveness.kato_ms(), 0);
+        entry.liveness.set_kato_ms(5000);
+        assert_eq!(registry.snapshot()[0].liveness.kato_ms(), 5000);
+        assert_eq!(registry.liveness(a).unwrap().kato_ms(), 5000);
+        let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        assert_eq!(io.liveness.kato_ms(), 5000);
+    }
+
+    #[test]
+    fn remove_marks_liveness_gone() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        let a = registry
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .unwrap();
+        let io = registry.install_io_queue(a, "nqn.host", qi(1)).unwrap();
+        let liveness = Arc::clone(&io.liveness);
+        assert!(!liveness.is_gone());
+        registry.remove(a).unwrap();
+        assert!(liveness.is_gone(), "a held clone sees the controller go");
     }
 
     #[test]
