@@ -373,15 +373,16 @@ impl FileBackend {
             let ptr = iovs[idx..].as_ptr();
             #[allow(clippy::cast_possible_truncation)]
             let cnt = (iovs.len() - idx) as u32;
-            // SAFETY: `iovs` and every buffer they point at outlive this
-            // awaited op — `iovs` lives in the caller's frame (held across
-            // the await) and the segment buffers are the caller's slot
-            // memory, valid while the slot is Executing. The reactor's
-            // orphan protocol holds the op entry to its terminal CQE on
-            // whole-future drop, the same envelope as the other raw ops.
-            // For the fixed variants the buffers additionally fall within the
-            // registered arena `buf_index`, which is unregistered only after
-            // the op drain at teardown.
+            // SAFETY: `iovs` lives in this frame, held across the await.
+            // Raw ops keep only the SQE alive (`Resources::None`) — the
+            // orphan protocol does NOT pin the iovec array or the data
+            // buffers. Buffer validity comes from the caller's `read_segs` /
+            // `write_segs` contract: the slot stays Executing until this
+            // future resolves, and on a drop the teardown quiesces
+            // (`executing == 0`) or leaks the queue before the memory is
+            // freed. For the fixed variants the buffers additionally fall
+            // within the registered arena `buf_index`, whose index is
+            // released only by the `FixedBuffer` guard after the drain.
             let res = unsafe {
                 match (write, buf_index) {
                     (true, Some(bi)) => ops::writev_fixed_at_raw(file, ptr, cnt, off, bi, flags),
@@ -451,7 +452,7 @@ impl Backend for FileBackend {
         self.rwv(true, slba, &mut iovs, buf.len(), None).await
     }
 
-    async fn read_segs(
+    async unsafe fn read_segs(
         &self,
         slba: u64,
         segs: &[Seg],
@@ -464,7 +465,7 @@ impl Backend for FileBackend {
             .await
     }
 
-    async fn write_segs(
+    async unsafe fn write_segs(
         &self,
         slba: u64,
         segs: &[Seg],

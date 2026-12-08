@@ -346,7 +346,7 @@ VS, KAS and MDTS differ, see
 | `block_shift()`, `nr_blocks()` | probed LBA size and capacity |
 | `topology()` | physical block, io_min, io_opt, discard granularity → Identify NS |
 | `read`, `write` | one buffer |
-| `read_segs`, `write_segs` | vectored over pool segments; `buf_index` selects `_FIXED` ops. Default: one op per segment |
+| `read_segs`, `write_segs` (`unsafe fn`: caller guarantees buffer validity until completion or teardown quiesce) | vectored over pool segments; `buf_index` selects `_FIXED` ops. Default: one op per segment |
 | `flush`, `discard`, `write_zeroes` | as named |
 
 Backends (`AnyBackend`): `Null`, `Memory` (tests), `File` (regular

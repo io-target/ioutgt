@@ -69,7 +69,7 @@ impl Backend for AnyBackend {
         }
     }
 
-    async fn read_segs(
+    async unsafe fn read_segs(
         &self,
         slba: u64,
         segs: &[Seg],
@@ -77,13 +77,16 @@ impl Backend for AnyBackend {
         buf_index: Option<u16>,
     ) -> Result<(), BackendError> {
         match self {
-            AnyBackend::Null(b) => b.read_segs(slba, segs, total, buf_index).await,
-            AnyBackend::Memory(b) => b.read_segs(slba, segs, total, buf_index).await,
-            AnyBackend::File(b) => b.read_segs(slba, segs, total, buf_index).await,
+            // SAFETY: forwarded verbatim under this fn's own contract.
+            AnyBackend::Null(b) => unsafe { b.read_segs(slba, segs, total, buf_index) }.await,
+            // SAFETY: forwarded verbatim under this fn's own contract.
+            AnyBackend::Memory(b) => unsafe { b.read_segs(slba, segs, total, buf_index) }.await,
+            // SAFETY: forwarded verbatim under this fn's own contract.
+            AnyBackend::File(b) => unsafe { b.read_segs(slba, segs, total, buf_index) }.await,
         }
     }
 
-    async fn write_segs(
+    async unsafe fn write_segs(
         &self,
         slba: u64,
         segs: &[Seg],
@@ -91,9 +94,12 @@ impl Backend for AnyBackend {
         buf_index: Option<u16>,
     ) -> Result<(), BackendError> {
         match self {
-            AnyBackend::Null(b) => b.write_segs(slba, segs, total, buf_index).await,
-            AnyBackend::Memory(b) => b.write_segs(slba, segs, total, buf_index).await,
-            AnyBackend::File(b) => b.write_segs(slba, segs, total, buf_index).await,
+            // SAFETY: forwarded verbatim under this fn's own contract.
+            AnyBackend::Null(b) => unsafe { b.write_segs(slba, segs, total, buf_index) }.await,
+            // SAFETY: forwarded verbatim under this fn's own contract.
+            AnyBackend::Memory(b) => unsafe { b.write_segs(slba, segs, total, buf_index) }.await,
+            // SAFETY: forwarded verbatim under this fn's own contract.
+            AnyBackend::File(b) => unsafe { b.write_segs(slba, segs, total, buf_index) }.await,
         }
     }
 
