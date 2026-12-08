@@ -6,6 +6,7 @@ members = [
     "crates/ioutgt-cpus",
     "crates/ioutgt-core",
     "crates/ioutgt-stream",
+    "crates/ioutgt-queue",
     "crates/ioutgt-nvme-tcp",
     "crates/ioutgt-backend",
     "crates/ioutgt-control",
@@ -32,6 +33,7 @@ ioutgt-nvme = { path = "crates/ioutgt-nvme" }
 ioutgt-cpus = { path = "crates/ioutgt-cpus" }
 ioutgt-core = { path = "crates/ioutgt-core" }
 ioutgt-stream = { path = "crates/ioutgt-stream" }
+ioutgt-queue = { path = "crates/ioutgt-queue" }
 ioutgt-nvme-tcp = { path = "crates/ioutgt-nvme-tcp" }
 ioutgt-backend = { path = "crates/ioutgt-backend" }
 ioutgt-control = { path = "crates/ioutgt-control" }

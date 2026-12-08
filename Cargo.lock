@@ -470,6 +470,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ioutgt-queue"
+version = "0.1.0"
+dependencies = [
+ "ioutgt-core",
+ "ioutgt-uring",
+ "tokio",
+]
+
+[[package]]
 name = "ioutgt-stream"
 version = "0.1.0"
 dependencies = [
