@@ -270,6 +270,24 @@ impl Client {
         cid: u16,
         kato: u32,
     ) -> u16 {
+        self.connect_nqn_with_kato(NQN, qid, sqsize, cntlid, cid, kato)
+    }
+
+    /// Connect to subsystem `nqn` with the default keep-alive.
+    pub fn connect_nqn(&mut self, nqn: &str, qid: u16, sqsize: u16, cntlid: u16, cid: u16) -> u16 {
+        let kato = if qid == 0 { 60_000 } else { 0 };
+        self.connect_nqn_with_kato(nqn, qid, sqsize, cntlid, cid, kato)
+    }
+
+    fn connect_nqn_with_kato(
+        &mut self,
+        nqn: &str,
+        qid: u16,
+        sqsize: u16,
+        cntlid: u16,
+        cid: u16,
+        kato: u32,
+    ) -> u16 {
         let mut cmd: ConnectCommand = FromZeros::new_zeroed();
         cmd.opcode = spec::admin_opcode::FABRICS;
         cmd.fctype = fctype::CONNECT;
@@ -281,7 +299,7 @@ impl Client {
         cmd.dptr.sgl_type = spec::sgl::TYPE_DATA_BLOCK_OFFSET;
         let mut data = ConnectData::zeroed();
         data.cntlid.set(cntlid);
-        data.subsysnqn[..NQN.len()].copy_from_slice(NQN.as_bytes());
+        data.subsysnqn[..nqn.len()].copy_from_slice(nqn.as_bytes());
         data.hostnqn[..HOSTNQN.len()].copy_from_slice(HOSTNQN.as_bytes());
         let sqe = spec::Sqe::read_from_bytes(cmd.as_bytes()).unwrap();
         self.send_capsule(&sqe, data.as_bytes());

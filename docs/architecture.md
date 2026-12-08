@@ -135,7 +135,8 @@ spawn::<T>() → thread "ioutgt-control" → control_loop::<T>():
 queue thread: QueueRuntime (own ring), loop mailbox.recv():
   Conn      → spawn_local(T::run_queue(conn, on_ctx))
   Stats     → snapshot own counters, reply
-  NsChanged → nudge live admin connections (admin thread)
+  Event     → offer a CtrlEvent to live admin connections (admin thread);
+              each filters at delivery (NsChanged: only the edited subsystem)
   Shutdown  → return (ring drops)
 ```
 
@@ -168,8 +169,8 @@ says whether the pool is up (`None` = down). It is control-plane only.
   with `--idle-teardown-secs 0`), qids routed to the dead thread keep
   being refused with a logged close, and `GET_STATS` reports the thread
   as unresponsive.
-- While down: a stats query returns zeros (never blocks); a namespace
-  nudge is a no-op (the edit is already in the port model).
+- While down: a stats query returns zeros (never blocks); a controller
+  event (e.g. a namespace change) is a no-op (the edit is already in the port model).
 
 ### 3.2 Queue thread: the per-connection task set
 
@@ -388,7 +389,7 @@ never block.
 
 | Op | Effect |
 |----|--------|
-| `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + AEN; hosts rescan without reconnect |
+| `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + typed `CtrlEvent` AEN scoped to the edited subsystem; hosts rescan without reconnect |
 | `LIST_NAMESPACE` | namespaces per subsystem |
 | `LIST_CONTROLLER` | live controllers: queues, thread ids, KATO, namespaces |
 | `GET_STATS` | per-thread snapshot, optional `clear`; each thread reports `fixed_bufs_free` (free io_uring fixed-buffer registrations on that thread; `null` while the pool is down) |

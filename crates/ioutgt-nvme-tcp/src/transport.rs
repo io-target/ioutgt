@@ -13,7 +13,7 @@ use crate::handshake::{accept_handshake, read_connect};
 use ioutgt_backend::AnyBackend;
 use ioutgt_core::registry::Registry;
 use ioutgt_core::subsystem::{PortConfig, TransportType};
-use ioutgt_harness::{ConnHandles, NsNudge, OnCtx, TargetConfig, Transport};
+use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, TargetConfig, Transport};
 
 use crate::{CONNECT_DISABLE_SQFLOW, sqsize_cap};
 
@@ -96,12 +96,12 @@ impl Transport for TcpTransport {
 
     fn run_queue(conn: Self::Conn, on_ctx: OnCtx) -> impl Future<Output = ()> {
         // Adapt the harness callback: hand it the queue's stats and a
-        // weak namespace-change nudge instead of the dispatch context.
+        // weak controller-event link instead of the dispatch context.
         tcp_run_queue(conn, |ctx| {
-            let (alive, fire) = ctx.ns_nudge();
+            let (alive, deliver) = ctx.ctrl_link();
             on_ctx(ConnHandles {
                 stats: std::rc::Rc::clone(&ctx.queue.stats),
-                ns_changed: NsNudge { alive, fire },
+                events: CtrlLink { alive, deliver },
             });
         })
     }

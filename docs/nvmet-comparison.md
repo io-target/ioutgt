@@ -107,7 +107,7 @@ the inline size). Two fields were found the hard way:
 | Aspect | nvmet | ioutgt |
 |---|---|---|
 | AERs | up to `NVMET_ASYNC_EVENTS` = 4, else `ASYNC_LIMIT`; failed by `nvmet_async_events_failall` at SQ teardown | parked futures inside slot tasks; `ConnCtx::close` resolves them at teardown (forgetting this once leaked memory per disconnect, caught by the M8 RSS gate) |
-| Namespace change | `nvmet_ns_changed` → NS_ATTR AEN + changed-NS list | `fire_ns_changed` → one coalesced NS_ATTR notice |
+| Namespace change | `nvmet_ns_changed` → NS_ATTR AEN + changed-NS list | `CtrlEvent::NsChanged{subsys}` filtered at delivery (`ConnCtx::deliver`) → `fire_ns_changed` → one coalesced NS_ATTR notice, only for the edited subsystem's controllers (discovery skipped) |
 | Changed-NS log | real list, 0xFFFFFFFF on overflow; RAE honoured (`nvmet_clear_aen_bit`) | always the 0xFFFFFFFF "rescan all" sentinel, cleared on read; RAE ignored |
 | Other logs | real error log (128 slots), SMART from `part_stat`, CMD_EFFECTS, ANA, … | ERROR / SMART / FW_SLOT zero-filled |
 | Discovery log | `nvmet_execute_disc_get_log_page`, LPO windowed, live `nvmet_genctr` | LPO windowed; static `genctr` 1 |
@@ -201,7 +201,7 @@ backstop against missed wakeups (`reactor.rs`).
 |---|---|---|
 | Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-control/src/nvmet.rs`); validated before any thread starts |
 | Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
-| Namespace-change AEN | `nvmet_ns_changed` | the API nudges connected controllers' AERs; a Linux host sees a hot-added namespace without reconnecting |
+| Namespace-change AEN | `nvmet_ns_changed` | the API sends a typed `CtrlEvent::NsChanged` to the edited subsystem's controllers only (as nvmet does); a Linux host sees a hot-added namespace without reconnecting |
 | Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |
 | Stats | debugfs state only | `GET_STATS`: per-queue command/byte/error counters per thread, plus RDMA WR stats |
 

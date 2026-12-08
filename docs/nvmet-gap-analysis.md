@@ -91,7 +91,7 @@ does not repeat that.
 | Item | nvmet | ioutgt |
 |---|---|---|
 | Live config | ports, subsystems, links, `hosts/`, `referrals/`, root `discovery_nqn` | frozen per port at startup; restart the port's process to change it |
-| Discovery genctr / change AEN | `nvmet_genctr` bumped on change; `nvmet_port_disc_changed` | static genctr 1; no DISC_CHANGE AEN; OAES advertises NS_ATTR even on discovery controllers |
+| Discovery genctr / change AEN | `nvmet_genctr` bumped on change; `nvmet_port_disc_changed` | static genctr 1; no DISC_CHANGE AEN; OAES advertises NS_ATTR even on discovery controllers (namespace-change AENs themselves are no longer delivered to them) |
 | Wildcard traddr | `disc_traddr` hook (`nvmet_tcp_disc_port_addr`) fills the real address | `0.0.0.0` advertised verbatim |
 | adrfam | from the port | hard-coded IPv4 |
 | Referrals | `ports/<n>/referrals/` | none |

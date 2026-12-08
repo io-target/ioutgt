@@ -476,3 +476,92 @@ fn get_stats_fixed_bufs_free_returns_to_baseline() {
     drop(admin);
     let _ = std::fs::remove_file(&socket);
 }
+
+const NQN_A: &str = "nqn.2026-06.io.ioutgt:scope-a";
+const NQN_B: &str = "nqn.2026-06.io.ioutgt:scope-b";
+
+/// Two memory subsystems on one port; returns the control socket and addr.
+fn two_subsystem_target(tag: &str) -> (std::path::PathBuf, std::net::SocketAddr) {
+    let socket = std::env::temp_dir().join(format!("ioutgt-{tag}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let mut config = ioutgt_nvme_tcp::TargetConfig::single_memory(NQN_A, 16);
+    let mut second = config.subsystems[0].clone();
+    second.nqn = NQN_B.into();
+    config.subsystems.push(second);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    config.control_socket = Some(socket.clone());
+    let addr = ioutgt_nvme_tcp::spawn_target(config).expect("target start");
+    (socket, addr)
+}
+
+fn add_ns(socket: &std::path::Path, nqn: &str) {
+    let resp = ctl(
+        socket,
+        &format!(
+            r#"{{"op":"ADD_NAMESPACE","subsysnqn":"{nqn}","nsid":2,"backend":{{"type":"memory","size_mb":8}}}}"#
+        ),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+}
+
+/// Assert nothing arrives on `client` within 500 ms.
+fn assert_silent(client: &mut Client, what: &str) {
+    client
+        .stream()
+        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let err = std::io::Read::read(client.stream(), &mut byte)
+        .expect_err(&format!("{what} must not receive an AEN"));
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{what}: {err}"
+    );
+    client.stream().set_read_timeout(None).unwrap();
+}
+
+#[test]
+fn ns_change_aen_scoped_to_subsystem() {
+    let (socket, addr) = two_subsystem_target("scope");
+
+    let mut a = Client::handshake(addr, false, false);
+    a.connect_nqn(NQN_A, 0, 32, 0xFFFF, 1);
+    a.enable_controller(8);
+    a.post_aer(9);
+    let mut b = Client::handshake(addr, false, false);
+    b.connect_nqn(NQN_B, 0, 32, 0xFFFF, 1);
+    b.enable_controller(8);
+    b.post_aer(9);
+
+    add_ns(&socket, NQN_A);
+    let cqe = a.recv_response();
+    assert_eq!(cqe.cid.get(), 9);
+    assert_eq!(cqe.result.get(), 0x0004_0002);
+    assert_silent(&mut b, "controller of the other subsystem");
+
+    add_ns(&socket, NQN_B);
+    let cqe = b.recv_response();
+    assert_eq!(cqe.cid.get(), 9);
+    assert_eq!(cqe.result.get(), 0x0004_0002);
+
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[test]
+fn ns_change_skips_discovery_and_other_subsystems() {
+    let (socket, addr) = two_subsystem_target("disc");
+
+    let mut disc = Client::handshake(addr, false, false);
+    disc.connect_nqn(ioutgt_nvme::fabrics::DISCOVERY_NQN, 0, 32, 0xFFFF, 1);
+    disc.enable_controller(8);
+    disc.post_aer(9);
+
+    add_ns(&socket, NQN_A);
+    assert_silent(&mut disc, "discovery controller");
+
+    let _ = std::fs::remove_file(&socket);
+}

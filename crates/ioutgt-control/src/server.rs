@@ -10,9 +10,9 @@
 use std::sync::Arc;
 
 use ioutgt_backend::{AnyBackend, FileBackend, MemoryBackend, NullBackend};
-use ioutgt_core::Backend;
 use ioutgt_core::registry::Registry;
 use ioutgt_core::subsystem::{Namespace, PortConfig};
+use ioutgt_core::{Backend, CtrlEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -92,9 +92,9 @@ pub type StatsSource =
 pub struct CtlState {
     pub port: Arc<PortConfig<AnyBackend>>,
     pub registry: Arc<Registry>,
-    /// Invoked after any namespace change: routes an AER nudge to the
+    /// Invoked after any namespace change: routes a typed controller event to the
     /// admin queue thread.
-    pub notify_ns_changed: Box<dyn Fn() + Send + Sync>,
+    pub notify: Box<dyn Fn(CtrlEvent) + Send + Sync>,
     /// One per queue thread (admin first, then io threads), for
     /// GET_STATS aggregation.
     pub stats_sources: Vec<StatsSource>,
@@ -220,7 +220,9 @@ async fn handle(state: &CtlState, request: Request) -> Response {
                 return Response::err(err);
             }
             info!(nsid, subsys = %subsys.nqn, "namespace added");
-            (state.notify_ns_changed)();
+            (state.notify)(CtrlEvent::NsChanged {
+                subsys: subsys.nqn.as_str().into(),
+            });
             Response::ok(None)
         }
         Request::RemoveNamespace { subsysnqn, nsid } => {
@@ -232,7 +234,9 @@ async fn handle(state: &CtlState, request: Request) -> Response {
                 return Response::err(err);
             }
             info!(nsid, subsys = %subsys.nqn, "namespace removed");
-            (state.notify_ns_changed)();
+            (state.notify)(CtrlEvent::NsChanged {
+                subsys: subsys.nqn.as_str().into(),
+            });
             Response::ok(None)
         }
         Request::ListNamespace { subsysnqn } => {
