@@ -223,9 +223,19 @@ impl<C: Copy> SlotArray<C> {
     /// Park-safe only for an *independent* leaser (a read slot task): the
     /// serial recv loop must not park here, or pipelined writes deadlock —
     /// it uses [`Self::lease_or_owned`] instead.
-    pub async fn lease_await(&self, tag: u16, len: usize) {
-        let data = self.pool.alloc_await(len).await;
-        self.slot(tag).set_data(data);
+    ///
+    /// `false`, with nothing leased, once the queue is being torn down and
+    /// the pool cannot serve `len` at once ([`BufPool::close`]): the caller
+    /// fails the command instead of waiting for pages nothing will free.
+    #[must_use]
+    pub async fn lease_await(&self, tag: u16, len: usize) -> bool {
+        match self.pool.alloc_await(len).await {
+            Some(data) => {
+                self.slot(tag).set_data(data);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Lease into `tag` from the pool only; `false` when the pool cannot

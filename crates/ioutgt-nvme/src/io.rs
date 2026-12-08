@@ -128,8 +128,14 @@ async fn read<B: Backend>(ctx: &Rc<ConnCtx<B>>, ns: &Namespace<B>, tag: u16, sqe
         Err(code) => return err_outcome(ctx, cid, code),
     };
     // Lease the read buffer on demand (parks if the pool is momentarily
-    // full — backpressure, never a deadlock).
-    ctx.queue.lease_await(tag, len as usize).await;
+    // full — backpressure, never a deadlock while the send path runs). At
+    // teardown a lease the pool cannot serve at once is refused: the pages
+    // are held by responses a dead send path will never release. Fail the
+    // read as aborted by its queue's deletion, retryable; the response most
+    // likely never leaves.
+    if !ctx.queue.lease_await(tag, len as usize).await {
+        return err_outcome(ctx, cid, status::ABORT_QUEUE);
+    }
     let slot = ctx.queue.slot(tag);
     let buf = slot.data();
     // SAFETY: the segs are this slot's buffer lease; the slot stays

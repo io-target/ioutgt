@@ -41,7 +41,13 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
     ///
     /// The steps, each wait bounded by `teardown_budget`:
     ///
-    /// 1. wait until no slot is executing;
+    /// 1. close the buffer pool, then wait until no slot is executing.
+    ///    Closing fails every slot parked on a full pool
+    ///    ([`BufPool::close`](ioutgt_core::pool::BufPool::close)): the
+    ///    pages it waits for are leased by responses that only the send
+    ///    path frees, and that path may be dead already (a send error, or
+    ///    RDMA's reap loop, which has returned) or will be aborted at step
+    ///    3, so the slot would wait out both budgets and leak the queue;
     /// 2. close the send list;
     /// 3. run `unwedge` (TCP aborts the connection, so a send parked on
     ///    a full socket buffer fails and zero-copy data the host never
@@ -73,6 +79,7 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
         let resources = ManuallyDrop::new(resources);
         async move {
             let mut this = self;
+            this.core.pool().close();
             quiesce(this.budget, || this.core.executing() == 0).await;
             this.send.close();
             unwedge();

@@ -305,7 +305,10 @@ A transport supplies six pieces (authoritative statement):
    This is the memory-safety line.
 6. **Teardown**: stop intake (`ctx.close()`; on an admin queue this also
    marks the controller gone, so its IO queues close on their next
-   liveness tick) → wait for `executing` = 0
+   liveness tick) → close the buffer pool (a read parked on a full pool
+   fails with `ABORT_QUEUE`: the pages it waits for belong to responses
+   that only the send path frees, and that path is dead or about to be
+   aborted) → wait for `executing` = 0
    → `SendList::close` + unwedge (TCP aborts the connection, which
    purges unacked zero-copy data) → join the send task (drain
    work and ZC notifications) → free. Each wait has a time budget; if a
@@ -377,8 +380,10 @@ Controller (cntlid), created by fabrics Connect on the admin queue
 
 Queue teardown (like nvmet's `percpu_ref`): fail parked AERs first
 (`ConnCtx::close`, like `nvmet_async_events_failall`; missing it leaked
-per disconnect), drain `executing` to zero, leak if a backend never
-returns, then retire the controller (admin queue only).
+per disconnect), fail reads parked on the buffer pool (`BufPool::close`;
+missing it leaked the connection whenever a host vanished mid-burst on a
+full pool), drain `executing` to zero, leak if a backend never returns,
+then retire the controller (admin queue only).
 
 The KATO is granted in whole seconds, rounded up, as nvmet does. The
 liveness interval is KATO/2 clamped to 250 ms..5 s (5 s at KATO 0),
@@ -441,7 +446,7 @@ is on the roadmap).
 | Concern | As built |
 |---------|----------|
 | Slot buffers | per-queue `BufPool` ([`pool.rs`](../crates/ioutgt-core/src/pool.rs)): one arena (8 MiB default, `--queue-buf-mb`, 4 KiB pages), coalescing allocator; one contiguous run if it fits, else ≤ `MAX_SEGS` (32) runs. A command leases exactly its size until `release_tag`. Smaller than depth × MDTS on purpose. Registered as an io_uring fixed buffer (and an MR on RDMA) |
-| Lease calls | IO reads `lease_await` (parks); write payloads and admin data `lease_or_owned` (heap fallback, never blocks the recv loop); RDMA `try_lease` (command parks) |
+| Lease calls | IO reads `lease_await` (parks; refused once teardown closes the pool); write payloads and admin data `lease_or_owned` (heap fallback, never blocks the recv loop); RDMA `try_lease` (command parks) |
 | Recv (TCP) | RECV into a 64 KiB scratch, copy into the slot; H2C tails ≥ 16 KiB (`H2C_DIRECT_MIN`) go **straight to the slot** (`recvmsg` + `MSG_WAITALL`). Opt-in `--recv-buf-mb`: per-connection provided-buffer ring + multishot recv |
 | Send (TCP) | one gather `SENDMSG` per batch; opt-in `--send-zc` (`SENDMSG_ZC`, size-gated, copy fallback) |
 | RDMA | target-posted READ/WRITE on the registered arena; in-capsule ≤ 4 KiB |
