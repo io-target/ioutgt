@@ -29,7 +29,6 @@ use ioutgt_core::permit::ConnPermit;
 use ioutgt_core::pool::MAX_SEGS;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
-use ioutgt_core::slotq::{SendList, Violation};
 use ioutgt_core::subsystem::PortConfig;
 use ioutgt_nvme::dispatch::{self, ConnCtx, Outcome, Role};
 use ioutgt_nvme::fabrics::ConnectData;
@@ -55,10 +54,11 @@ use rdma_mummy_sys::{ibv_post_recv, ibv_recv_wr};
 
 use crate::cm::Identifier;
 use crate::cmproto::{CM_FMT_1_0, CmRep};
+use crate::flow::{CommandFlow, FlowError, RdmaResp};
 use crate::oerr;
 use crate::sgl::{
-    INLINE_SGL_TYPE, KEYED_SGL_TYPE_HI, KeyedSgl, SGL_TYPE_OFFSET, host_data_in,
-    invalidate_rkey_for, parse_inline_sgl, parse_keyed_sgl, staged_len,
+    INLINE_SGL_TYPE, KEYED_SGL_TYPE_HI, KeyedSgl, SGL_TYPE_OFFSET, host_data_in, parse_inline_sgl,
+    parse_keyed_sgl, staged_len,
 };
 use crate::stats::RdmaWrStats;
 use crate::wr::{SgeOp, WrId, WrKind, fill_sges, post_sge_runs, qp_ex_of, wr_send_with_inv};
@@ -93,14 +93,6 @@ const BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1);
 /// forfeit most of the poll latency win), while a genuinely idle queue stops
 /// burning its core within this window.
 const SPIN_GRACE: std::time::Duration = std::time::Duration::from_micros(200);
-
-/// A finished command's response, handed from a slot task (or the reap loop's
-/// validation-failure path) to the reap loop, which owns the QP and posts it.
-struct RdmaResp {
-    tag: u16,
-    cmd: Sqe,
-    outcome: Outcome,
-}
 
 /// A write command's host-data pull deferred from `handle_recv` so all the
 /// RDMA READs of one CQ-poll's RECV batch flush on a single doorbell. The
@@ -188,25 +180,23 @@ impl Drop for Verbs {
 }
 
 /// One RC connection's verbs side and the reap loop's state: the `Verbs`
-/// objects, plus `Rc`s to the slot engine and the send list, which belong to
-/// the connection's [`Queue`].
+/// objects, the `CommandFlow` that decides what to post, and an `Rc` to the
+/// slot engine. The slot engine and the send list belong to the connection's
+/// [`Queue`].
 ///
 /// `verbs` is declared first, so it drops first: the QP is destroyed and
-/// every MR deregistered before this struct's reference to the queue core
-/// (the owner of the pool arena the pool MR pins) is released. Keep every
-/// queue-core reference below `verbs`.
+/// every MR deregistered before this struct's references to the queue core
+/// (the owner of the pool arena the pool MR pins), its own and the flow's,
+/// are released. Keep every queue-core reference below `verbs`.
 pub struct RdmaQueue {
     /// The verbs objects; dropped first (see above).
     verbs: Verbs,
+    /// The per-command decisions: response planning and tag release; it
+    /// holds the send list the slot tasks push finished responses to.
+    flow: CommandFlow,
     /// The queue's slot engine (it owns the pool arena).
     core: Rc<QueueCore<Sqe>>,
     nslots: u32,
-    /// Outstanding response WRs (WRITE + SEND) per tag; release the tag at 0.
-    inflight: Vec<u8>,
-    /// The queue's send list: finished responses, pushed by the per-tag slot
-    /// tasks (and the reap loop's validation-failure path) and drained +
-    /// posted by the reap loop.
-    responses: Rc<SendList<RdmaResp>>,
     /// For a deferred write command: the SQE stashed at RECV, submitted to its
     /// slot only once its host write-data RDMA READ (`WrKind::Read`) completes.
     pending_read: Vec<Sqe>,
@@ -321,10 +311,11 @@ impl RdmaQueue {
                 cdata_mr,
                 cdata_buf,
             },
+            // `run_conn` gives qid 0 the admin role and every other qid the
+            // IO role.
+            flow: CommandFlow::new(Rc::clone(&core), Rc::clone(q.send()), core.qid != 0),
             core,
             nslots,
-            inflight: vec![0u8; sqsize as usize],
-            responses: Rc::clone(q.send()),
             pending_read: vec![Sqe::zeroed(); sqsize as usize],
             wr,
             read_batch: Vec::with_capacity(sqsize as usize),
@@ -509,9 +500,10 @@ impl RdmaQueue {
     }
 
     /// Drain the CQ and dispatch each completion. Returns `Ok(true)` when a
-    /// flushed completion is seen (peer gone → stop the reap loop), `Ok(false)`
-    /// to keep going, `Err` on a fatal handler error. Reused by both the
-    /// event-driven reap and the periodic backstop in [`Self::run`].
+    /// flushed completion is seen (peer gone → stop the reap loop) or the
+    /// flow reported a slot-lifecycle violation, `Ok(false)` to keep going,
+    /// `Err` on a fatal handler error. Reused by both the event-driven reap
+    /// and the periodic backstop in [`Self::reap`].
     fn process_cqes(
         &mut self,
         ctx: &Rc<ConnCtx<AnyBackend>>,
@@ -554,7 +546,14 @@ impl RdmaQueue {
                 }
                 // Response WRs: the CQE SEND, and the read-data WRITE before it.
                 WrKind::Send | WrKind::Write => {
-                    self.service_response(kind, low);
+                    if kind == WrKind::Send {
+                        self.wr.send.complete();
+                    } else {
+                        self.wr.write.complete();
+                    }
+                    if let Err(e) = self.flow.on_response_done(low) {
+                        return flow_fatal(e);
+                    }
                 }
             }
         }
@@ -644,41 +643,6 @@ impl RdmaQueue {
         false
     }
 
-    /// On a response WR (WRITE/SEND) completion, decrement the tag's in-flight
-    /// count and release the slot once both its responses have completed.
-    fn on_response_done(&mut self, tag: u32) {
-        let n = &mut self.inflight[tag as usize];
-        if *n == 0 {
-            // A completion with nothing in flight: releasing now could hand
-            // the slot to a new command while the NIC still reads it.
-            let found = self.core.slots.slot(tag as u16).state();
-            self.core.slots.poison(Violation {
-                tag: tag as u16,
-                op: "rdma response completion",
-                found,
-            });
-            return;
-        }
-        *n -= 1;
-        if *n == 0 {
-            self.core.slots.release_tag(tag as u16);
-        }
-    }
-
-    /// Service a response-WR completion — the CQE SEND, or the read-data RDMA
-    /// WRITE that precedes it — counting it and dropping the tag's in-flight
-    /// response count (releasing the slot at 0). Returns `true` if `kind` was a
-    /// response WR; `false` (a no-op) for RECV/READ.
-    fn service_response(&mut self, kind: WrKind, low: u32) -> bool {
-        match kind {
-            WrKind::Send => self.wr.send.complete(),
-            WrKind::Write => self.wr.write.complete(),
-            WrKind::Recv | WrKind::Read => return false,
-        }
-        self.on_response_done(low);
-        true
-    }
-
     /// Bootstrap-only: park on the completion channel until a completion of
     /// `kind` (`WrKind::Recv` for the Connect capsule, `WrKind::Read` for its
     /// keyed-SGL connect data) arrives, returning its low bits (the recv buffer
@@ -740,7 +704,7 @@ impl RdmaQueue {
         // the ring: the command has no response yet, so the host cannot send
         // a replacement capsule for its slot (nvmet holds its recv through
         // processing for the same reason).
-        let inline_idx = (host_data_in(matches!(ctx.role, Role::Io(_)), sqe.opcode)
+        let inline_idx = (host_data_in(self.flow.io_queue(), sqe.opcode)
             && sqe.as_bytes()[SGL_TYPE_OFFSET] >> 4 != KEYED_SGL_TYPE_HI)
             .then_some(idx);
         if inline_idx.is_none() {
@@ -771,7 +735,7 @@ impl RdmaQueue {
         sqe: Sqe,
         inline_idx: Option<u32>,
     ) -> io::Result<()> {
-        if !host_data_in(matches!(ctx.role, Role::Io(_)), sqe.opcode) {
+        if !host_data_in(self.flow.io_queue(), sqe.opcode) {
             self.core.submit(tag, sqe);
             return Ok(());
         }
@@ -892,7 +856,7 @@ impl RdmaQueue {
             return;
         }
         let cqe = ctx.cqe(0, sqe.cid.get(), status);
-        self.responses.push(RdmaResp {
+        self.flow.responses().push(RdmaResp {
             tag,
             cmd: *sqe,
             outcome: Outcome::status(cqe),
@@ -900,23 +864,24 @@ impl RdmaQueue {
     }
 
     /// Post every finished response in `batch` on ONE doorbell: for each, the
-    /// read-data RDMA WRITE (if any) then the CQE SEND, all constructed on a
-    /// single send guard and flushed with one `ibv_post_send`. Extends B1's
-    /// per-command WRITE+SEND chain across all responses drained in one reactor
-    /// wake — N responses collapse from up to 2N doorbells to one. Each WR still
-    /// completes separately and decrements its tag's `inflight` (set here to 1
-    /// for a bare CQE, 2 when a read-data WRITE precedes it).
+    /// work requests [`CommandFlow::plan_response`] plans — the read-data RDMA
+    /// WRITE (if any) then the CQE SEND — all constructed on a single send
+    /// guard and flushed with one `ibv_post_send`. N responses drained in one
+    /// reactor wake collapse from up to 2N doorbells to one. Each WR still
+    /// completes separately and is reported to
+    /// [`CommandFlow::on_response_done`], which releases the tag after the
+    /// last.
     fn post_responses_batch(&mut self, batch: &[RdmaResp]) -> io::Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
         // Split `self` into disjoint field borrows: the send guard borrows
-        // `&mut qp`, while CQE staging (`resp_buf`) and sge construction
-        // (`core`/`pool_lkey`) touch other fields concurrently.
+        // `&mut qp`, while planning (`flow`), CQE staging (`resp_buf`) and sge
+        // construction (`core`/`pool_lkey`) touch other fields concurrently.
         let RdmaQueue {
             verbs,
+            flow,
             core,
-            inflight,
             wr: stats,
             ..
         } = self;
@@ -939,27 +904,19 @@ impl RdmaQueue {
             lkey: 0,
         }; MAX_SEGS];
         for resp in batch {
-            let tag = resp.tag;
-            if inflight[tag as usize] != 0 {
-                // A response is already in flight for this tag: posting a
-                // second would let the first SEND completion release the slot
-                // under the second. Refuse it and poison the queue.
-                core.slots.poison(Violation {
-                    tag,
-                    op: "rdma response post",
-                    found: core.slots.slot(tag).state(),
-                });
+            // Refused (the queue is poisoned): post nothing for it; the reap
+            // loop ends on the violation.
+            let Some(plan) = flow.plan_response(resp) else {
                 continue;
-            }
-            let mut pending = 1u8;
-            if resp.outcome.data_len > 0 {
+            };
+            let tag = plan.tag;
+            if let Some(dst) = plan.write {
                 let n = fill_sges(
                     &core.slots.slot(tag).data(),
-                    resp.outcome.data_len as usize,
+                    dst.len as usize,
                     pool_lkey,
                     &mut sges,
                 );
-                let dst = parse_keyed_sgl(&resp.cmd);
                 // One single-SGE WRITE per contiguous pool run (the rxe
                 // multi-SGE-length workaround; see `post_sge_runs`).
                 writes += post_sge_runs(
@@ -971,10 +928,9 @@ impl RdmaQueue {
                     pool_lkey,
                     &sges[..n],
                 );
-                pending = 2;
             }
-            let off = tag as usize * CQE_LEN;
-            resp_buf[off..off + CQE_LEN].copy_from_slice(resp.outcome.cqe.as_bytes());
+            let off = usize::from(tag) * CQE_LEN;
+            resp_buf[off..off + CQE_LEN].copy_from_slice(plan.cqe.as_bytes());
             let cqe_addr = resp_buf.as_ptr() as u64 + off as u64;
             // Solicited: the host's nvme-rdma CQ is armed for solicited events
             // only, so the response CQE SEND must set IBV_SEND_SOLICITED or the
@@ -985,7 +941,7 @@ impl RdmaQueue {
                 WrId::new(WrKind::Send, u32::from(tag)).encode(),
                 WorkRequestFlags::Signaled | WorkRequestFlags::Solicited,
             );
-            match invalidate_rkey_for(&resp.cmd) {
+            match plan.invalidate {
                 // SAFETY: guard live on this (extended) QP, wr id/flags set just
                 // above; the staging region is registered and stays valid until
                 // the SEND completes (tag not released until then).
@@ -999,14 +955,14 @@ impl RdmaQueue {
                 }
             }
             sends += 1;
-            inflight[tag as usize] = pending;
         }
         // One atomic ibv_post_send for the whole batch (extended guard's
         // ibv_wr_complete): all WRs post or none do, so no partial batch can
-        // generate stray completions. `inflight[tag]` was set in the loop above;
-        // on a post error it stays non-zero with no completion to clear it, but
-        // that is harmless — a post error is fatal and tears the queue down,
-        // discarding the residue. The stats below run only on the Ok path.
+        // generate stray completions. `plan_response` counted each planned
+        // response's WRs in flight; on a post error they stay counted with no
+        // completion to clear them, but that is harmless — a post error is
+        // fatal and tears the queue down, discarding the residue. The stats
+        // below run only on the Ok path.
         if writes + sends == 0 {
             // Every response was refused above; nothing to flush (the guard
             // aborts on drop).
@@ -1206,7 +1162,7 @@ impl RdmaQueue {
         stop: &Notify,
         poll: bool,
     ) -> io::Result<()> {
-        let responses = Rc::clone(&self.responses);
+        let responses = Rc::clone(self.flow.responses());
         // Reused across iterations: the steady IO path allocates nothing.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(64);
         // Drained-response batch, posted on one doorbell; reused, so no steady alloc.
@@ -1307,6 +1263,17 @@ impl RdmaQueue {
             );
         }
         result
+    }
+}
+
+/// The reap-loop step for a fatal [`FlowError`]. A slot-lifecycle violation,
+/// which the flow has already recorded by poisoning the queue, stops the loop:
+/// the loop logs it once on the way out and ends `Ok`, so the transport does
+/// not log it again. Any other error ends the queue with that error.
+fn flow_fatal(e: FlowError) -> io::Result<bool> {
+    match e {
+        FlowError::SpuriousCompletion(_) => Ok(true),
+        e => Err(e.into()),
     }
 }
 
@@ -1431,21 +1398,6 @@ pub(crate) enum ConnectSource {
         /// Bytes to read, clamped to `ICD_LEN`.
         len: u32,
     },
-}
-
-/// Connect-flow failures that are not I/O errors.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FlowError {
-    /// The capsule is too short to hold the SQE (or inline connect data).
-    ShortCapsule,
-}
-
-impl From<FlowError> for io::Error {
-    fn from(e: FlowError) -> Self {
-        match e {
-            FlowError::ShortCapsule => io::Error::other("short connect capsule"),
-        }
-    }
 }
 
 /// Parse the first capsule of a connection: the Connect SQE plus either the
