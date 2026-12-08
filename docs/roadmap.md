@@ -59,15 +59,15 @@ Done:
   `st_blksize`, floor 512 B).
 - `npwg`/`nows` and other topology hints from the device
   (`Backend::topology`; `testing/vmtest/ioutgt_bdev_topology.sh`).
+- IO-queue teardown on controller removal: keep-alive expiry or the
+  admin queue closing marks the controller's shared `Liveness` gone, and
+  every IO queue, TCP and RDMA, closes on its next liveness tick
+  (`ioutgt-nvme/src/liveness.rs`; nvmet: `nvmet_ctrl_fatal_error` →
+  `delete_ctrl`). The same tick gives RDMA traffic-based keep-alive, so
+  RDMA controllers advertise `CTRATT.TBKAS` too.
 
 Open:
 
-- **IO-queue teardown on controller removal.** Keep-alive expiry shuts
-  down only the admin socket and drops the registry entry. The
-  controller's IO-queue sockets stay open, so an IO queue wedged on a
-  stalled host outlives its controller. Fix: the registry keeps a
-  shutdown handle per installed queue and controller removal uses it
-  (nvmet: `nvmet_ctrl_fatal_error`).
 - RAE semantics on log pages; real SMART / error-log content; Get Log
   Page offset beyond discovery.
 - **Persistent discovery controllers**: bump genctr on subsystem

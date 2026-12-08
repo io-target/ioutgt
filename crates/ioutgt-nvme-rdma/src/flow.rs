@@ -1304,6 +1304,53 @@ mod tests {
         assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "reposted once");
     }
 
+    /// An un-parked in-capsule write that finds the pool full waits in
+    /// `pool_wait`, still holding its capsule; the buffer is re-posted only
+    /// by the later flush that stages it.
+    #[test]
+    fn unparked_inline_without_lease_waits_holding_capsule() {
+        let mut flow = flow();
+        let mut caps = capsules();
+        let hog = hog(&flow, 16 * PAGE);
+        let busy: Vec<u16> = (1..NSLOTS).map(|_| responding(&flow)).collect();
+        let payload = [0x3Cu8; 512];
+        put(&mut caps, 2, &inline_write(70, INLINE_SGL_TYPE, 0, 512));
+        put_data(&mut caps, 2, 0, &payload);
+        assert_eq!(flow.on_recv(&caps, 2), Ok(Capsule::Hold), "parked");
+
+        // A tag frees, no pages: un-parked into `pool_wait`, still held.
+        release(&mut flow, busy[0]);
+        assert_eq!(flushed(&mut flow, &caps), (vec![], vec![]), "still held");
+        assert!(flow.parked.is_empty());
+        assert_eq!(flow.pool_wait.len(), 1);
+        let tag = the_tag(&flow, SlotState::Receiving);
+
+        // The pages free: staged, and only now re-posted.
+        release(&mut flow, hog);
+        assert_eq!(flushed(&mut flow, &caps), (vec![2], vec![]));
+        assert_eq!(the_tag(&flow, SlotState::Ready), tag);
+        assert_eq!(data(&flow, tag, 512), payload);
+        assert!(flow.pool_wait.is_empty());
+    }
+
+    /// An un-parked in-capsule write whose descriptor `route` rejects is
+    /// failed, and its capsule re-posted, in the same flush.
+    #[test]
+    fn unparked_bad_inline_fails_and_reposts_at_once() {
+        let mut flow = flow();
+        let mut caps = capsules();
+        let busy: Vec<u16> = (0..NSLOTS).map(|_| responding(&flow)).collect();
+        put(&mut caps, 2, &inline_write(71, 0x00, 0, 512));
+        assert_eq!(flow.on_recv(&caps, 2), Ok(Capsule::Hold), "parked");
+
+        release(&mut flow, busy[0]);
+        assert_eq!(flushed(&mut flow, &caps), (vec![2], vec![]));
+        let r = flow.responses.try_next().expect("an error response");
+        assert_eq!(status_of(&r), status::SGL_INVALID_TYPE | status::DNR);
+        assert_eq!(r.outcome.cqe.cid.get(), 71);
+        assert!(flow.parked.is_empty() && flow.pool_wait.is_empty());
+    }
+
     #[test]
     fn parking_beyond_depth_is_fatal() {
         let mut flow = flow();

@@ -11,6 +11,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::controller::CcEffect;
 use crate::dispatch::{ConnCtx, Outcome, Role};
+use crate::liveness::granted_kato_ms;
 use ioutgt_core::backend::Backend;
 use ioutgt_core::registry::QueueInfo;
 use ioutgt_cpus::thread::{current_cpus, current_tid};
@@ -59,6 +60,11 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
     let data = &ctx.connect_data;
     let subsysnqn = nqn_str(&data.subsysnqn);
     let hostnqn = nqn_str(&data.hostnqn);
+    // Whatever it returns, the admin queue's pre-Connect window is over
+    // (`ConnCtx::liveness_interval`).
+    if let Role::Admin(admin) = &ctx.role {
+        admin.connect_ran.set(true);
+    }
 
     if cmd.recfmt.get() != 0 {
         return Outcome::status(ctx.cqe(0, cid, status::CONNECT_FORMAT | status::DNR));
@@ -66,6 +72,15 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
 
     match &ctx.role {
         Role::Admin(admin) => {
+            // The queue is tearing down (`close`), or its controller was
+            // already retired or abandoned: a slot task that only now runs
+            // the Connect (during the drain, or from a queue leaked when
+            // its connection future was dropped) must not create a
+            // controller, since nothing would remove it. nvmet refuses a
+            // command on a dying SQ the same way.
+            if admin.closing.get() || admin.retired.get() {
+                return Outcome::status(ctx.cqe(0, cid, status::INVALID_FIELD | status::DNR));
+            }
             // One Connect per queue: a second Connect on an already-bound
             // admin queue would mint and leak another cntlid and silently
             // overwrite the controller's identity (the connect_data is
@@ -114,12 +129,12 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             // count (discovery controllers get none).
             let max_qid = if discovery { 0 } else { ctx.port.max_qid };
             // Discovery controllers default to 120s KATO, others take the
-            // host's value.
-            let kato = if cmd.kato.get() == 0 && discovery {
+            // host's value, rounded up to whole seconds as nvmet does.
+            let kato = granted_kato_ms(if cmd.kato.get() == 0 && discovery {
                 120_000
             } else {
                 cmd.kato.get()
-            };
+            });
             let Some(cntlid) = ctx.registry.allocate(
                 subsysnqn,
                 hostnqn,
@@ -237,5 +252,55 @@ fn property<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe, fct: u8) -> Outcome {
             Outcome::status(ctx.cqe(0, cid, status::SUCCESS))
         }
         _ => Outcome::status(ctx.cqe(0, cid, status::INVALID_FIELD | status::DNR)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ioutgt_core::registry::Registry;
+
+    use super::*;
+    use crate::testutil::{connect_sqe, discovery_admin};
+
+    /// The combined status code of an outcome (SCT/SC, DNR, no phase bit).
+    fn status_of(outcome: &Outcome) -> u16 {
+        outcome.cqe.status.get() >> 1
+    }
+
+    #[test]
+    fn connect_grants_kato_in_whole_seconds() {
+        let registry = Registry::new(1, 0xffef);
+        let ctx = discovery_admin(&registry);
+        let outcome = execute(&ctx, 0, &connect_sqe(1_500));
+        assert_eq!(status_of(&outcome), status::SUCCESS);
+        let cntlid = u16::try_from(outcome.cqe.result.get()).expect("cntlid");
+        assert_eq!(registry.liveness(cntlid).unwrap().kato_ms(), 2_000);
+    }
+
+    /// A Connect that reaches an admin queue already tearing down (a slot
+    /// task that only got to it during the drain) is refused, as nvmet
+    /// refuses commands on a dying SQ: nothing would retire a controller
+    /// created now.
+    #[test]
+    fn connect_on_a_closing_admin_queue_is_refused() {
+        let registry = Registry::new(1, 0xffef);
+        let ctx = discovery_admin(&registry);
+        ctx.close();
+        let outcome = execute(&ctx, 0, &connect_sqe(0));
+        assert_eq!(status_of(&outcome), status::INVALID_FIELD | status::DNR);
+        assert!(registry.is_empty(), "no controller created");
+    }
+
+    /// The abandon guard fired before Connect (the connection future was
+    /// dropped and its queue leaked): a slot task of the leaked queue that
+    /// runs the Connect later must not register a controller.
+    #[test]
+    fn connect_after_abandon_is_refused() {
+        let registry = Registry::new(1, 0xffef);
+        let ctx = discovery_admin(&registry);
+        drop(ctx.abandon_on_drop());
+        let outcome = execute(&ctx, 0, &connect_sqe(0));
+        assert_eq!(status_of(&outcome), status::INVALID_FIELD | status::DNR);
+        assert!(registry.is_empty(), "no controller created");
     }
 }

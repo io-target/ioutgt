@@ -266,7 +266,7 @@ fn cc_enable_before_connect_rejected() {
 fn kato_expiry_closes_connection() {
     let addr = start_target();
     let mut admin = Client::handshake(addr, false, false);
-    // Connect with KATO = 1s, then go silent: the watchdog polls every
+    // Connect with KATO = 1s, then go silent: the liveness tick runs every
     // kato/2 = 500ms and expires the controller at 2*kato + one tick =
     // 2.5s, so we must be closed in ~3s.
     let cntlid = admin.connect_with_kato(0, 32, 0xFFFF, 1, 1_000);

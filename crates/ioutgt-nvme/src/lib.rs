@@ -11,10 +11,11 @@
 //! specification.
 //!
 //! The execution modules — [`dispatch`], [`fabrics_exec`], [`admin`],
-//! [`io`], [`controller`] — are the transport-independent NVMe target:
-//! admin/IO command handling and the CC/CSTS register machine, layered
-//! on the engine and structural model (subsystem tables, controller
-//! registry) in `ioutgt-core`. They mirror the role of
+//! [`io`], [`controller`], [`liveness`] — are the transport-independent
+//! NVMe target: admin/IO command handling, the CC/CSTS register machine
+//! and controller liveness (keep-alive, TBKAS, IO queues following their
+//! controller), layered on the engine and structural model (subsystem
+//! tables, controller registry) in `ioutgt-core`. They mirror the role of
 //! `core.c`/`nvmet.h` in the Linux kernel nvmet target.
 
 pub mod admin;
@@ -25,9 +26,12 @@ pub mod fabrics;
 pub mod fabrics_exec;
 pub mod identify;
 pub mod io;
+pub mod liveness;
 pub mod pdu;
 pub mod spec;
 pub mod status;
+#[cfg(test)]
+mod testutil;
 
 /// Cap on admin-command response data staged in a slot (identify/log
 /// pages). The admin pool is sized `depth × ADMIN_DATA_MAX` so admin

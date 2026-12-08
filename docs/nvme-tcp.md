@@ -45,8 +45,8 @@ run_queue(QueueConn)
   ├─ Queue::start          slot task × sqsize: loop { await_command
   │                        ─► dispatch::execute ─► begin_respond
   │                        ─► push SendWork }          "task per tag"
-  ├─ keep-alive watchdog   admin queue only
-  ├─ traffic beacon        IO queues only (TBKAS)
+  ├─ liveness task         every queue: keep-alive (admin), TBKAS
+  │                        traffic and controller-gone (IO)
   ├─ Queue::spawn_sender   send task: StreamSender loop
   ├─ submit(Connect SQE)
   └─ recv_loop (this task) ─► teardown on EOF / error
@@ -216,37 +216,57 @@ classic mode, never both.
 
 ## Keep-alive and teardown
 
-**Watchdog (admin queue).** Tick = KATO/2, clamped to 250 ms..5 s.
-Silent for more than KATO×2 + one tick → `shutdown(fd)`, and the
-connection unwinds through recv EOF. KATO 0 = off.
+Every queue runs one liveness task (`spawn_liveness_task`) around the
+transport-neutral tick in `ioutgt-nvme/src/liveness.rs`, shared with
+RDMA: sleep `ctx.liveness_interval()` (KATO/2, clamped to 250 ms..5 s;
+5 s at KATO 0; 250 ms before Connect and on an IO queue without a
+controller; 5 s on an admin queue whose Connect failed), then
+`ctx.liveness_tick(queue.take_activity())`, and `shutdown(fd)` on any
+verdict but `Alive`. The connection then unwinds through recv EOF.
 
-**Traffic-based keep-alive** (`CTRATT.TBKAS`; TCP only, not on
-discovery controllers): IO traffic counts as "heard from".
+- **Admin queue: keep-alive.** Silent for more than KATO×2 + one tick →
+  `KeepAliveExpired`, and the controller's `Liveness` is marked gone.
+  KATO 0 = off. The KATO is granted in whole seconds, rounded up, as
+  nvmet does (`DIV_ROUND_UP` at Connect and Set Features).
+- **IO queue: traffic-based keep-alive** (`CTRATT.TBKAS`; not on
+  discovery controllers): IO traffic counts as "heard from". A busy host
+  then stops sending Keep Alive.
+- **IO queue: follow the controller.** Once the controller is gone (its
+  admin queue closed or its keep-alive expired), the next IO tick returns
+  `ControllerGone` and the IO queue closes too, as nvmet's
+  `delete_ctrl` does.
 
 ```text
  IO thread                                admin thread
  SlotArray::submit() marks activity
- beacon, once per tick:
-   take_activity()? ─► Liveness            ─► watchdog:
+ liveness tick, once per interval:
+   take_activity()? ─► Liveness            ─► liveness tick:
                        .mark_traffic()         .take_traffic()
                        (one relaxed store)     ─► reset last_heard
+   .is_gone()? ◄────── .gone ◄──────────────── expiry / ctx.close()
+   ─► shutdown(fd)
 ```
 
-A busy host then stops sending Keep Alive. An IO queue's teardown marks
-traffic once more (as nvmet's `nvmet_sq_destroy()`). `Liveness` is the
-controller's, shared by all its queues and holding the live KATO, so
-the beacon runs at KATO 0 too, and a KATO set later by Set Features
-arms traffic-based keep-alive on IO queues already connected.
+An IO queue's teardown marks traffic once more (as nvmet's
+`nvmet_sq_destroy()`). `Liveness` is the controller's, shared by all its
+queues and holding the live KATO, so IO ticks run at KATO 0 too, and a
+KATO set later by Set Features arms traffic-based keep-alive on IO
+queues already connected. A tick already asleep keeps its old interval
+(up to 5 s), so after Set Features KATO the admin tick counts silence
+only from 5 s after the change; otherwise lowering the KATO under IO
+could expire the controller before the IO ticks had reported.
 
 **Send-task death** shuts the socket down, so recv sees EOF at once.
 
 **Teardown** (`run_queue` after the recv loop, then
 `ioutgt_queue::Queue::shutdown`):
 
-1. Abort the keep-alive watchdog (it holds the raw fd) or the traffic
-   beacon (nothing left to do: `ctx.close()` marks the traffic).
-2. `ctx.close()`: resolve parked AERs (admin) or mark the controller's
-   traffic (IO).
+1. Abort the liveness task: it holds the raw fd, so it must be gone
+   before the fd can be closed. Nothing is lost: step 2 does its last
+   job.
+2. `ctx.close()`: resolve parked AERs and mark the controller gone, so
+   its IO queues close on their next tick (admin); or mark the
+   controller's traffic (IO).
 3. `Queue::shutdown`, given the socket and the permit: wait (up to 10 s)
    until no slot is executing; close the send list, `shutdown(fd)`;
    wait (up to 10 s) for the send task and any slot that started late.
@@ -255,13 +275,22 @@ arms traffic-based keep-alive on IO queues already connected.
    memory the kernel may touch, and never let the fd number be reused
    under a leaked task. Else abort tasks, unregister the pool buffer,
    close the socket, return the permit.
-5. Admin queue: remove the controller from the registry.
+5. Admin queue: `ctx.retire()` removes the controller from the
+   registry, after the drain (nvmet's order). A Connect that the drain
+   lets run is refused (`INVALID_FIELD`: the queue is closing), so it
+   cannot create a controller this would miss. The permit was already returned in step 4, so for a
+   moment the pool counts the connection gone while `LIST_CONTROLLER`
+   still shows the controller.
 
 If `run_queue` itself is dropped mid-flight, the started queue leaks, and
 so do the socket and the permit. The socket is shut down, not closed, so
 the host sees the connection end, except when the drop lands inside
 `Queue::shutdown` before its `shutdown(fd)` in step 3: the socket then
-leaks without being shut down.
+leaks without being shut down. The controller does not leak: the
+`abandon_on_drop` guard, held until step 5, marks it gone (its IO queues
+close) and removes it from the registry with `Registry::try_remove`,
+which never blocks or panics during an unwind; only if another thread
+holds the registry lock at that instant does the (gone) entry stay.
 
 There is no `--poll` on TCP; busy-poll is RDMA-only
 ([`nvme-rdma.md`](nvme-rdma.md)).
