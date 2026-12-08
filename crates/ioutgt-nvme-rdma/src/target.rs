@@ -772,7 +772,7 @@ impl RdmaQueue {
         // the ring: the command has no response yet, so the host cannot send
         // a replacement capsule for its slot (nvmet holds its recv through
         // processing for the same reason).
-        let inline_idx = (host_data_in(&ctx.role, sqe.opcode)
+        let inline_idx = (host_data_in(matches!(ctx.role, Role::Io(_)), sqe.opcode)
             && sqe.as_bytes()[SGL_TYPE_OFFSET] >> 4 != KEYED_SGL_TYPE_HI)
             .then_some(idx);
         if inline_idx.is_none() {
@@ -803,7 +803,7 @@ impl RdmaQueue {
         sqe: Sqe,
         inline_idx: Option<u32>,
     ) -> io::Result<()> {
-        if !host_data_in(&ctx.role, sqe.opcode) {
+        if !host_data_in(matches!(ctx.role, Role::Io(_)), sqe.opcode) {
             self.nvme.submit(tag, sqe);
             return Ok(());
         }
@@ -1064,38 +1064,23 @@ impl RdmaQueue {
         peer: &str,
     ) -> io::Result<Rc<ConnCtx<AnyBackend>>> {
         let idx = self.await_bootstrap(WrKind::Recv).await?;
-        // `inline_cd` is Some for an in-capsule (IO-queue) connect, None for a
-        // keyed-SGL (admin-queue) connect that we must RDMA READ below.
-        let (sqe, inline_cd) = {
-            let s = self.recv_slice(idx);
-            let sqe = Sqe::read_from_bytes(&s[..SQE_LEN])
-                .map_err(|_| io::Error::other("short connect capsule"))?;
-            let keyed = s[SGL_TYPE_OFFSET] >> 4 == KEYED_SGL_TYPE_HI;
-            // Parse inline connect data out of the capsule before re-arming.
-            let inline_cd = if keyed {
-                None
-            } else {
-                Some(
-                    ConnectData::read_from_bytes(&s[SQE_LEN..SQE_LEN + size_of::<ConnectData>()])
-                        .map_err(|_| io::Error::other("short connect data"))?,
-                )
-            };
-            (sqe, inline_cd)
-        };
+        // Inline for an in-capsule (IO-queue) connect; Keyed for an admin-queue
+        // connect whose data we must RDMA READ below.
+        let (sqe, source) = parse_connect(self.recv_slice(idx))?;
         self.post_recv(idx)?;
 
-        let connect_data = if let Some(cd) = inline_cd {
-            Box::new(cd)
-        } else {
-            // Keyed SGL: RDMA READ the host-resident connect data, then parse it.
-            let sgl = parse_keyed_sgl(&sqe);
-            let len = (sgl.len as usize).min(ICD_LEN);
-            self.post_read_cdata(&sgl, len)?;
-            self.await_bootstrap(WrKind::Read).await?;
-            Box::new(
-                ConnectData::read_from_bytes(&self.cdata_buf[..size_of::<ConnectData>()])
-                    .map_err(|_| io::Error::other("short connect data"))?,
-            )
+        let connect_data = match source {
+            ConnectSource::Inline(cd) => cd,
+            ConnectSource::Keyed { rkey, addr, len } => {
+                // Keyed SGL: RDMA READ the host-resident connect data, then parse it.
+                let sgl = KeyedSgl { addr, len, rkey };
+                self.post_read_cdata(&sgl, len as usize)?;
+                self.await_bootstrap(WrKind::Read).await?;
+                Box::new(
+                    ConnectData::read_from_bytes(&self.cdata_buf[..size_of::<ConnectData>()])
+                        .map_err(|_| io::Error::other("short connect data"))?,
+                )
+            }
         };
 
         // qid 0 bootstraps a new controller (new_admin); qid n attaches to the
@@ -1494,13 +1479,9 @@ fn build_conn_resources(
     // not the queue depth: every run holds ≥1 pool grain, so live runs across
     // all leases ≤ pool grains — reads and response-writes each bounded by
     // that, plus one response SEND per slot. Clamped for absurd pool sizes.
-    let pool_grains = u32::try_from(pool_bytes / ioutgt_core::pool::PAGE).unwrap_or(u32::MAX);
-    let sq_wrs = (2 * pool_grains.max(1))
-        .saturating_add(u32::from(sqsize) + 16)
-        .clamp(u32::from(sqsize) * 2 + 8, 16384);
+    let (sq_wrs, depth) = wr_budget(sqsize, pool_bytes);
     // Flushed WRs report completions even when unsignaled, so the CQ must
     // cover the whole SQ + RQ or a teardown flush overruns it.
-    let depth = sq_wrs + u32::from(sqsize) + 24;
     // Spread queues across completion vectors (admin on 0, IO queues on 1, 2,
     // …) like nvmet-rdma (`comp_vector = idx % num_comp_vectors`). Sharing one
     // vector funnels every queue's CQ interrupts through a single MSI-X
@@ -1549,6 +1530,90 @@ fn build_conn_resources(
 /// clamp a host's request to this regardless of what it asks for.
 const ADMIN_QUEUE_DEPTH: u32 = 32;
 
+/// Queue depth for a connection: the host's 0-based `hsqsize` + 1, clamped to
+/// [`ADMIN_QUEUE_DEPTH`] on the admin queue (qid 0) or the port's advertised
+/// `io_queue_size` (at least 1) on IO queues.
+pub(crate) fn clamp_sqsize(qid: u16, hsqsize: u16, io_queue_size: u16) -> u16 {
+    let cap = if qid == 0 {
+        ADMIN_QUEUE_DEPTH
+    } else {
+        u32::from(io_queue_size).max(1)
+    };
+    u16::try_from((u32::from(hsqsize) + 1).clamp(1, cap)).unwrap_or(1)
+}
+
+/// QP/CQ sizing: `(send-queue WRs, CQ depth)` for a queue of `sqsize` slots
+/// with a pool of `pool_bytes`. The SQ bound follows the pool grain count
+/// (see [`build_conn_resources`]); the CQ covers SQ + RQ plus slack.
+pub(crate) fn wr_budget(sqsize: u16, pool_bytes: usize) -> (u32, u32) {
+    let pool_grains = u32::try_from(pool_bytes / ioutgt_core::pool::PAGE).unwrap_or(u32::MAX);
+    let sq_wrs = (2 * pool_grains.max(1))
+        .saturating_add(u32::from(sqsize) + 16)
+        .clamp(u32::from(sqsize) * 2 + 8, 16384);
+    (sq_wrs, sq_wrs + u32::from(sqsize) + 24)
+}
+
+/// Where a Connect command's data lives.
+pub(crate) enum ConnectSource {
+    /// In-capsule (IO-queue connect): already parsed.
+    Inline(Box<ConnectData>),
+    /// Host-resident (admin-queue connect): RDMA READ `len` bytes (already
+    /// clamped to `ICD_LEN`) from `addr` under `rkey`.
+    Keyed {
+        /// Host memory key.
+        rkey: u32,
+        /// Host virtual address.
+        addr: u64,
+        /// Bytes to read, clamped to `ICD_LEN`.
+        len: u32,
+    },
+}
+
+/// Connect-flow failures that are not I/O errors.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FlowError {
+    /// The capsule is too short to hold the SQE (or inline connect data).
+    ShortCapsule,
+}
+
+impl From<FlowError> for io::Error {
+    fn from(e: FlowError) -> Self {
+        match e {
+            FlowError::ShortCapsule => io::Error::other("short connect capsule"),
+        }
+    }
+}
+
+/// Parse the first capsule of a connection: the Connect SQE plus either the
+/// inline connect data or the keyed-SGL descriptor of the host-resident one.
+pub(crate) fn parse_connect(capsule: &[u8]) -> Result<(Sqe, ConnectSource), FlowError> {
+    let sqe = capsule
+        .get(..SQE_LEN)
+        .and_then(|b| Sqe::read_from_bytes(b).ok())
+        .ok_or(FlowError::ShortCapsule)?;
+    if capsule[SGL_TYPE_OFFSET] >> 4 == KEYED_SGL_TYPE_HI {
+        let sgl = parse_keyed_sgl(&sqe);
+        let len = (sgl.len as usize).min(ICD_LEN);
+        // len <= ICD_LEN (4096), so the cast is lossless.
+        #[allow(clippy::cast_possible_truncation)]
+        let len = len as u32;
+        Ok((
+            sqe,
+            ConnectSource::Keyed {
+                rkey: sgl.rkey,
+                addr: sgl.addr,
+                len,
+            },
+        ))
+    } else {
+        let cd = capsule
+            .get(SQE_LEN..SQE_LEN + size_of::<ConnectData>())
+            .and_then(|b| ConnectData::read_from_bytes(b).ok())
+            .ok_or(FlowError::ShortCapsule)?;
+        Ok((sqe, ConnectSource::Inline(Box::new(cd))))
+    }
+}
+
 /// An accepted connection handed off to be driven to completion. Every field is
 /// `Send` — the cm_id is `Send`/`Sync` (librdmacm cm_id ops
 /// are thread-safe), the rest are `Arc`s — so this can cross a mailbox to a queue
@@ -1595,12 +1660,7 @@ pub async fn run_conn(
 
     // hsqsize is 0-based; clamp the queue depth to what we advertise (admin to the
     // fabrics AQ depth) so a buggy/hostile host can't over-size the QP/recv_buf.
-    let cap = if conn.qid == 0 {
-        ADMIN_QUEUE_DEPTH
-    } else {
-        u32::from(conn.port.io_queue_size).max(1)
-    };
-    let sqsize = u16::try_from((u32::from(conn.hsqsize) + 1).clamp(1, cap)).unwrap_or(1);
+    let sqsize = clamp_sqsize(conn.qid, conn.hsqsize, conn.port.io_queue_size);
     let (pd, channel, cq, qp) =
         build_conn_resources(&dev, sqsize, conn.qid, conn.port.queue_buf_bytes)?;
     conn.id.get_qp_attr(QueuePairState::Init)?.apply(&qp)?;
@@ -1675,4 +1735,111 @@ pub async fn run_conn(
     queue
         .run(conn.port, conn.registry, peer, conn.stop, on_ctx)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capsule(len: usize, sgl_type: u8, rkey: u32, sgl_len: u32, addr: u64) -> Vec<u8> {
+        let mut c = vec![0u8; len];
+        c[24..32].copy_from_slice(&addr.to_le_bytes());
+        c[32..35].copy_from_slice(&sgl_len.to_le_bytes()[..3]);
+        c[35..39].copy_from_slice(&rkey.to_le_bytes());
+        c[SGL_TYPE_OFFSET] = sgl_type;
+        c
+    }
+
+    #[test]
+    fn clamp_sqsize_admin_capped_at_32() {
+        assert_eq!(clamp_sqsize(0, 0, 128), 1);
+        assert_eq!(clamp_sqsize(0, 31, 128), 32);
+        assert_eq!(clamp_sqsize(0, 255, 128), 32);
+    }
+
+    #[test]
+    fn clamp_sqsize_io_capped_at_port_limit() {
+        assert_eq!(clamp_sqsize(1, 15, 128), 16);
+        assert_eq!(clamp_sqsize(1, 127, 128), 128);
+        assert_eq!(clamp_sqsize(1, 1023, 128), 128);
+    }
+
+    #[test]
+    fn clamp_sqsize_hsqsize_max_no_overflow() {
+        // hsqsize + 1 = 65536 is computed in u32; the clamp keeps it <= cap.
+        assert_eq!(clamp_sqsize(1, u16::MAX, u16::MAX), u16::MAX);
+        assert_eq!(clamp_sqsize(1, u16::MAX, 128), 128);
+        assert_eq!(clamp_sqsize(0, u16::MAX, 128), 32);
+    }
+
+    #[test]
+    fn clamp_sqsize_zero_limit_yields_one() {
+        assert_eq!(clamp_sqsize(1, 63, 0), 1);
+        assert_eq!(clamp_sqsize(1, 0, 0), 1);
+    }
+
+    #[test]
+    fn wr_budget_floor_and_ceiling() {
+        // Floor: tiny pool -> sqsize*2 + 8.
+        assert_eq!(wr_budget(32, 0).0, 72);
+        assert_eq!(wr_budget(128, 0).0, 264);
+        // Pool-driven: 2*grains + sqsize + 16 within bounds.
+        assert_eq!(wr_budget(32, 1000 * 4096).0, 2000 + 32 + 16);
+        // Ceiling.
+        assert_eq!(wr_budget(32, 1 << 40).0, 16384);
+        // NB: pool_bytes >= 8 TiB overflows `2 * pool_grains` (pre-existing; not
+        // pinned here, see B2a report).
+    }
+
+    #[test]
+    fn wr_budget_cq_covers_sq_and_rq() {
+        for (sq, pool) in [(1u16, 0usize), (32, 0), (128, 8 << 20), (1024, 1 << 40)] {
+            let (sq_wrs, cq) = wr_budget(sq, pool);
+            assert_eq!(cq, sq_wrs + u32::from(sq) + 24);
+            assert!(cq >= sq_wrs + u32::from(sq));
+        }
+    }
+
+    #[test]
+    fn parse_connect_inline_io() {
+        let mut c = capsule(CAPSULE_LEN, INLINE_SGL_TYPE, 0, 0, 0);
+        c[0] = 0x7F;
+        c[SQE_LEN + 16] = 0x12; // cntlid low byte
+        c[SQE_LEN + 17] = 0x34;
+        let (sqe, src) = parse_connect(&c).unwrap();
+        assert_eq!(sqe.opcode, 0x7F);
+        match src {
+            ConnectSource::Inline(cd) => assert_eq!(cd.cntlid.get(), 0x3412),
+            ConnectSource::Keyed { .. } => panic!("expected inline"),
+        }
+    }
+
+    #[test]
+    fn parse_connect_keyed_clamps_len() {
+        let c = capsule(CAPSULE_LEN, 0x40, 0xDEAD_BEEF, 0xAB_CDEF, 0x1000);
+        match parse_connect(&c).unwrap().1 {
+            ConnectSource::Keyed { rkey, addr, len } => {
+                assert_eq!(rkey, 0xDEAD_BEEF);
+                assert_eq!(addr, 0x1000);
+                assert_eq!(len as usize, ICD_LEN);
+            }
+            ConnectSource::Inline(_) => panic!("expected keyed"),
+        }
+        let c = capsule(CAPSULE_LEN, 0x40, 1, 1024, 0);
+        match parse_connect(&c).unwrap().1 {
+            ConnectSource::Keyed { len, .. } => assert_eq!(len, 1024),
+            ConnectSource::Inline(_) => panic!("expected keyed"),
+        }
+    }
+
+    #[test]
+    fn parse_connect_short_errors() {
+        assert_eq!(
+            parse_connect(&[0u8; SQE_LEN - 1]).err(),
+            Some(FlowError::ShortCapsule)
+        );
+        // SQE present but inline connect data truncated.
+        let c = capsule(SQE_LEN + 100, INLINE_SGL_TYPE, 0, 0, 0);
+        assert_eq!(parse_connect(&c).err(), Some(FlowError::ShortCapsule));
+    }
 }

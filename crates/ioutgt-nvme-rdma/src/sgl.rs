@@ -3,8 +3,6 @@
 //! a command SQE's `dptr`, plus the host→controller data-direction and
 //! staged-length helpers derived from them. Pure decode — no verbs, no I/O.
 
-use ioutgt_backend::AnyBackend;
-use ioutgt_nvme::dispatch::Role;
 use ioutgt_nvme::spec::{Sqe, io_opcode};
 use zerocopy::IntoBytes;
 
@@ -56,9 +54,10 @@ pub(crate) struct KeyedSgl {
 
 /// Whether `opcode` on this queue carries host→controller data the target must
 /// pull (RDMA READ) into a pool lease before dispatch. Admin commands in the
-/// connect/discovery path carry no host data.
-pub(crate) fn host_data_in(role: &Role<AnyBackend>, opcode: u8) -> bool {
-    matches!(role, Role::Io(_)) && matches!(opcode, io_opcode::WRITE | io_opcode::DSM)
+/// connect/discovery path carry no host data. `io_queue` is true when the
+/// connection's dispatch role is `Role::Io`.
+pub(crate) fn host_data_in(io_queue: bool, opcode: u8) -> bool {
+    io_queue && matches!(opcode, io_opcode::WRITE | io_opcode::DSM)
 }
 
 pub(crate) fn parse_keyed_sgl(sqe: &Sqe) -> KeyedSgl {
@@ -75,4 +74,84 @@ pub(crate) fn parse_keyed_sgl(sqe: &Sqe) -> KeyedSgl {
 /// length clamped to MDTS. Recomputed when a pool-deferred command retries.
 pub(crate) fn staged_len(sqe: &Sqe) -> usize {
     (parse_keyed_sgl(sqe).len as usize).min(ioutgt_core::MDTS_BYTES as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerocopy::FromZeros;
+
+    fn sqe_with_dptr(dptr: [u8; 16]) -> Sqe {
+        let mut sqe = Sqe::new_zeroed();
+        sqe.as_mut_bytes()[24..40].copy_from_slice(&dptr);
+        sqe
+    }
+
+    #[test]
+    fn sgl_type_offset_is_dptr_byte_15() {
+        assert_eq!(SGL_TYPE_OFFSET, std::mem::offset_of!(Sqe, dptr) + 15);
+    }
+
+    #[test]
+    fn parse_inline_sgl_reads_offset_and_32bit_len() {
+        let mut d = [0u8; 16];
+        d[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        d[8..12].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        d[15] = INLINE_SGL_TYPE;
+        let (off, len) = parse_inline_sgl(&sqe_with_dptr(d));
+        assert_eq!(off, 0x1122_3344_5566_7788);
+        assert_eq!(len, 0xAABB_CCDD);
+    }
+
+    #[test]
+    fn parse_keyed_sgl_splits_24bit_len_from_rkey() {
+        let mut d = [0u8; 16];
+        d[0..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        d[8..11].copy_from_slice(&[0xEF, 0xCD, 0xAB]);
+        d[11..15].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        d[15] = 0x40;
+        let k = parse_keyed_sgl(&sqe_with_dptr(d));
+        assert_eq!(k.addr, 0x0102_0304_0506_0708);
+        assert_eq!(k.len, 0x00AB_CDEF);
+        assert_eq!(k.rkey, 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn invalidate_rkey_only_for_keyed_invalidate_subtype() {
+        let mk = |ty: u8| {
+            let mut d = [0u8; 16];
+            d[11..15].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            d[15] = ty;
+            sqe_with_dptr(d)
+        };
+        assert_eq!(invalidate_rkey_for(&mk(0x4F)), Some(0xDEAD_BEEF));
+        assert_eq!(invalidate_rkey_for(&mk(0x40)), None);
+        assert_eq!(invalidate_rkey_for(&mk(0x0F)), None);
+        assert_eq!(invalidate_rkey_for(&mk(0x01)), None);
+    }
+
+    #[test]
+    fn staged_len_clamps_to_mdts() {
+        let mdts = ioutgt_core::MDTS_BYTES as usize;
+        let mk = |len: u32| {
+            let mut d = [0u8; 16];
+            d[8..11].copy_from_slice(&len.to_le_bytes()[..3]);
+            d[15] = 0x40;
+            sqe_with_dptr(d)
+        };
+        assert_eq!(staged_len(&mk(0)), 0);
+        assert_eq!(staged_len(&mk(4096)), 4096);
+        assert_eq!(staged_len(&mk(ioutgt_core::MDTS_BYTES + 1)), mdts);
+        assert_eq!(staged_len(&mk(0xFF_FFFF)), mdts);
+    }
+
+    #[test]
+    fn host_data_in_only_io_write_and_dsm() {
+        assert!(host_data_in(true, io_opcode::WRITE));
+        assert!(host_data_in(true, io_opcode::DSM));
+        assert!(!host_data_in(true, io_opcode::READ));
+        assert!(!host_data_in(true, io_opcode::FLUSH));
+        assert!(!host_data_in(false, io_opcode::WRITE));
+        assert!(!host_data_in(false, io_opcode::DSM));
+    }
 }
