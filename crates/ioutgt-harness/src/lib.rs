@@ -405,16 +405,11 @@ fn thread_stats_json(
     })
 }
 
-/// Build a queue thread's io_uring runtime, logging and returning `None`
-/// on failure (the thread then exits without running its mailbox loop).
-fn queue_runtime(name: &str) -> Option<QueueRuntime> {
-    match QueueRuntime::new(RingConfig::default()) {
-        Ok(rt) => Some(rt),
-        Err(err) => {
-            warn!(thread = %name, "queue runtime failed: {err}");
-            None
-        }
-    }
+/// Build a queue thread's io_uring runtime. Runs as the thread's `init`
+/// step, so a failure is reported back to [`spawn_queue_thread`]'s caller.
+fn queue_runtime(name: &str) -> io::Result<QueueRuntime> {
+    QueueRuntime::new(RingConfig::default())
+        .map_err(|err| io::Error::new(err.kind(), format!("{name}: queue runtime failed: {err}")))
 }
 
 /// Answer a queue thread's stats request: prune dead queues, send the JSON
@@ -445,35 +440,39 @@ fn make_io_thread<T: Transport>(
 ) -> io::Result<(MailboxSender<IoMsg<T::Conn>>, PendingThread)> {
     let (tx, mut rx): IoMailbox<T::Conn> = mailbox()?;
     let spawn: PendingThread = Box::new(move || {
-        spawn_pinned(name.clone(), core_id, move || {
-            let Some(rt) = queue_runtime(&name) else {
-                return;
-            };
-            rt.block_on(async move {
-                let queues: Rc<RefCell<Vec<Rc<QueueStats>>>> = Rc::new(RefCell::new(Vec::new()));
-                let mut retired = QueueStatsSnapshot::default();
-                loop {
-                    match rx.recv().await {
-                        Ok(IoMsg::Conn(conn)) => {
-                            prune_dead_queues(&queues, &mut retired);
-                            let queues = Rc::clone(&queues);
-                            let on_ctx: OnCtx = Box::new(move |handles| {
-                                queues.borrow_mut().push(Rc::clone(&handles.stats));
-                            });
-                            tokio::task::spawn_local(T::run_queue(conn, on_ctx));
-                        }
-                        Ok(IoMsg::Stats { reply, clear }) => {
-                            reply_thread_stats(&name, &queues, &mut retired, reply, clear);
-                        }
-                        Ok(IoMsg::Shutdown) => return,
-                        Err(err) => {
-                            warn!("io mailbox failed: {err}");
-                            return;
+        let init_name = name.clone();
+        spawn_queue_thread(
+            name.clone(),
+            core_id,
+            move || queue_runtime(&init_name),
+            move |rt| {
+                rt.block_on(async move {
+                    let queues: Rc<RefCell<Vec<Rc<QueueStats>>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    let mut retired = QueueStatsSnapshot::default();
+                    loop {
+                        match rx.recv().await {
+                            Ok(IoMsg::Conn(conn)) => {
+                                prune_dead_queues(&queues, &mut retired);
+                                let queues = Rc::clone(&queues);
+                                let on_ctx: OnCtx = Box::new(move |handles| {
+                                    queues.borrow_mut().push(Rc::clone(&handles.stats));
+                                });
+                                tokio::task::spawn_local(T::run_queue(conn, on_ctx));
+                            }
+                            Ok(IoMsg::Stats { reply, clear }) => {
+                                reply_thread_stats(&name, &queues, &mut retired, reply, clear);
+                            }
+                            Ok(IoMsg::Shutdown) => return,
+                            Err(err) => {
+                                warn!("io mailbox failed: {err}");
+                                return;
+                            }
                         }
                     }
-                }
-            });
-        })
+                });
+            },
+        )
     });
     Ok((tx, spawn))
 }
@@ -486,52 +485,56 @@ fn make_admin_thread<T: Transport>(
 ) -> io::Result<(MailboxSender<AdminMsg<T::Conn>>, PendingThread)> {
     let (tx, mut rx): AdminMailbox<T::Conn> = mailbox()?;
     let spawn: PendingThread = Box::new(move || {
-        spawn_pinned(name.clone(), None, move || {
-            let Some(rt) = queue_runtime(&name) else {
-                return;
-            };
-            rt.block_on(async move {
-                // Namespace-change nudges for the live admin connections;
-                // pruned alongside the stats list on every handoff so the
-                // list stays bounded under connect churn even if no
-                // namespace ever changes.
-                let live: Rc<RefCell<Vec<NsNudge>>> = Rc::new(RefCell::new(Vec::new()));
-                let queues: Rc<RefCell<Vec<Rc<QueueStats>>>> = Rc::new(RefCell::new(Vec::new()));
-                let mut retired = QueueStatsSnapshot::default();
-                loop {
-                    match rx.recv().await {
-                        Ok(AdminMsg::Conn(conn)) => {
-                            prune_dead_queues(&queues, &mut retired);
-                            live.borrow_mut().retain(|n| (n.alive)());
-                            let live = Rc::clone(&live);
-                            let queues = Rc::clone(&queues);
-                            let on_ctx: OnCtx = Box::new(move |handles| {
-                                queues.borrow_mut().push(Rc::clone(&handles.stats));
-                                live.borrow_mut().push(handles.ns_changed);
-                            });
-                            tokio::task::spawn_local(T::run_queue(conn, on_ctx));
-                        }
-                        Ok(AdminMsg::NsChanged) => {
-                            live.borrow_mut().retain(|n| {
-                                let alive = (n.alive)();
-                                if alive {
-                                    (n.fire)();
-                                }
-                                alive
-                            });
-                        }
-                        Ok(AdminMsg::Stats { reply, clear }) => {
-                            reply_thread_stats(&name, &queues, &mut retired, reply, clear);
-                        }
-                        Ok(AdminMsg::Shutdown) => return,
-                        Err(err) => {
-                            warn!("admin mailbox failed: {err}");
-                            return;
+        let init_name = name.clone();
+        spawn_queue_thread(
+            name.clone(),
+            None,
+            move || queue_runtime(&init_name),
+            move |rt| {
+                rt.block_on(async move {
+                    // Namespace-change nudges for the live admin connections;
+                    // pruned alongside the stats list on every handoff so the
+                    // list stays bounded under connect churn even if no
+                    // namespace ever changes.
+                    let live: Rc<RefCell<Vec<NsNudge>>> = Rc::new(RefCell::new(Vec::new()));
+                    let queues: Rc<RefCell<Vec<Rc<QueueStats>>>> =
+                        Rc::new(RefCell::new(Vec::new()));
+                    let mut retired = QueueStatsSnapshot::default();
+                    loop {
+                        match rx.recv().await {
+                            Ok(AdminMsg::Conn(conn)) => {
+                                prune_dead_queues(&queues, &mut retired);
+                                live.borrow_mut().retain(|n| (n.alive)());
+                                let live = Rc::clone(&live);
+                                let queues = Rc::clone(&queues);
+                                let on_ctx: OnCtx = Box::new(move |handles| {
+                                    queues.borrow_mut().push(Rc::clone(&handles.stats));
+                                    live.borrow_mut().push(handles.ns_changed);
+                                });
+                                tokio::task::spawn_local(T::run_queue(conn, on_ctx));
+                            }
+                            Ok(AdminMsg::NsChanged) => {
+                                live.borrow_mut().retain(|n| {
+                                    let alive = (n.alive)();
+                                    if alive {
+                                        (n.fire)();
+                                    }
+                                    alive
+                                });
+                            }
+                            Ok(AdminMsg::Stats { reply, clear }) => {
+                                reply_thread_stats(&name, &queues, &mut retired, reply, clear);
+                            }
+                            Ok(AdminMsg::Shutdown) => return,
+                            Err(err) => {
+                                warn!("admin mailbox failed: {err}");
+                                return;
+                            }
                         }
                     }
-                }
-            });
-        })
+                });
+            },
+        )
     });
     Ok((tx, spawn))
 }
@@ -582,11 +585,21 @@ fn io_thread_cpus(io_threads: usize) -> (Vec<Option<usize>>, Vec<String>) {
     (cpus, group_lists)
 }
 
-fn spawn_pinned(
+/// Spawn a pinned queue thread and wait for its `init` step to finish.
+///
+/// `init` runs on the new thread (so its result `R` need not be `Send`);
+/// on success `body` then runs with it. Returns `Err` with the init error,
+/// or if the thread died (panicked) before reporting, so the caller never
+/// publishes a mailbox whose receiver is already gone. Control-thread
+/// code: blocking on the handshake is fine.
+fn spawn_queue_thread<R>(
     name: String,
     core_id: Option<usize>,
-    body: impl FnOnce() + Send + 'static,
+    init: impl FnOnce() -> io::Result<R> + Send + 'static,
+    body: impl FnOnce(R) + Send + 'static,
 ) -> io::Result<()> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let thread_name = name.clone();
     std::thread::Builder::new()
         .name(name.clone())
         .spawn(move || {
@@ -596,12 +609,60 @@ fn spawn_pinned(
                     .map(core_affinity::set_for_current)
                     .unwrap_or(false);
                 if !pinned {
-                    warn!(thread = %name, core, "could not pin thread");
+                    warn!(thread = %thread_name, core, "could not pin thread");
                 }
             }
-            body();
+            // A panic in `init` unwinds past `ready_tx`, which the caller sees
+            // as a disconnected channel.
+            match init() {
+                Ok(r) => {
+                    let _ = ready_tx.send(Ok(()));
+                    body(r);
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            }
         })?;
+    match ready_rx.recv() {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::other(format!(
+            "queue thread {name} died during startup"
+        ))),
+    }
+}
+
+/// Run every deferred thread start in order, stopping at the first failure.
+fn start_all(pending: Vec<PendingThread>) -> io::Result<()> {
+    for spawn in pending {
+        spawn()?;
+    }
     Ok(())
+}
+
+/// Route an established connection to its queue thread by qid (0 = admin,
+/// n = io thread `(n-1) % N`). `Err(conn)` hands the connection back when
+/// the target thread is gone (or there are no IO threads) so the caller
+/// can close it instead of leaving it stranded.
+fn route<C: Send>(
+    qid: u16,
+    admin: &MailboxSender<AdminMsg<C>>,
+    io: &[MailboxSender<IoMsg<C>>],
+    conn: C,
+) -> Result<(), C> {
+    if qid == 0 {
+        return admin.send(AdminMsg::Conn(conn)).map_err(|msg| match msg {
+            AdminMsg::Conn(c) => c,
+            _ => unreachable!("send returns the message it was given"),
+        });
+    }
+    let Some(tx) = io.get((usize::from(qid) - 1) % io.len().max(1)) else {
+        return Err(conn);
+    };
+    tx.send(IoMsg::Conn(conn)).map_err(|msg| match msg {
+        IoMsg::Conn(c) => c,
+        _ => unreachable!("send returns the message it was given"),
+    })
 }
 
 /// Build the port snapshot from the configured subsystems.
@@ -691,7 +752,11 @@ fn build_pool<T: Transport>(
 
 /// Spawn the queue-thread pool if it is currently down — the first
 /// connection ever, or the first after an idle teardown. Idempotent;
-/// runs the deferred spawn closures and publishes the senders.
+/// runs the deferred spawn closures (each waits for its thread's startup
+/// handshake) and publishes the senders only once every thread is up.
+/// Publishing is all-or-nothing: if any thread fails to start, the ones
+/// that did start are sent `Shutdown`, the pool stays unpublished, and
+/// the next accept retries.
 fn ensure_pool_up<T: Transport>(
     senders: &Mutex<Option<PoolSenders<T::Conn>>>,
     io_cpus: &[Option<usize>],
@@ -702,13 +767,21 @@ fn ensure_pool_up<T: Transport>(
     }
     match build_pool::<T>(io_cpus) {
         Ok((pool, pending)) => {
-            for spawn in pending {
-                if let Err(err) = spawn() {
-                    error!("queue thread spawn failed: {err}");
+            match start_all(pending) {
+                Ok(()) => {
+                    *guard = Some(pool);
+                    info!("queue-thread pool spawned");
+                }
+                Err(err) => {
+                    // All-or-nothing: stop any thread that did start, leave
+                    // the pool down; the next accept retries.
+                    for io_tx in &pool.io {
+                        let _ = io_tx.send(IoMsg::Shutdown);
+                    }
+                    let _ = pool.admin.send(AdminMsg::Shutdown);
+                    error!("queue-thread pool failed to start: {err}");
                 }
             }
-            *guard = Some(pool);
-            info!("queue-thread pool spawned");
         }
         Err(err) => error!("queue-thread pool build failed: {err}"),
     }
@@ -730,9 +803,9 @@ fn teardown_pool<C: Send>(senders: &Mutex<Option<PoolSenders<C>>>) {
         return;
     };
     for io_tx in &pool.io {
-        io_tx.send(IoMsg::Shutdown);
+        let _ = io_tx.send(IoMsg::Shutdown);
     }
-    pool.admin.send(AdminMsg::Shutdown);
+    let _ = pool.admin.send(AdminMsg::Shutdown);
     info!("queue-thread pool torn down after idle");
     // `pool` (the last sender clones) drops here.
 }
@@ -757,7 +830,11 @@ fn build_stats_sources<C: Send + 'static>(
     let admin = Arc::clone(senders);
     sources.push(Box::new(move |clear, reply| {
         match admin.lock().expect("pool senders mutex").as_ref() {
-            Some(pool) => pool.admin.send(AdminMsg::Stats { reply, clear }),
+            Some(pool) => {
+                // Dead thread: dropping the returned message drops `reply`,
+                // so the server answers "thread unresponsive" at once.
+                let _ = pool.admin.send(AdminMsg::Stats { reply, clear });
+            }
             None => {
                 let _ = reply.send(zeroed_stats("ioutgt-admin"));
             }
@@ -773,7 +850,9 @@ fn build_stats_sources<C: Send + 'static>(
                 .as_ref()
                 .and_then(|pool| pool.io.get(i))
             {
-                Some(io_tx) => io_tx.send(IoMsg::Stats { reply, clear }),
+                Some(io_tx) => {
+                    let _ = io_tx.send(IoMsg::Stats { reply, clear });
+                }
                 None => {
                     let _ = reply.send(zeroed_stats(&name));
                 }
@@ -832,7 +911,7 @@ fn spawn_control_api<C: Send + 'static>(
             // Pool down → no live controllers to AER; the namespace edit
             // still lands in the port model and shows up on the next connect.
             if let Some(pool) = nudge.lock().expect("pool senders mutex").as_ref() {
-                pool.admin.send(AdminMsg::NsChanged);
+                let _ = pool.admin.send(AdminMsg::NsChanged);
             }
         }),
         stats_sources: build_stats_sources(senders, io_threads),
@@ -904,7 +983,9 @@ impl IdleTeardown {
 /// Handle one accepted connection: bring the pool up if down, account for the
 /// connection, then spawn a per-connection task that finishes the transport's
 /// handshake and routes the resulting `Conn` to a queue thread by qid. Runs on
-/// the control thread's `LocalSet` (uses `spawn_local`); never blocks it.
+/// the control thread's `LocalSet` (uses `spawn_local`). The first accept
+/// after idle blocks the control thread briefly on the pool's startup
+/// handshake; the per-connection handshake itself runs in the spawned task.
 #[allow(clippy::too_many_arguments)]
 fn handle_accept<T: Transport>(
     accepted: io::Result<T::Raw>,
@@ -947,12 +1028,15 @@ fn handle_accept<T: Transport>(
     tokio::task::spawn_local(async move {
         match T::handshake(raw, config, port, registry, permit).await {
             Ok((qid, conn)) => {
-                if qid == 0 {
-                    admin_tx.send(AdminMsg::Conn(conn));
-                } else if io_txs.is_empty() {
-                    warn!(qid, %peer, "no IO threads; dropping connection");
-                } else {
-                    io_txs[(usize::from(qid) - 1) % io_txs.len()].send(IoMsg::Conn(conn));
+                if let Err(conn) = route(qid, &admin_tx, &io_txs, conn) {
+                    if qid != 0 && io_txs.is_empty() {
+                        error!(qid, %peer, "no IO threads configured; closing connection");
+                    } else {
+                        error!(qid, %peer, "queue thread gone; closing connection");
+                    }
+                    // Dropping closes the socket / destroys the cm_id and
+                    // releases the ConnPermit.
+                    drop(conn);
                 }
             }
             Err(err) => warn!(%peer, "connection setup failed: {err}"),
@@ -1073,12 +1157,96 @@ pub fn spawn<T: Transport>(config: TargetConfig) -> io::Result<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::refuse_live_socket;
+    use super::{
+        AdminMsg, IoMsg, PendingThread, refuse_live_socket, route, spawn_queue_thread, start_all,
+    };
+    use ioutgt_uring::mailbox::mailbox;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn zeroed_stats_reports_null_fixed_bufs_free() {
         let v = super::zeroed_stats("t");
         assert!(v["fixed_bufs_free"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn spawn_queue_thread_reports_init_error() {
+        let res = spawn_queue_thread(
+            "t-init-err".into(),
+            None,
+            || Err::<(), _>(std::io::Error::other("x")),
+            |()| {},
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn spawn_queue_thread_reports_init_panic() {
+        let res = spawn_queue_thread(
+            "t-init-panic".into(),
+            None,
+            || -> std::io::Result<()> { panic!("init boom") },
+            |()| {},
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn spawn_queue_thread_runs_body_after_ok_init() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_queue_thread(
+            "t-ok".into(),
+            None,
+            || Ok(5u32),
+            move |v| tx.send(v).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rx.recv().unwrap(), 5);
+    }
+
+    #[test]
+    fn start_all_stops_at_first_failure() {
+        let third_ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&third_ran);
+        let pending: Vec<PendingThread> = vec![
+            Box::new(|| Ok(())),
+            Box::new(|| Err(std::io::Error::other("boom"))),
+            Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        ];
+        assert!(start_all(pending).is_err());
+        assert!(!third_ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn connection_to_dead_thread_is_closed_not_hung() {
+        let (admin_tx, _admin_rx) = mailbox::<AdminMsg<Arc<()>>>().unwrap();
+        let (io_tx, io_rx) = mailbox::<IoMsg<Arc<()>>>().unwrap();
+        drop(io_rx); // the IO thread died
+        let io = [io_tx];
+        let conn = Arc::new(());
+
+        let back = route(1, &admin_tx, &io, Arc::clone(&conn)).unwrap_err();
+        assert_eq!(Arc::strong_count(&conn), 2);
+        drop(back);
+        assert_eq!(Arc::strong_count(&conn), 1);
+
+        // The live admin mailbox still accepts.
+        assert!(route(0, &admin_tx, &io, Arc::clone(&conn)).is_ok());
+        // No IO threads at all: handed back too.
+        assert!(route(1, &admin_tx, &[], Arc::clone(&conn)).is_err());
+
+        // Dead admin thread: handed back, no leaked reference.
+        let conn = Arc::new(());
+        let (dead_admin_tx, dead_admin_rx) = mailbox::<AdminMsg<Arc<()>>>().unwrap();
+        drop(dead_admin_rx);
+        let back = route(0, &dead_admin_tx, &io, Arc::clone(&conn)).unwrap_err();
+        assert_eq!(Arc::strong_count(&conn), 2);
+        drop(back);
+        assert_eq!(Arc::strong_count(&conn), 1);
     }
 
     #[test]

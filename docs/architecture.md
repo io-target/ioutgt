@@ -152,6 +152,22 @@ says whether the pool is up (`None` = down). It is control-plane only.
 - Grace window: 30 s (`--idle-teardown-secs`, `0` = never). Longer than
   a host reconnect (~10 s).
 - `active` counts connections; `ConnPermit` decrements it on close.
+- Startup handshake: each queue thread builds its ring on its own
+  thread and reports ready (or the init error) over a channel before
+  `ensure_pool_up` moves on. The pool is published all-or-nothing: if any
+  thread fails to start, the rest are told to shut down, the pool stays
+  `None`, and the next accept retries.
+- Dead threads: `Mailbox` marks itself closed on drop (under the queue
+  lock) and drops anything still queued; `MailboxSender::send` then
+  returns the message. A connection routed to a dead thread is closed at
+  once (socket closed or cm_id destroyed, `ConnPermit` released) instead
+  of hanging, and a stats request to it fails fast ("thread
+  unresponsive"). A thread that dies after startup is not respawned;
+  the pool is rebuilt only after an idle teardown (no connections for
+  the idle grace, 30 s by default). While any connection stays up (or
+  with `--idle-teardown-secs 0`), qids routed to the dead thread keep
+  being refused with a logged close, and `GET_STATS` reports the thread
+  as unresponsive.
 - While down: a stats query returns zeros (never blocks); a namespace
   nudge is a no-op (the edit is already in the port model).
 

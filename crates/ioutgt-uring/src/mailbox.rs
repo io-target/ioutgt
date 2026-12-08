@@ -11,8 +11,15 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
+/// Queue plus the receiver-gone flag, guarded by one lock so a send can
+/// never strand a message after the receiver has dropped.
+struct Queue<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
 struct Shared<T> {
-    queue: Mutex<VecDeque<T>>,
+    queue: Mutex<Queue<T>>,
     doorbell: OwnedFd,
 }
 
@@ -30,13 +37,16 @@ impl<T> Clone for MailboxSender<T> {
 }
 
 impl<T: Send> MailboxSender<T> {
-    /// Push a message and ring the doorbell.
-    pub fn send(&self, value: T) {
-        self.shared
-            .queue
-            .lock()
-            .expect("mailbox poisoned")
-            .push_back(value);
+    /// Push a message and ring the doorbell. `Err(value)` hands the
+    /// message back once the receiving [`Mailbox`] has been dropped.
+    pub fn send(&self, value: T) -> Result<(), T> {
+        {
+            let mut q = self.shared.queue.lock().expect("mailbox poisoned");
+            if q.closed {
+                return Err(value);
+            }
+            q.items.push_back(value);
+        }
         let one: u64 = 1;
         // SAFETY: valid eventfd, valid 8-byte source. An eventfd write of
         // 1 cannot fail short of counter overflow (practically
@@ -44,6 +54,7 @@ impl<T: Send> MailboxSender<T> {
         unsafe {
             libc::write(self.shared.doorbell.as_raw_fd(), (&raw const one).cast(), 8);
         }
+        Ok(())
     }
 }
 
@@ -60,6 +71,7 @@ impl<T> Mailbox<T> {
             .queue
             .lock()
             .expect("mailbox poisoned")
+            .items
             .pop_front()
     }
 
@@ -81,6 +93,25 @@ impl<T> Mailbox<T> {
     }
 }
 
+impl<T> Drop for Mailbox<T> {
+    /// Mark the mailbox closed so later sends fail, and drop anything
+    /// still queued (releasing e.g. queued connections). The messages are
+    /// dropped after the lock is released, as their destructors may be
+    /// arbitrary code.
+    fn drop(&mut self) {
+        let stranded = {
+            let mut q = self
+                .shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            q.closed = true;
+            std::mem::take(&mut q.items)
+        };
+        drop(stranded);
+    }
+}
+
 /// Create a connected sender/receiver pair.
 pub fn mailbox<T: Send>() -> io::Result<(MailboxSender<T>, Mailbox<T>)> {
     // SAFETY: plain eventfd creation; the fd is immediately wrapped in
@@ -92,7 +123,10 @@ pub fn mailbox<T: Send>() -> io::Result<(MailboxSender<T>, Mailbox<T>)> {
     // SAFETY: fresh fd, exclusively owned.
     let doorbell = unsafe { OwnedFd::from_raw_fd(fd) };
     let shared = Arc::new(Shared {
-        queue: Mutex::new(VecDeque::new()),
+        queue: Mutex::new(Queue {
+            items: VecDeque::new(),
+            closed: false,
+        }),
         doorbell,
     });
     Ok((
