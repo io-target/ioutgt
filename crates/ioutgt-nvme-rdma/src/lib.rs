@@ -17,6 +17,8 @@ pub(crate) fn oerr<E: std::error::Error>(e: E) -> std::io::Error {
 pub mod cm;
 pub mod cmproto;
 pub mod cq;
+// The verbs-free command flow behind the reap loop (`target::RdmaQueue`).
+mod flow;
 pub mod listener;
 pub mod sgl;
 pub mod stats;

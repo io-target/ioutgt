@@ -126,7 +126,10 @@ multi-SGE bug.
 
 `run_conn` owns a `Queue<Sqe, RdmaResp>` (`ioutgt-queue`: the
 `QueueCore<Sqe>` slot engine, the response send list, the slot tasks)
-and `RdmaQueue`, the verbs side: QP + CQ + four MRs.
+and `RdmaQueue`, the verbs side: QP + CQ + four MRs. `RdmaQueue` asks
+its `CommandFlow` (`flow.rs`, no verbs, unit-tested) which WRs each
+response needs and when a response completion releases its tag, and
+posts what it is told.
 
 | MR | Covers | Used by |
 |----|--------|---------|
