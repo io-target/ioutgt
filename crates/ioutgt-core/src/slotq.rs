@@ -135,6 +135,10 @@ pub struct SlotArray<C: Copy> {
     /// `release_tag` so a parked claim retries. Single waiter — the
     /// recv loop is the only claimer.
     tag_waiter: Cell<Option<Waker>>,
+    /// A command was submitted since the last [`Self::take_activity`]:
+    /// the queue's traffic mark, read by the keep-alive machinery. One
+    /// thread-local store per submit, never an atomic.
+    activity: Cell<bool>,
     /// First refused illegal transition; sticky. See [`Violation`].
     violation: Cell<Option<Violation>>,
     /// One-shot transport hook run when the first violation is recorded.
@@ -158,6 +162,7 @@ impl<C: Copy> SlotArray<C> {
             free_tags: RefCell::new(free_tags),
             executing: Cell::new(0),
             tag_waiter: Cell::new(None),
+            activity: Cell::new(false),
             violation: Cell::new(None),
             poison_hook: Cell::new(None),
             pool: BufPool::new(pool_bytes),
@@ -300,17 +305,29 @@ impl<C: Copy> SlotArray<C> {
         .await
     }
 
-    /// Deliver a fully received command to the slot task (recv path).
+    /// Deliver a fully received command to the slot task (recv path),
+    /// marking the queue's activity ([`Self::take_activity`]). A refused
+    /// submit marks nothing.
     pub fn submit(&self, tag: u16, cmd: C) {
         if !self.require(tag, SlotState::Receiving, "submit") {
             return;
         }
+        self.activity.set(true);
         let slot = self.slot(tag);
         slot.cmd.set(cmd);
         slot.state.set(SlotState::Ready);
         if let Some(waker) = slot.waker.take() {
             waker.wake();
         }
+    }
+
+    /// Whether [`Self::submit`] delivered a command since the last call;
+    /// clears the mark. Every submit path marks it, so this is the queue's
+    /// traffic signal for traffic-based keep-alive (nvmet sets
+    /// `reset_tbkas` at the same point, `nvmet_req_init`). Called off the
+    /// IO path, at most once per keep-alive tick.
+    pub fn take_activity(&self) -> bool {
+        self.activity.replace(false)
     }
 
     /// Await the next command for `tag` (slot task side).
@@ -742,6 +759,25 @@ mod tests {
                 found: SlotState::Free
             })
         );
+    }
+
+    #[test]
+    fn submit_marks_activity_and_take_clears_it() {
+        let a: SlotArray<TestCmd> = SlotArray::new(2, 4096, TestCmd::default());
+        assert!(!a.take_activity(), "fresh queue saw no traffic");
+        let t = a.claim_tag().unwrap();
+        a.submit(t, TestCmd(1));
+        assert!(a.take_activity(), "submit marks activity");
+        assert!(!a.take_activity(), "take clears the mark");
+    }
+
+    #[test]
+    fn refused_submit_does_not_mark_activity() {
+        let a: SlotArray<TestCmd> = SlotArray::new(2, 4096, TestCmd::default());
+        // Never claimed: the slot is Free, so the submit is refused.
+        a.submit(0, TestCmd(9));
+        assert!(a.violation().is_some());
+        assert!(!a.take_activity(), "a refused submit is not traffic");
     }
 
     #[test]

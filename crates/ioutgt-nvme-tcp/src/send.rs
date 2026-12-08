@@ -119,7 +119,7 @@ pub(crate) async fn send_loop(
     // install (`run_queue`), so headers and slot payloads share one buf_index —
     // enabling vectored fixed-buffer ZC sends (no per-send IOMMU map). `None`
     // (pool unregistered) keeps the heap arena + plain SENDMSG_ZC path.
-    let pool = queue.nvme.slots.pool();
+    let pool = queue.slots.pool();
     // Keep the reserved length rather than dropping it: it is what makes the
     // unsafe call below sound, and checking the value we hold beats trusting
     // that the reservation in connection.rs still matches this sizing.
@@ -156,7 +156,7 @@ pub(crate) async fn send_loop(
         .run(
             fd,
             send_zc,
-            &queue.nvme.slots,
+            &queue.slots,
             &queue.send,
             |gather, work: &SendWork| {
                 stage_send_work(gather, queue, work, hdr_digest, data_digest);

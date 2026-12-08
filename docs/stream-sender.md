@@ -488,7 +488,7 @@ let mut sender = unsafe {
     StreamSender::new(queue.sqsize, ARENA_PER_ITEM, IOVS_PER_ITEM,
                       pool_arena, zc_min_avg)
 };
-sender.run(fd, send_zc, &queue.nvme.slots, &queue.send,
+sender.run(fd, send_zc, &queue.slots, &queue.send,
     |gather, work: &SendWork| {
         stage_send_work(gather, queue, work, hdr_digest, data_digest);
         release_class(work)
