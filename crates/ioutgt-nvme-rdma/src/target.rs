@@ -142,30 +142,28 @@ impl ProbeShared {
     }
 }
 
-/// One RC connection's verbs resources and the reap loop's state: the QP, its
-/// CQ and completion channel, and MRs over the pool arena and over the receive
-/// capsule, response staging and connect-data buffers this struct owns. The
-/// slot engine and the send list belong to the connection's [`Queue`]; this
-/// holds `Rc`s to them.
+/// One RC connection's verbs objects: the QP, its CQ and completion channel,
+/// and the MRs over the pool arena and over the receive capsule, response
+/// staging and connect-data buffers this struct owns.
 ///
 /// Field order is the drop order and is load-bearing: the QP is destroyed first
 /// (no in-flight DMA, and it frees the CQ for destroy), then each MR is
 /// deregistered *before* the memory it pins is freed (an MR outliving its backing
-/// buffer would `ibv_dereg_mr` an already-freed region). The pool arena belongs
-/// to the queue's `QueueCore`, and `nvme` is declared after `_pool_mr`: this
-/// struct's own reference keeps the arena alive until its MR is gone, however
-/// the [`Queue`] is released. [`Drop`] additionally drains the comp channel so
-/// destroying the CQ cannot block.
-pub struct RdmaQueue {
+/// buffer would `ibv_dereg_mr` an already-freed region). The pool arena is not
+/// held here: it belongs to the queue's `QueueCore`, which the owning
+/// [`RdmaQueue`] references from fields declared after its `verbs`, so the
+/// arena stays alive until `_pool_mr` is gone, however the [`Queue`] is
+/// released. [`Drop`] additionally drains the comp channel so destroying the
+/// CQ cannot block.
+struct Verbs {
     qp: GenericQueuePair,
     cq: Rc<GenericCompletionQueue>,
     channel: Arc<CompletionChannel>,
     /// MR over the data pool arena (local key for RDMA READ/WRITE sges);
-    /// dropped before `nvme`, which keeps the arena memory alive.
+    /// dropped before the owning [`RdmaQueue`]'s `core`, which keeps the
+    /// arena memory alive.
     _pool_mr: Arc<MemoryRegion>,
     pool_lkey: u32,
-    /// The queue's slot engine (it owns the pool arena).
-    nvme: Rc<QueueCore<Sqe>>,
     /// MR over the `nslots` receive capsule buffers; dropped before `recv_buf`.
     recv_mr: Arc<MemoryRegion>,
     recv_buf: Vec<u8>,
@@ -177,6 +175,31 @@ pub struct RdmaQueue {
     /// Destination for the admin-queue fabrics Connect data (host-resident via
     /// keyed SGL, RDMA READ here before bootstrap parses it).
     cdata_buf: Vec<u8>,
+}
+
+impl Drop for Verbs {
+    fn drop(&mut self) {
+        // `ibv_destroy_cq` (when `cq` drops next) blocks until every *delivered*
+        // comp-channel event is acked. A completion arriving after the last
+        // `cq::wait` re-arm leaves an unacked event; consume it here so the CQ
+        // destroy cannot hang this (single) reactor thread.
+        let _ = crate::cq::drain_events(&self.channel, &self.cq);
+    }
+}
+
+/// One RC connection's verbs side and the reap loop's state: the `Verbs`
+/// objects, plus `Rc`s to the slot engine and the send list, which belong to
+/// the connection's [`Queue`].
+///
+/// `verbs` is declared first, so it drops first: the QP is destroyed and
+/// every MR deregistered before this struct's reference to the queue core
+/// (the owner of the pool arena the pool MR pins) is released. Keep every
+/// queue-core reference below `verbs`.
+pub struct RdmaQueue {
+    /// The verbs objects; dropped first (see above).
+    verbs: Verbs,
+    /// The queue's slot engine (it owns the pool arena).
+    core: Rc<QueueCore<Sqe>>,
     nslots: u32,
     /// Outstanding response WRs (WRITE + SEND) per tag; release the tag at 0.
     inflight: Vec<u8>,
@@ -188,7 +211,7 @@ pub struct RdmaQueue {
     /// slot only once its host write-data RDMA READ (`WrKind::Read`) completes.
     pending_read: Vec<Sqe>,
     /// Per-class RDMA WR counters (READ/WRITE/SEND/RECV posted/done/inflight),
-    /// shared with `nvme.stats` so GET_STATS can snapshot them on this thread.
+    /// shared with `core.stats` so GET_STATS can snapshot them on this thread.
     wr: Rc<RdmaWrStats>,
     /// Write-command host-data READs deferred from `handle_recv`, flushed on one
     /// doorbell after each CQ-poll's RECV batch. Reused; sized to the queue depth.
@@ -217,16 +240,6 @@ pub struct RdmaQueue {
     watchdog_tick: u32,
 }
 
-impl Drop for RdmaQueue {
-    fn drop(&mut self) {
-        // `ibv_destroy_cq` (when `cq` drops next) blocks until every *delivered*
-        // comp-channel event is acked. A completion arriving after the last
-        // `cq::wait` re-arm leaves an unacked event; consume it here so the CQ
-        // destroy cannot hang this (single) reactor thread.
-        let _ = crate::cq::drain_events(&self.channel, &self.cq);
-    }
-}
-
 // Capsule/CQE lengths are small compile-time constants and slot tags fit u16
 // (sqsize <= MAX_QUEUE_ENTRIES); the casts here are provably lossless.
 #[allow(clippy::cast_possible_truncation)]
@@ -242,23 +255,24 @@ impl RdmaQueue {
         cq: Rc<GenericCompletionQueue>,
         qp: GenericQueuePair,
     ) -> io::Result<RdmaQueue> {
-        let nvme = Rc::clone(q.core());
-        let sqsize = nvme.sqsize;
+        let core = Rc::clone(q.core());
+        let sqsize = core.sqsize;
         // Register the data pool arena as one MR: the local source of the RDMA
         // WRITEs of read data and the landing zone of the write-data READs.
-        let (ptr, len) = nvme.slots.pool().arena();
-        // SAFETY: the arena belongs to `nvme`, held in this struct in a field
-        // declared after `_pool_mr`, so the memory outlives the MR whichever
-        // of this struct and the `Queue` is released first (or both leak).
-        // LocalWrite lets read handlers and RDMA READs fill it.
+        let (ptr, len) = core.slots.pool().arena();
+        // SAFETY: the arena belongs to `core`, which the returned struct holds
+        // in a field declared after `verbs` (and so after `_pool_mr`), so the
+        // memory outlives the MR whichever of this struct and the `Queue` is
+        // released first (or both leak). LocalWrite lets read handlers and
+        // RDMA READs fill it.
         let pool_mr =
             unsafe { pd.reg_mr(ptr as usize, len, AccessFlags::LocalWrite) }.map_err(oerr)?;
         let pool_lkey = pool_mr.lkey();
 
         let nslots = u32::from(sqsize);
         let mut recv_buf = vec![0u8; sqsize as usize * CAPSULE_LEN];
-        // SAFETY: recv_buf outlives recv_mr (both held in this struct); the NIC
-        // writes received capsules into it.
+        // SAFETY: recv_buf outlives recv_mr (both held in `Verbs`, the MR
+        // first); the NIC writes received capsules into it.
         let recv_mr = unsafe {
             pd.reg_mr(
                 recv_buf.as_mut_ptr() as usize,
@@ -291,21 +305,23 @@ impl RdmaQueue {
         let wr = Rc::new(RdmaWrStats::default());
         // Report the RDMA WR counters under "wr" in GET_STATS; snapshotted on
         // this queue thread (via the mailbox), same as the core QueueStats.
-        nvme.stats.set_transport(wr.clone());
+        core.stats.set_transport(wr.clone());
 
         Ok(RdmaQueue {
-            qp,
-            cq,
-            channel,
-            nvme,
-            pool_lkey,
-            _pool_mr: pool_mr,
-            recv_buf,
-            recv_mr,
-            resp_buf,
-            resp_mr,
-            cdata_buf,
-            cdata_mr,
+            verbs: Verbs {
+                qp,
+                cq,
+                channel,
+                _pool_mr: pool_mr,
+                pool_lkey,
+                recv_mr,
+                recv_buf,
+                resp_mr,
+                resp_buf,
+                cdata_mr,
+                cdata_buf,
+            },
+            core,
             nslots,
             inflight: vec![0u8; sqsize as usize],
             responses: Rc::clone(q.send()),
@@ -321,16 +337,16 @@ impl RdmaQueue {
 
     fn recv_slice(&self, idx: u32) -> &[u8] {
         let off = idx as usize * CAPSULE_LEN;
-        &self.recv_buf[off..off + CAPSULE_LEN]
+        &self.verbs.recv_buf[off..off + CAPSULE_LEN]
     }
 
     /// (Re-)post the RECV for capsule buffer `idx`.
     fn post_recv(&mut self, idx: u32) -> io::Result<()> {
         let off = idx as usize * CAPSULE_LEN;
         let mut sge = ibv_sge {
-            addr: self.recv_buf.as_ptr() as u64 + off as u64,
+            addr: self.verbs.recv_buf.as_ptr() as u64 + off as u64,
             length: CAPSULE_LEN as u32,
-            lkey: self.recv_mr.lkey(),
+            lkey: self.verbs.recv_mr.lkey(),
         };
         let mut rwr = ibv_recv_wr {
             wr_id: WrId::new(WrKind::Recv, idx).encode(),
@@ -347,7 +363,7 @@ impl RdmaQueue {
         // provider copies them into the RQ before returning); the region is
         // registered (recv_mr) and stays valid — the NIC writes the next
         // capsule here.
-        let rc = unsafe { ibv_post_recv(self.qp.qp().as_ptr(), &mut rwr, &mut bad) };
+        let rc = unsafe { ibv_post_recv(self.verbs.qp.qp().as_ptr(), &mut rwr, &mut bad) };
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc));
         }
@@ -366,9 +382,9 @@ impl RdmaQueue {
     /// loop (and thus the `WrKind::Read => submit_pending` arm) exists, so the two
     /// never coexist and the shared low value is unambiguous.
     fn post_read_cdata(&mut self, src: &KeyedSgl, len: usize) -> io::Result<()> {
-        let lkey = self.cdata_mr.lkey();
-        let addr = self.cdata_buf.as_ptr() as u64;
-        let mut g = self.qp.start_post_send();
+        let lkey = self.verbs.cdata_mr.lkey();
+        let addr = self.verbs.cdata_buf.as_ptr() as u64;
+        let mut g = self.verbs.qp.start_post_send();
         let h = g
             .construct_wr(
                 WrId::new(WrKind::Read, 0).encode(),
@@ -376,7 +392,7 @@ impl RdmaQueue {
             )
             .setup_read(src.rkey, src.addr);
         // SAFETY: cdata_buf is registered (cdata_mr, LocalWrite) and lives in
-        // this struct; len is clamped to its size by the caller.
+        // `self.verbs`; len is clamped to its size by the caller.
         unsafe { h.setup_sge(lkey, addr, len as u32) };
         g.post().map_err(oerr)?;
         self.wr.sq_post(&self.wr.read);
@@ -405,16 +421,15 @@ impl RdmaQueue {
         // Split-borrow so the send guard (&mut qp) coexists with the sge
         // construction reading from the slot pool.
         let RdmaQueue {
-            qp,
-            nvme,
-            pool_lkey,
+            verbs,
+            core,
             wr: stats,
             read_batch,
             ..
         } = self;
-        let pool_lkey = *pool_lkey;
+        let pool_lkey = verbs.pool_lkey;
         let mut reads = 0u64;
-        let mut g = qp.start_post_send();
+        let mut g = verbs.qp.start_post_send();
         let mut sges = [ibv_sge {
             addr: 0,
             length: 0,
@@ -422,7 +437,7 @@ impl RdmaQueue {
         }; MAX_SEGS];
         for pr in read_batch.iter().copied() {
             let n = fill_sges(
-                &nvme.slots.slot(pr.tag).data(),
+                &core.slots.slot(pr.tag).data(),
                 pr.len as usize,
                 pool_lkey,
                 &mut sges,
@@ -458,7 +473,7 @@ impl RdmaQueue {
         // Completions the park-probe already pulled off the CQ come first
         // (they are older than anything still queued).
         out.append(&mut self.probe.staged.borrow_mut());
-        if let Ok(poller) = self.cq.start_poll() {
+        if let Ok(poller) = self.verbs.cq.start_poll() {
             for wc in poller {
                 out.push((wc.wr_id(), wc.status()));
             }
@@ -481,8 +496,8 @@ impl RdmaQueue {
             .map(|s| (s.rkey, s.addr, s.len))
             .unwrap_or_default();
         tracing::warn!(
-            qid = self.nvme.qid,
-            qpn = self.qp.qp_number(),
+            qid = self.core.qid,
+            qpn = self.verbs.qp.qp_number(),
             kind,
             tag,
             status,
@@ -575,7 +590,7 @@ impl RdmaQueue {
         // commands (oldest first) — before the read-batch flush so a parked
         // write command's host-data READ rides the same doorbell.
         while !self.parked.is_empty() {
-            let Some(tag) = self.nvme.claim_tag() else {
+            let Some(tag) = self.core.claim_tag() else {
                 break;
             };
             let (sqe, inline_idx) = self.parked.pop_front().expect("parked is non-empty");
@@ -619,7 +634,7 @@ impl RdmaQueue {
                 if cntlid != 0 && !ctx.registry.contains(cntlid) {
                     tracing::info!(
                         cntlid,
-                        qid = self.nvme.qid,
+                        qid = self.core.qid,
                         "nvme-rdma: controller gone; tearing down io queue"
                     );
                     return true;
@@ -636,8 +651,8 @@ impl RdmaQueue {
         if *n == 0 {
             // A completion with nothing in flight: releasing now could hand
             // the slot to a new command while the NIC still reads it.
-            let found = self.nvme.slots.slot(tag as u16).state();
-            self.nvme.slots.poison(Violation {
+            let found = self.core.slots.slot(tag as u16).state();
+            self.core.slots.poison(Violation {
                 tag: tag as u16,
                 op: "rdma response completion",
                 found,
@@ -646,7 +661,7 @@ impl RdmaQueue {
         }
         *n -= 1;
         if *n == 0 {
-            self.nvme.slots.release_tag(tag as u16);
+            self.core.slots.release_tag(tag as u16);
         }
     }
 
@@ -674,7 +689,7 @@ impl RdmaQueue {
         // One Connect per queue, so this one-time buffer is fine.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(8);
         loop {
-            crate::cq::wait(&self.channel, &self.cq).await?;
+            crate::cq::wait(&self.verbs.channel, &self.verbs.cq).await?;
             self.drain_into(&mut comps);
             for &(id, status) in &comps {
                 if status != WorkCompletionStatus::Success as u32 {
@@ -731,7 +746,7 @@ impl RdmaQueue {
         if inline_idx.is_none() {
             self.post_recv(idx)?;
         }
-        let Some(tag) = self.nvme.claim_tag() else {
+        let Some(tag) = self.core.claim_tag() else {
             // All tags held: park, don't kill (see the `parked` field). A host
             // can only overrun the parking lot by exceeding the negotiated
             // queue depth outright — that stays fatal.
@@ -757,7 +772,7 @@ impl RdmaQueue {
         inline_idx: Option<u32>,
     ) -> io::Result<()> {
         if !host_data_in(matches!(ctx.role, Role::Io(_)), sqe.opcode) {
-            self.nvme.submit(tag, sqe);
+            self.core.submit(tag, sqe);
             return Ok(());
         }
 
@@ -811,10 +826,10 @@ impl RdmaQueue {
         off: usize,
         len: usize,
     ) -> io::Result<bool> {
-        if !self.nvme.slots.try_lease(tag, len) {
+        if !self.core.slots.try_lease(tag, len) {
             return Ok(false);
         }
-        let slot = self.nvme.slots.slot(tag);
+        let slot = self.core.slots.slot(tag);
         slot.set_data_len(len as u32);
         // Copy the payload from the capsule into the lease's segments. ~100 ns
         // for a 4k page — three orders cheaper than the RDMA READ round trip
@@ -834,7 +849,7 @@ impl RdmaQueue {
             }
             copied += take;
         }
-        self.nvme.submit(tag, sqe);
+        self.core.submit(tag, sqe);
         self.post_recv(idx)?;
         Ok(true)
     }
@@ -844,12 +859,12 @@ impl RdmaQueue {
     /// pool cannot satisfy the lease right now — the caller parks the command
     /// on `pool_wait` and the reap loop retries it as leases free.
     fn try_stage_write(&mut self, tag: u16, sqe: Sqe, len: usize) -> bool {
-        if !self.nvme.slots.try_lease(tag, len) {
+        if !self.core.slots.try_lease(tag, len) {
             return false;
         }
         // io::write/dsm check `data_len()` (the *received* length), so set it
         // to the SGL-advertised length the RDMA READ will fill.
-        self.nvme.slots.slot(tag).set_data_len(len as u32);
+        self.core.slots.slot(tag).set_data_len(len as u32);
         // Stash the SQE and defer the host-data RDMA READ into read_batch, so all
         // of this CQ poll's write-command reads flush on one doorbell; the slot
         // is submitted when the READ completes (`WrKind::Read` → submit_pending).
@@ -867,13 +882,13 @@ impl RdmaQueue {
     /// Submit a deferred write command once its host-data RDMA READ completed —
     /// the slot is now filled, so its slot task can dispatch.
     fn submit_pending(&self, tag: u16) {
-        self.nvme.submit(tag, self.pending_read[tag as usize]);
+        self.core.submit(tag, self.pending_read[tag as usize]);
     }
 
     /// Fail a still-`Receiving` command without dispatching it (the slot task
     /// never sees it): step the slot to `Responding` and queue an error CQE.
     fn fail_recv(&self, ctx: &Rc<ConnCtx<AnyBackend>>, tag: u16, sqe: &Sqe, status: u16) {
-        if !self.nvme.slots.respond_receiving(tag) {
+        if !self.core.slots.respond_receiving(tag) {
             return;
         }
         let cqe = ctx.cqe(0, sqe.cid.get(), status);
@@ -897,17 +912,21 @@ impl RdmaQueue {
         }
         // Split `self` into disjoint field borrows: the send guard borrows
         // `&mut qp`, while CQE staging (`resp_buf`) and sge construction
-        // (`nvme`/`pool_lkey`) touch other fields concurrently.
+        // (`core`/`pool_lkey`) touch other fields concurrently.
         let RdmaQueue {
-            qp,
-            resp_buf,
-            resp_mr,
-            nvme,
-            pool_lkey,
+            verbs,
+            core,
             inflight,
             wr: stats,
             ..
         } = self;
+        let Verbs {
+            qp,
+            resp_buf,
+            resp_mr,
+            pool_lkey,
+            ..
+        } = verbs;
         let resp_lkey = resp_mr.lkey();
         let pool_lkey = *pool_lkey;
         let mut writes = 0u64;
@@ -925,17 +944,17 @@ impl RdmaQueue {
                 // A response is already in flight for this tag: posting a
                 // second would let the first SEND completion release the slot
                 // under the second. Refuse it and poison the queue.
-                nvme.slots.poison(Violation {
+                core.slots.poison(Violation {
                     tag,
                     op: "rdma response post",
-                    found: nvme.slots.slot(tag).state(),
+                    found: core.slots.slot(tag).state(),
                 });
                 continue;
             }
             let mut pending = 1u8;
             if resp.outcome.data_len > 0 {
                 let n = fill_sges(
-                    &nvme.slots.slot(tag).data(),
+                    &core.slots.slot(tag).data(),
                     resp.outcome.data_len as usize,
                     pool_lkey,
                     &mut sges,
@@ -1025,7 +1044,7 @@ impl RdmaQueue {
                 self.post_read_cdata(&sgl, len as usize)?;
                 self.await_bootstrap(WrKind::Read).await?;
                 Box::new(
-                    ConnectData::read_from_bytes(&self.cdata_buf[..size_of::<ConnectData>()])
+                    ConnectData::read_from_bytes(&self.verbs.cdata_buf[..size_of::<ConnectData>()])
                         .map_err(|_| io::Error::other("short connect data"))?,
                 )
             }
@@ -1035,7 +1054,7 @@ impl RdmaQueue {
 
     /// The QP number to hand back to the host in the CM accept reply.
     pub fn qp_number(&self) -> u32 {
-        self.qp.qp_number()
+        self.verbs.qp.qp_number()
     }
 
     /// Move the QP to the error state. This only signals; nothing is freed.
@@ -1053,10 +1072,10 @@ impl RdmaQueue {
         // `attr` during the call only. Raw rather than sideway's `modify`,
         // whose error path can panic, since this also runs from a `Drop`
         // during unwinding.
-        let rc = unsafe { ibv_modify_qp(self.qp.qp().as_ptr(), &mut attr, mask) };
+        let rc = unsafe { ibv_modify_qp(self.verbs.qp.qp().as_ptr(), &mut attr, mask) };
         if rc != 0 {
             tracing::debug!(
-                qid = self.nvme.qid,
+                qid = self.core.qid,
                 rc,
                 "nvme-rdma: moving the QP to the error state failed"
             );
@@ -1071,7 +1090,7 @@ impl RdmaQueue {
         for idx in 0..self.nslots {
             self.post_recv(idx)?;
         }
-        crate::cq::arm(&self.cq)
+        crate::cq::arm(&self.verbs.cq)
     }
 
     /// Reactor park-probe: drain this queue's CQ at the reactor's sleep
@@ -1087,15 +1106,15 @@ impl RdmaQueue {
     /// the probe when dropped.
     fn install_park_probe(&self, poll: bool) -> io::Result<ParkProbe> {
         let shared = Rc::clone(&self.probe);
-        let cq = Rc::clone(&self.cq);
+        let cq = Rc::clone(&self.verbs.cq);
         let last_active = Rc::new(std::cell::Cell::new(std::time::Instant::now()));
-        let spin_nvme = Rc::clone(&self.nvme);
+        let spin_core = Rc::clone(&self.core);
         let spin_last = Rc::clone(&last_active);
         let spin = poll.then(|| {
-            Box::new(move || !spin_nvme.slots.idle() || spin_last.get().elapsed() < SPIN_GRACE)
+            Box::new(move || !spin_core.slots.idle() || spin_last.get().elapsed() < SPIN_GRACE)
                 as Box<dyn Fn() -> bool>
         });
-        let probe_nvme = Rc::clone(&self.nvme);
+        let probe_core = Rc::clone(&self.core);
         ioutgt_uring::add_park_probe(
             Box::new(move || {
                 let mut staged = shared.staged.borrow_mut();
@@ -1121,7 +1140,7 @@ impl RdmaQueue {
                 // predicate sleeps closes the race; the cost is at most one
                 // spurious comp event per idle transition while grace-
                 // spinning, which the fd poll simply drains.
-                if staged.is_empty() && (!poll || probe_nvme.slots.idle()) {
+                if staged.is_empty() && (!poll || probe_core.slots.idle()) {
                     // Nothing pending: arm so a completion during the coming
                     // sleep raises an event for the multishot poll, then
                     // re-check the race window.
@@ -1159,7 +1178,7 @@ impl RdmaQueue {
         comps: &mut Vec<(u64, u32)>,
         mut backstop: std::pin::Pin<&mut ioutgt_uring::ops::Sleep>,
     ) -> io::Result<bool> {
-        crate::cq::arm(&self.cq)?;
+        crate::cq::arm(&self.verbs.cq)?;
         let stop = self.process_cqes(ctx, comps)?;
         // Reset the persistent timer only after firing (a busy select! cannot
         // starve it, since it is not rebuilt every wake).
@@ -1196,7 +1215,7 @@ impl RdmaQueue {
         // readiness edge (IORING_POLL_ADD_MULTI). Registered once, so the reap arm
         // never re-arms a one-shot poll every wake — no drop/re-submit churn.
         let mut comp_poll = ioutgt_uring::ops::poll_add_multi(
-            std::os::fd::AsRawFd::as_raw_fd(&self.channel),
+            std::os::fd::AsRawFd::as_raw_fd(&self.verbs.channel),
             crate::cq::pollin(),
         )?;
         // Persistent backstop timer. A completion whose comp-channel notification
@@ -1224,7 +1243,7 @@ impl RdmaQueue {
                     // CQ exactly when the thread goes to sleep, so an event
                     // (and its read(2)) happens at most once per idle
                     // transition instead of once per completion batch.
-                    Some(Ok(revents)) => match crate::cq::acknowledge(revents, &self.channel, &self.cq) {
+                    Some(Ok(revents)) => match crate::cq::acknowledge(revents, &self.verbs.channel, &self.verbs.cq) {
                         Err(e) => Err(e),
                         Ok(()) => self.process_cqes(ctx, &mut comps),
                     },
@@ -1271,7 +1290,7 @@ impl RdmaQueue {
                 Ok(false) => {
                     // Logged once after the loop; `Ok` so the transport does
                     // not log it again as a queue error.
-                    if self.nvme.slots.violation().is_some() {
+                    if self.core.slots.violation().is_some() {
                         break Ok(());
                     }
                 }
@@ -1280,9 +1299,9 @@ impl RdmaQueue {
             }
         };
 
-        if let Some(v) = self.nvme.slots.violation() {
+        if let Some(v) = self.core.slots.violation() {
             tracing::error!(
-                qid = self.nvme.qid,
+                qid = self.core.qid,
                 ?v,
                 "slot lifecycle violation; closing connection"
             );

@@ -136,9 +136,10 @@ and `RdmaQueue`, the verbs side: QP + CQ + four MRs.
 | cdata buf | admin Connect data | READ |
 
 The pool arena belongs to the `Queue`, which also registers it as an
-io_uring fixed buffer. Its MR belongs to `RdmaQueue`, which holds its own
-reference to the arena in a field declared after the MR, so the memory
-outlives the registration however the two are released.
+io_uring fixed buffer. Its MR belongs to `RdmaQueue`'s `Verbs` part (QP,
+CQ, MRs and their buffers); `RdmaQueue` holds its own reference to the
+arena in a field declared after `verbs`, so the memory outlives the
+registration however the two are released.
 
 **Bootstrap.** The first RECV is the Connect. IO queues send its 1024 B
 data in-capsule; the admin host sends it by keyed SGL, so the target
@@ -234,9 +235,10 @@ An error before `Queue::start` releases normally instead: `RdmaQueue`
 (verbs first), then the unstarted queue, then the permit. After `start`,
 only `Queue::shutdown` frees the verbs resources and the permit: if
 `run_conn` is dropped or panics, its `ConnResources` guard halts the QP
-and leaks them with the queue. `RdmaQueue`'s `Drop` drains the comp
-channel before the CQ is destroyed (`ibv_destroy_cq` hangs on unacked
-events). Its field order is the verbs destroy order; do not change it.
+and leaks them with the queue. The `Drop` of `RdmaQueue`'s `Verbs` part
+drains the comp channel before the CQ is destroyed (`ibv_destroy_cq` hangs
+on unacked events). `Verbs`' field order is the verbs destroy order, and
+`verbs` comes first in `RdmaQueue`; do not change either.
 
 ## Poll mode (`--poll`)
 
