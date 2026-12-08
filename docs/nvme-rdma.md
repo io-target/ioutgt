@@ -39,7 +39,7 @@ Host-to-target data (IO-queue `WRITE` / `DSM`) arrives one of two ways:
   reuse the slot.
 - **Keyed SGL.** The target posts RDMA READs into the slot's pool
   segments without submitting. The READ completion submits the slot
-  (`submit_pending`).
+  (`CommandFlow::on_read_done`).
 
 Bad SGLs fail without dispatch via a queued error CQE: wrong in-capsule
 descriptor type → `SGL_INVALID_TYPE|DNR`; zero length or past 4 KiB →
@@ -122,14 +122,35 @@ The cm_id crosses threads inside the `Send` types `RdmaRaw` /
 unfragmented lease is one WR). This also avoids an rdma-core rxe
 multi-SGE bug.
 
-## Queue pipeline (`target.rs`)
+## Queue pipeline (`target.rs`, `flow.rs`)
 
 `run_conn` owns a `Queue<Sqe, RdmaResp>` (`ioutgt-queue`: the
 `QueueCore<Sqe>` slot engine, the response send list, the slot tasks)
-and `RdmaQueue`, the verbs side: QP + CQ + four MRs. `RdmaQueue` asks
-its `CommandFlow` (`flow.rs`, no verbs, unit-tested) which WRs each
-response needs and when a response completion releases its tag, and
-posts what it is told.
+and `RdmaQueue`, the verbs side: QP + CQ + four MRs.
+
+`RdmaQueue` is a thin verbs shell around `CommandFlow` (`flow.rs`), a
+functional core that owns the per-command state and touches no verbs
+object, so it is unit-tested against a real slot engine, send list and
+capsule buffer. The shell polls the CQ, hands each completion to the
+flow, and posts what the flow returns as plain data:
+
+| Event | Flow method | Shell posts |
+|-------|-------------|-------------|
+| RECV completion | `on_recv(capsules, idx)` → `Capsule` | `Repost`: the RECV, at once (one doorbell per capsule); `Hold`: nothing yet |
+| READ completion | `on_read_done(tag)` (submits the write) | — |
+| end of each CQ poll | `flush(capsules)` → `Flush` | the held capsules it released (one RECV doorbell each), then every staged READ on one doorbell |
+| responses drained (one wake) | `plan_response(resp)` → `ResponseWrs` | WRITE (if read data) + SEND for the whole batch, one doorbell |
+| SEND / WRITE completion | `on_response_done(tag)` (releases after the last) | — |
+
+`on_recv` claims a tag and submits the command, or stages its host
+data (a pool lease plus a READ in the poll's batch; an in-capsule
+payload is copied out), or parks it, or fails it with an error CQE. It
+reads the RECV buffer region only during the call: a held capsule is
+read again by `flush`.
+
+Repost RECVs one at a time, straight after `on_recv`. Batching them to
+the end of the poll was measured at −3.4% on mlx5 (4k randwrite qd128)
+and reverted; the shell's repost site has the details.
 
 | MR | Covers | Used by |
 |----|--------|---------|
@@ -156,7 +177,8 @@ executes.
 buffer index; SEND (2), WRITE (3), READ (4) → tag. READ is a request WR
 and is not counted in `inflight[]`.
 
-**Ownership.** The reap loop alone owns the QP, `inflight[]`, and the
+**Ownership.** The reap loop alone owns the QP, the `CommandFlow`
+(`inflight[]`, the parking lots, the READ batch), and the
 recv/response buffers. One preallocated task per tag runs
 `await_command → dispatch::execute → begin_respond → push`; slot tasks
 post nothing. This is required: a parked Async Event Request must idle
@@ -179,9 +201,10 @@ clean `Queue::shutdown` aborts them.
   so under load no comp-channel event is needed. Before sleep it arms
   the CQ and drains again. The backstop covers lost events (userspace
   verbs has no `IB_CQ_REPORT_MISSED_EVENTS`).
-- **Doorbells:** per CQ poll, all RDMA READs go on one
-  `ibv_post_send`; per wake, all responses (WRITE + SEND) on another.
-  `GET_STATS` shows WR counts and batch histograms under `"wr"`.
+- **Doorbells:** one RECV repost per capsule; per CQ poll, all RDMA
+  READs on one `ibv_post_send`; per wake, all responses (WRITE + SEND)
+  on another. `GET_STATS` shows WR counts and batch histograms under
+  `"wr"` (`recv_db` must stay all singletons).
 - **Tag release:** only when **both** signaled response WRs complete
   (WRITE + SEND; SEND alone without data). Then the NIC no longer reads
   slot memory (transport contract, obligation 5). The SEND sets
@@ -190,16 +213,22 @@ clean `Queue::shutdown` aborts them.
 
 ## Backpressure: park, never drop
 
-Like nvmet's `rsp_wr_wait_list` and SPDK's pending queues:
+Like nvmet's `rsp_wr_wait_list` and SPDK's pending queues. Both lots
+live in `CommandFlow`, preallocated to the queue depth; neither grows:
 
 | Queue | When | Behavior |
 |-------|------|----------|
 | `parked` | no free tag | The response SEND frees the host's SQ slot before our SEND completion frees the tag, so a correct host can send one more command. Park; drain oldest-first. More parked than the depth → host broke the depth → fatal. |
 | `pool_wait` | write lease does not fit | The lease must be in the registered arena (heap is not registered), and the pool is smaller than depth × MDTS on purpose. Keep the tag; retry front-first as leases free. |
 
-After each CQ poll: retry `pool_wait`, then un-park, then flush READs —
-so freed pages go first to commands that hold tags, and un-parked
-writes share the READ doorbell.
+After each CQ poll, `flush` retries `pool_wait` (front only: a waiter
+that still does not fit blocks those behind it), then un-parks, then
+hands back the READs, so freed pages go first to commands that hold
+tags, and un-parked writes share the READ doorbell. A new command does
+not queue behind a non-empty lot: it tries for a tag and a lease when
+it arrives. An in-capsule write keeps its RECV buffer while it waits
+in either lot (`Capsule::Hold`); `flush` releases it once the payload
+is copied out.
 
 ## Teardown and host loss
 
@@ -210,6 +239,8 @@ not tied to the cm_id: `rdma_disconnect` does not flush it.
 |---------|------|
 | Graceful (DREQ) | CM thread sends DREP, drops the `ConnSlot`, fires `stop` |
 | Failed completion | reap loop ends; non-flush errors log WR class + stashed SGL |
+| Slot-lifecycle violation | the flow poisons the queue (a refused transition, or a response/READ completion with nothing in flight); every later flow call refuses with `Poisoned`, so the CQ batch stops at the next event; the loop ends `Ok` and logs the violation once |
+| Host or completion error | tag or buffer index out of range, more commands than the depth (`command overflow`): the loop ends with the error |
 | Host vanished | watchdog (≈ 2 s): admin silent > KATO×2 + one tick → down; IO queue whose controller left the registry → down |
 
 `stop` is a bare `Notify`, not the mailbox, so a fully idle queue may

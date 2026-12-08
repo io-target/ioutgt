@@ -92,7 +92,7 @@ impl WrId {
 /// Fill `sges` with the slot data's pool-lease segments covering its first
 /// `len` bytes, tagged with `lkey`; returns the run count. A pool lease spans
 /// at most [`MAX_SEGS`] runs, so the fixed array always suffices. The callers
-/// emit one single-SGE work request per run (see `post_reads_batch` for why —
+/// emit one single-SGE work request per run (see `Verbs::post_reads` for why —
 /// rdma-core's rxe provider corrupts multi-SGE WR lengths), so the array is
 /// only a scratch enumeration of the lease's contiguous runs.
 // A run never exceeds the lease length <= MDTS (128 KiB) < u32::MAX.
@@ -133,7 +133,7 @@ pub(crate) enum SgeOp {
 /// Post one single-SGE work request per contiguous pool run in `sges`, all on
 /// the open guard `g`, advancing the remote address run by run; only the last
 /// run is signaled (so one completion per command, RC-ordered). Returns the WR
-/// count. Shared by [`RdmaQueue::post_reads_batch`] (READ) and
+/// count. Shared by `Verbs::post_reads` (READ) and
 /// [`RdmaQueue::post_responses_batch`]'s read-data WRITE.
 ///
 /// Single-SGE per run on purpose, not just simplicity: rdma-core's rxe provider

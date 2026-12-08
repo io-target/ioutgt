@@ -12,7 +12,10 @@
 //!
 //! The queue's lifetime (pool arena install, one task per command slot,
 //! drain-or-leak teardown) is `ioutgt-queue`'s; this module adds the verbs
-//! resources ([`RdmaQueue`]) and the reap loop that owns them.
+//! resources ([`RdmaQueue`]) and the reap loop that owns them. The
+//! per-command decisions (capsule intake, parking, response planning, tag
+//! release) are the verbs-free `CommandFlow`'s (`flow.rs`); the reap loop
+//! posts what it returns.
 //!
 //! Each connection is single-threaded (its queue thread owns the QP/CQ/MR
 //! pool); the harness routes connections to queue threads by qid
@@ -30,10 +33,9 @@ use ioutgt_core::pool::MAX_SEGS;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
 use ioutgt_core::subsystem::PortConfig;
-use ioutgt_nvme::dispatch::{self, ConnCtx, Outcome, Role};
+use ioutgt_nvme::dispatch::{self, ConnCtx, Role};
 use ioutgt_nvme::fabrics::ConnectData;
 use ioutgt_nvme::spec::Sqe;
-use ioutgt_nvme::status;
 use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
 use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
 use sideway::ibverbs::AccessFlags;
@@ -54,24 +56,15 @@ use rdma_mummy_sys::{ibv_post_recv, ibv_recv_wr};
 
 use crate::cm::Identifier;
 use crate::cmproto::{CM_FMT_1_0, CmRep};
-use crate::flow::{CommandFlow, FlowError, RdmaResp};
-use crate::oerr;
-use crate::sgl::{
-    INLINE_SGL_TYPE, KEYED_SGL_TYPE_HI, KeyedSgl, SGL_TYPE_OFFSET, host_data_in, parse_inline_sgl,
-    parse_keyed_sgl, staged_len,
+use crate::flow::{
+    self, CAPSULE_LEN, Capsule, CommandFlow, FlowError, Flush, ICD_LEN, PendingRead, RdmaResp,
+    SQE_LEN,
 };
+use crate::oerr;
+use crate::sgl::{KEYED_SGL_TYPE_HI, KeyedSgl, SGL_TYPE_OFFSET, parse_keyed_sgl};
 use crate::stats::RdmaWrStats;
 use crate::wr::{SgeOp, WrId, WrKind, fill_sges, post_sge_runs, qp_ex_of, wr_send_with_inv};
 
-/// Bytes of an NVMe SQE.
-const SQE_LEN: usize = 64;
-/// Max in-capsule data we accept — one page, matching what IOCCSZ advertises
-/// (`ioutgt_nvme::RDMA_INLINE_DATA_SIZE`, nvmet-rdma's default): write
-/// payloads up to this arrive inside the command capsule (no RDMA READ). The
-/// fabrics Connect data (1024 B) rides the same allowance.
-const ICD_LEN: usize = ioutgt_nvme::RDMA_INLINE_DATA_SIZE as usize;
-/// RECV capsule buffer: SQE + max in-capsule data.
-const CAPSULE_LEN: usize = SQE_LEN + ICD_LEN;
 /// Bytes of an NVMe CQE (the response capsule).
 const CQE_LEN: usize = 16;
 
@@ -93,18 +86,6 @@ const BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1);
 /// forfeit most of the poll latency win), while a genuinely idle queue stops
 /// burning its core within this window.
 const SPIN_GRACE: std::time::Duration = std::time::Duration::from_micros(200);
-
-/// A write command's host-data pull deferred from `handle_recv` so all the
-/// RDMA READs of one CQ-poll's RECV batch flush on a single doorbell. The
-/// slot's pool lease (the READ's local landing segments) is already set up;
-/// this carries the remote side (`rkey`/`addr`) and length.
-#[derive(Clone, Copy)]
-struct PendingRead {
-    tag: u16,
-    len: u32,
-    rkey: u32,
-    addr: u64,
-}
 
 /// State shared between the reap loop and its reactor park-probe: completions
 /// the probe drained while the loop was between wakes, and the waker that
@@ -179,6 +160,103 @@ impl Drop for Verbs {
     }
 }
 
+// Capsule lengths are small compile-time constants; a READ's length is at most
+// MDTS: the casts here are provably lossless.
+#[allow(clippy::cast_possible_truncation)]
+impl Verbs {
+    /// (Re-)post the RECV for capsule buffer `idx`, counted in `stats`.
+    fn post_recv(&self, idx: u32, stats: &RdmaWrStats) -> io::Result<()> {
+        let buf = flow::capsule(&self.recv_buf, idx).ok_or(FlowError::BadIndex(idx))?;
+        let mut sge = ibv_sge {
+            addr: buf.as_ptr() as u64,
+            length: CAPSULE_LEN as u32,
+            lkey: self.recv_mr.lkey(),
+        };
+        let mut rwr = ibv_recv_wr {
+            wr_id: WrId::new(WrKind::Recv, idx).encode(),
+            next: std::ptr::null_mut(),
+            sg_list: &mut sge,
+            num_sge: 1,
+        };
+        let mut bad: *mut ibv_recv_wr = std::ptr::null_mut();
+        // Raw ibv_post_recv instead of sideway's PostRecvGuard: the guard heap-
+        // allocates two Vecs per call, and this runs once per command on the
+        // hot path (measured ~2.4% of a saturated io-thread — also a quiet
+        // violation of the zero-steady-state-allocation invariant).
+        // SAFETY: the QP is live; `rwr`/`sge` are valid across the call (the
+        // provider copies them into the RQ before returning); the region is
+        // one whole capsule buffer of `recv_buf`, registered (recv_mr) and
+        // valid for as long as the QP — the NIC writes the next capsule here.
+        let rc = unsafe { ibv_post_recv(self.qp.qp().as_ptr(), &mut rwr, &mut bad) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        stats.recv.post();
+        stats.recv_db.record(1);
+        Ok(())
+    }
+
+    /// Post one CQ poll's write-command host-data READs (`reads`, from
+    /// [`CommandFlow::flush`]) on ONE doorbell: for each command, one
+    /// single-SGE RDMA READ **per contiguous pool run** of its lease (remote
+    /// address advanced run by run), all constructed on a single guard and
+    /// flushed with one `ibv_post_send`. Only the LAST run's READ is
+    /// signaled, so there is one `WrKind::Read` completion per command
+    /// ([`CommandFlow::on_read_done`]; RC completes same-QP READs in order).
+    ///
+    /// Single-SGE on purpose, not just simplicity: rdma-core's rxe provider
+    /// (≤ v61) computes a multi-SGE WR's total length as
+    /// `num_sge × sge[0].length` (`wr_set_sge_list` never advances the list
+    /// pointer), which inflates the wire RETH length of a fragmented lease's
+    /// READ — the host responder then NAKs Remote Access and kills the QP
+    /// (found by xfstests generic/113). Single-SGE WRs are immune on every
+    /// provider, and the common unfragmented lease still posts exactly one WR.
+    fn post_reads(
+        &mut self,
+        core: &QueueCore<Sqe>,
+        stats: &RdmaWrStats,
+        reads: std::vec::Drain<'_, PendingRead>,
+    ) -> io::Result<()> {
+        if reads.as_slice().is_empty() {
+            return Ok(());
+        }
+        let pool_lkey = self.pool_lkey;
+        let mut wrs = 0u64;
+        let mut g = self.qp.start_post_send();
+        let mut sges = [ibv_sge {
+            addr: 0,
+            length: 0,
+            lkey: 0,
+        }; MAX_SEGS];
+        for pr in reads {
+            let n = fill_sges(
+                &core.slots.slot(pr.tag).data(),
+                pr.src.len as usize,
+                pool_lkey,
+                &mut sges,
+            );
+            wrs += post_sge_runs(
+                &mut g,
+                WrId::new(WrKind::Read, u32::from(pr.tag)).encode(),
+                SgeOp::Read,
+                pr.src.rkey,
+                pr.src.addr,
+                pool_lkey,
+                &sges[..n],
+            );
+        }
+        // One atomic ibv_post_send for the batch (extended guard's
+        // ibv_wr_complete); a post error is fatal and tears the queue down.
+        g.post().map_err(oerr)?;
+        stats.read.post_n(wrs);
+        stats.doorbell();
+        stats
+            .read_db
+            .record(usize::try_from(wrs).unwrap_or(usize::MAX));
+        Ok(())
+    }
+}
+
 /// One RC connection's verbs side and the reap loop's state: the `Verbs`
 /// objects, the `CommandFlow` that decides what to post, and an `Rc` to the
 /// slot engine. The slot engine and the send list belong to the connection's
@@ -191,41 +269,18 @@ impl Drop for Verbs {
 pub struct RdmaQueue {
     /// The verbs objects; dropped first (see above).
     verbs: Verbs,
-    /// The per-command decisions: response planning and tag release; it
-    /// holds the send list the slot tasks push finished responses to.
+    /// The per-command state and decisions: capsule intake, write-data READ
+    /// staging, parking, response planning and tag release. It holds the
+    /// send list the slot tasks push finished responses to.
     flow: CommandFlow,
     /// The queue's slot engine (it owns the pool arena).
     core: Rc<QueueCore<Sqe>>,
-    nslots: u32,
-    /// For a deferred write command: the SQE stashed at RECV, submitted to its
-    /// slot only once its host write-data RDMA READ (`WrKind::Read`) completes.
-    pending_read: Vec<Sqe>,
     /// Per-class RDMA WR counters (READ/WRITE/SEND/RECV posted/done/inflight),
     /// shared with `core.stats` so GET_STATS can snapshot them on this thread.
     wr: Rc<RdmaWrStats>,
-    /// Write-command host-data READs deferred from `handle_recv`, flushed on one
-    /// doorbell after each CQ-poll's RECV batch. Reused; sized to the queue depth.
-    read_batch: Vec<PendingRead>,
     /// Park-probe rendezvous (see [`ProbeShared`]); the probe itself is
     /// registered by [`Self::reap`] and removed at its exits.
     probe: Rc<ProbeShared>,
-    /// Commands parked because every slot tag is held. RDMA-only ordering
-    /// window: the response SEND delivers the CQE to the host — freeing its SQ
-    /// slot — before our own SEND completion is reaped and the tag released, so
-    /// a conforming host can deliver the next command while all tags are busy.
-    /// Park it and drain oldest-first as tags free (nvmet parks the same way on
-    /// `rsp_wr_wait_list`); the old treat-as-fatal behavior tore down healthy
-    /// queues under full-depth 64k bursts. Preallocated to the queue depth.
-    parked: std::collections::VecDeque<(Sqe, Option<u32>)>,
-    /// Write commands (tag claimed) whose pool lease could not be satisfied.
-    /// The RDMA READ of the host data must land in the registered pool arena,
-    /// so `lease_or_owned`'s private-heap fallback is unusable here; failing
-    /// the command instead (the old behavior) returned DATA_XFER_ERROR with
-    /// DNR — an instant EIO to the host under full-depth write bursts, since
-    /// the pool is deliberately smaller than depth x MDTS. Defer instead
-    /// (SPDK's pending_buf_queue shape) and retry front-only as completions
-    /// release leases. Bounded by the slot count (each entry holds a tag).
-    pool_wait: std::collections::VecDeque<(u16, Sqe, Option<u32>)>,
     /// Backstop ticks since start; rate-gates the keep-alive watchdog.
     watchdog_tick: u32,
 }
@@ -259,7 +314,6 @@ impl RdmaQueue {
             unsafe { pd.reg_mr(ptr as usize, len, AccessFlags::LocalWrite) }.map_err(oerr)?;
         let pool_lkey = pool_mr.lkey();
 
-        let nslots = u32::from(sqsize);
         let mut recv_buf = vec![0u8; sqsize as usize * CAPSULE_LEN];
         // SAFETY: recv_buf outlives recv_mr (both held in `Verbs`, the MR
         // first); the NIC writes received capsules into it.
@@ -315,52 +369,10 @@ impl RdmaQueue {
             // IO role.
             flow: CommandFlow::new(Rc::clone(&core), Rc::clone(q.send()), core.qid != 0),
             core,
-            nslots,
-            pending_read: vec![Sqe::zeroed(); sqsize as usize],
             wr,
-            read_batch: Vec::with_capacity(sqsize as usize),
             probe: Rc::new(ProbeShared::default()),
-            parked: std::collections::VecDeque::with_capacity(sqsize as usize),
-            pool_wait: std::collections::VecDeque::with_capacity(sqsize as usize),
             watchdog_tick: 0,
         })
-    }
-
-    fn recv_slice(&self, idx: u32) -> &[u8] {
-        let off = idx as usize * CAPSULE_LEN;
-        &self.verbs.recv_buf[off..off + CAPSULE_LEN]
-    }
-
-    /// (Re-)post the RECV for capsule buffer `idx`.
-    fn post_recv(&mut self, idx: u32) -> io::Result<()> {
-        let off = idx as usize * CAPSULE_LEN;
-        let mut sge = ibv_sge {
-            addr: self.verbs.recv_buf.as_ptr() as u64 + off as u64,
-            length: CAPSULE_LEN as u32,
-            lkey: self.verbs.recv_mr.lkey(),
-        };
-        let mut rwr = ibv_recv_wr {
-            wr_id: WrId::new(WrKind::Recv, idx).encode(),
-            next: std::ptr::null_mut(),
-            sg_list: &mut sge,
-            num_sge: 1,
-        };
-        let mut bad: *mut ibv_recv_wr = std::ptr::null_mut();
-        // Raw ibv_post_recv instead of sideway's PostRecvGuard: the guard heap-
-        // allocates two Vecs per call, and this runs once per command on the
-        // hot path (measured ~2.4% of a saturated io-thread — also a quiet
-        // violation of the zero-steady-state-allocation invariant).
-        // SAFETY: the QP is live; `rwr`/`sge` are valid across the call (the
-        // provider copies them into the RQ before returning); the region is
-        // registered (recv_mr) and stays valid — the NIC writes the next
-        // capsule here.
-        let rc = unsafe { ibv_post_recv(self.verbs.qp.qp().as_ptr(), &mut rwr, &mut bad) };
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
-        }
-        self.wr.recv.post();
-        self.wr.recv_db.record(1);
-        Ok(())
     }
 
     /// RDMA READ `len` bytes from the host's keyed-SGL region into `cdata_buf`
@@ -370,7 +382,7 @@ impl RdmaQueue {
     /// This shares the `WrId::new(WrKind::Read, _)` encoding with the write-data path's
     /// per-tag READs, with `0` in the low bits — but it is bootstrap-only and is
     /// awaited to completion in [`Self::await_bootstrap`] *before* the steady reap
-    /// loop (and thus the `WrKind::Read => submit_pending` arm) exists, so the two
+    /// loop (and thus the `WrKind::Read => on_read_done` arm) exists, so the two
     /// never coexist and the shared low value is unambiguous.
     fn post_read_cdata(&mut self, src: &KeyedSgl, len: usize) -> io::Result<()> {
         let lkey = self.verbs.cdata_mr.lkey();
@@ -387,72 +399,6 @@ impl RdmaQueue {
         unsafe { h.setup_sge(lkey, addr, len as u32) };
         g.post().map_err(oerr)?;
         self.wr.sq_post(&self.wr.read);
-        Ok(())
-    }
-
-    /// Post every write-command host-data READ collected in `read_batch` on ONE
-    /// doorbell: for each command, one single-SGE RDMA READ **per contiguous
-    /// pool run** of its lease (remote address advanced run by run), all
-    /// constructed on a single guard and flushed with one `ibv_post_send`.
-    /// Only the LAST run's READ is signaled, so the completion protocol is
-    /// unchanged: one `WrKind::Read` per command → submit_pending (RC completes
-    /// same-QP READs in order). Empties `read_batch` on success.
-    ///
-    /// Single-SGE on purpose, not just simplicity: rdma-core's rxe provider
-    /// (≤ v61) computes a multi-SGE WR's total length as
-    /// `num_sge × sge[0].length` (`wr_set_sge_list` never advances the list
-    /// pointer), which inflates the wire RETH length of a fragmented lease's
-    /// READ — the host responder then NAKs Remote Access and kills the QP
-    /// (found by xfstests generic/113). Single-SGE WRs are immune on every
-    /// provider, and the common unfragmented lease still posts exactly one WR.
-    fn post_reads_batch(&mut self) -> io::Result<()> {
-        if self.read_batch.is_empty() {
-            return Ok(());
-        }
-        // Split-borrow so the send guard (&mut qp) coexists with the sge
-        // construction reading from the slot pool.
-        let RdmaQueue {
-            verbs,
-            core,
-            wr: stats,
-            read_batch,
-            ..
-        } = self;
-        let pool_lkey = verbs.pool_lkey;
-        let mut reads = 0u64;
-        let mut g = verbs.qp.start_post_send();
-        let mut sges = [ibv_sge {
-            addr: 0,
-            length: 0,
-            lkey: 0,
-        }; MAX_SEGS];
-        for pr in read_batch.iter().copied() {
-            let n = fill_sges(
-                &core.slots.slot(pr.tag).data(),
-                pr.len as usize,
-                pool_lkey,
-                &mut sges,
-            );
-            reads += post_sge_runs(
-                &mut g,
-                WrId::new(WrKind::Read, u32::from(pr.tag)).encode(),
-                SgeOp::Read,
-                pr.rkey,
-                pr.addr,
-                pool_lkey,
-                &sges[..n],
-            );
-        }
-        // One atomic ibv_post_send for the batch (extended guard's
-        // ibv_wr_complete); a post error is fatal and tears the queue down, so
-        // the not-yet-cleared read_batch residue is harmless.
-        g.post().map_err(oerr)?;
-        stats.read.post_n(reads);
-        stats.doorbell();
-        stats
-            .read_db
-            .record(usize::try_from(reads).unwrap_or(usize::MAX));
-        read_batch.clear();
         Ok(())
     }
 
@@ -481,8 +427,8 @@ impl RdmaQueue {
         let tag = (id & 0xffff_ffff) as usize;
         let kind = WrKind::from_id(id).map_or("?", WrKind::name);
         let sgl = self
-            .pending_read
-            .get(tag)
+            .flow
+            .pending_read(tag)
             .map(parse_keyed_sgl)
             .map(|s| (s.rkey, s.addr, s.len))
             .unwrap_or_default();
@@ -499,16 +445,13 @@ impl RdmaQueue {
         );
     }
 
-    /// Drain the CQ and dispatch each completion. Returns `Ok(true)` when a
-    /// flushed completion is seen (peer gone → stop the reap loop) or the
-    /// flow reported a slot-lifecycle violation, `Ok(false)` to keep going,
-    /// `Err` on a fatal handler error. Reused by both the event-driven reap
-    /// and the periodic backstop in [`Self::reap`].
-    fn process_cqes(
-        &mut self,
-        ctx: &Rc<ConnCtx<AnyBackend>>,
-        comps: &mut Vec<(u64, u32)>,
-    ) -> io::Result<bool> {
+    /// Drain the CQ and hand each completion to the flow, then post what the
+    /// poll released. Returns `Ok(true)` when a flushed completion is seen
+    /// (peer gone → stop the reap loop) or the flow reported a slot-lifecycle
+    /// violation, `Ok(false)` to keep going, `Err` on a fatal error (see
+    /// [`flow_fatal`]). Reused by both the event-driven reap and the periodic
+    /// backstop in [`Self::reap`].
+    fn process_cqes(&mut self, comps: &mut Vec<(u64, u32)>) -> io::Result<bool> {
         self.drain_into(comps);
         if !comps.is_empty() {
             self.wr.poll_batches.set(self.wr.poll_batches.get() + 1);
@@ -533,16 +476,40 @@ impl RdmaQueue {
                 // not a wire event, so skip it rather than mis-dispatching.
                 continue;
             };
-            match kind {
+            let handled = match kind {
                 WrKind::Recv => {
                     self.wr.recv.complete();
-                    self.handle_recv(ctx, low)?;
+                    match self.flow.on_recv(&self.verbs.recv_buf, low) {
+                        // Re-arm the capsule buffer NOW, one doorbell per
+                        // capsule. Deferring reposts to the cycle tail (to
+                        // chain them on one doorbell, SPDK-style) was tried
+                        // and REVERTED: a reproducible 168k-vs-174k (-3.4%) on
+                        // 4k randwrite qd128, mlx5 + null_blk, four runs each.
+                        // NOT an RNR problem (host-side rnr_nak_retry_err delta
+                        // was 0 under both builds — the ring never went
+                        // empty); the mechanism is unestablished, plausibly
+                        // the later repost delaying the host's next capsule
+                        // down a zero-slack pipeline. nvmet also re-posts per
+                        // op (before each response, rdma.c); SPDK batches but
+                        // couples each requeue to its own request's response
+                        // and flushes recvs before sends — if batching is
+                        // ever retried, start from that shape plus explicit
+                        // ring slack, and A/B with recv/db.
+                        Ok(Capsule::Repost) => {
+                            self.verbs.post_recv(low, &self.wr)?;
+                            Ok(())
+                        }
+                        // An in-capsule write still needs its payload; a
+                        // later flush hands the buffer back.
+                        Ok(Capsule::Hold) => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 }
-                // A write-data RDMA READ finished: the slot is filled, so submit
-                // it to wake its slot task.
+                // A write-data RDMA READ finished: the flow submits the slot,
+                // waking its slot task.
                 WrKind::Read => {
                     self.wr.read.complete();
-                    self.submit_pending(low as u16);
+                    self.flow.on_read_done(low)
                 }
                 // Response WRs: the CQE SEND, and the read-data WRITE before it.
                 WrKind::Send | WrKind::Write => {
@@ -551,54 +518,25 @@ impl RdmaQueue {
                     } else {
                         self.wr.write.complete();
                     }
-                    if let Err(e) = self.flow.on_response_done(low) {
-                        return flow_fatal(e);
-                    }
+                    self.flow.on_response_done(low)
                 }
+            };
+            if let Err(e) = handled {
+                return flow_fatal(e);
             }
         }
-        self.drain_deferred(ctx)?;
+        // The deferred work this poll's completions unblocked: held capsules
+        // to re-post (one doorbell each, as above), then every write-data READ
+        // staged since the last flush, on one doorbell.
+        let Flush { reposts, reads } = match self.flow.flush(&self.verbs.recv_buf) {
+            Ok(flush) => flush,
+            Err(e) => return flow_fatal(e),
+        };
+        for idx in reposts {
+            self.verbs.post_recv(idx, &self.wr)?;
+        }
+        self.verbs.post_reads(&self.core, &self.wr, reads)?;
         Ok(false)
-    }
-
-    /// After a CQ poll, run the deferred-work drains its completions may have
-    /// unblocked: retry pool-deferred write stages (leases freed), un-park
-    /// commands (tags freed), then flush this poll's collected host-data READs
-    /// on one doorbell.
-    fn drain_deferred(&mut self, ctx: &Rc<ConnCtx<AnyBackend>>) -> io::Result<()> {
-        // Pool leases freed by this poll's response completions un-block
-        // deferred write stages, oldest first (head-of-line, like SPDK's
-        // pending queues — a big front request is not starved by smaller
-        // later ones). Before the parked drain so freed pages go to commands
-        // that already hold tags.
-        while let Some(&(tag, sqe, inline_idx)) = self.pool_wait.front() {
-            let staged = match inline_idx {
-                Some(idx) => {
-                    let (off, len) = parse_inline_sgl(&sqe);
-                    // Bounds were validated before parking.
-                    self.try_stage_inline(tag, sqe, idx, off as usize, len)?
-                }
-                None => self.try_stage_write(tag, sqe, staged_len(&sqe)),
-            };
-            if !staged {
-                break;
-            }
-            self.pool_wait.pop_front();
-        }
-        // Tags freed by this poll's response completions un-park waiting
-        // commands (oldest first) — before the read-batch flush so a parked
-        // write command's host-data READ rides the same doorbell.
-        while !self.parked.is_empty() {
-            let Some(tag) = self.core.claim_tag() else {
-                break;
-            };
-            let (sqe, inline_idx) = self.parked.pop_front().expect("parked is non-empty");
-            self.route_cmd(ctx, tag, sqe, inline_idx)?;
-        }
-        // Flush the write-command host-data READs `handle_recv` collected from
-        // this poll's RECV batch — all on one doorbell.
-        self.post_reads_batch()?;
-        Ok(())
     }
 
     /// Keep-alive / controller-liveness watchdog, run on the backstop cadence
@@ -676,193 +614,6 @@ impl RdmaQueue {
         }
     }
 
-    /// Take a command capsule at buffer `idx`, re-arm its RECV, claim a slot, and
-    /// route it. A host-to-controller-data command (IO write / DSM) leases a pool
-    /// buffer and RDMA-READs the host's keyed-SGL data into it; the slot is
-    /// submitted — waking its slot task to dispatch — only when that READ
-    /// completes (`WrKind::Read` → [`Self::submit_pending`]). Everything else submits
-    /// at once. Commands the transport cannot satisfy are failed without dispatch.
-    fn handle_recv(&mut self, ctx: &Rc<ConnCtx<AnyBackend>>, idx: u32) -> io::Result<()> {
-        let sqe = Sqe::read_from_bytes(&self.recv_slice(idx)[..SQE_LEN])
-            .map_err(|_| io::Error::other("short command capsule"))?;
-        // The capsule buffer is free once the SQE is parsed — re-arm it NOW,
-        // one doorbell per capsule. Deferring reposts to the cycle tail (to
-        // chain them on one doorbell, SPDK-style) was tried and REVERTED: a
-        // reproducible 168k-vs-174k (-3.4%) on 4k randwrite qd128, mlx5 +
-        // null_blk, four runs each. NOT an RNR problem (host-side
-        // rnr_nak_retry_err delta was 0 under both builds — the ring never
-        // went empty); the mechanism is unestablished, plausibly the later
-        // repost delaying the host's next capsule down a zero-slack pipeline.
-        // nvmet also re-posts per op (before each response, rdma.c); SPDK
-        // batches but couples each requeue to its own request's response and
-        // flushes recvs before sends — if batching is ever retried, start
-        // from that shape plus explicit ring slack, and A/B with recv/db.
-        //
-        // Exception: a write whose payload is IN the capsule (non-keyed SGL)
-        // must hold its buffer until the payload is copied into the pool
-        // lease — `try_stage_inline` re-posts it then. Holding is safe for
-        // the ring: the command has no response yet, so the host cannot send
-        // a replacement capsule for its slot (nvmet holds its recv through
-        // processing for the same reason).
-        let inline_idx = (host_data_in(self.flow.io_queue(), sqe.opcode)
-            && sqe.as_bytes()[SGL_TYPE_OFFSET] >> 4 != KEYED_SGL_TYPE_HI)
-            .then_some(idx);
-        if inline_idx.is_none() {
-            self.post_recv(idx)?;
-        }
-        let Some(tag) = self.core.claim_tag() else {
-            // All tags held: park, don't kill (see the `parked` field). A host
-            // can only overrun the parking lot by exceeding the negotiated
-            // queue depth outright — that stays fatal.
-            if self.parked.len() >= self.nslots as usize {
-                return Err(io::Error::other(
-                    "command overflow: host exceeded negotiated queue depth",
-                ));
-            }
-            self.parked.push_back((sqe, inline_idx));
-            return Ok(());
-        };
-        self.route_cmd(ctx, tag, sqe, inline_idx)
-    }
-
-    /// Route a claimed command: submit it to its slot task, or (host-data-in)
-    /// lease a pool buffer and post the host-data RDMA READ first. Split from
-    /// [`Self::handle_recv`] so parked commands re-enter here when a tag frees.
-    fn route_cmd(
-        &mut self,
-        ctx: &Rc<ConnCtx<AnyBackend>>,
-        tag: u16,
-        sqe: Sqe,
-        inline_idx: Option<u32>,
-    ) -> io::Result<()> {
-        if !host_data_in(self.flow.io_queue(), sqe.opcode) {
-            self.core.submit(tag, sqe);
-            return Ok(());
-        }
-
-        if let Some(idx) = inline_idx {
-            // In-capsule write data (IOCCSZ advertises one page): the payload
-            // is in the capsule buffer at `idx`, which handle_recv left
-            // un-reposted for us. Anything other than a data-block/offset
-            // descriptor within the in-capsule bounds is rejected (mirrors
-            // nvmet_rdma_map_sgl_inline); the reject paths re-post the recv
-            // since the payload is not used.
-            let (off, len) = parse_inline_sgl(&sqe);
-            if sqe.as_bytes()[SGL_TYPE_OFFSET] != INLINE_SGL_TYPE {
-                self.fail_recv(ctx, tag, &sqe, status::SGL_INVALID_TYPE | status::DNR);
-                return self.post_recv(idx);
-            }
-            if len == 0 || off.saturating_add(len as u64) > ICD_LEN as u64 {
-                self.fail_recv(ctx, tag, &sqe, status::DATA_SGL_LEN_INVALID | status::DNR);
-                return self.post_recv(idx);
-            }
-            if !self.try_stage_inline(tag, sqe, idx, off as usize, len)? {
-                self.pool_wait.push_back((tag, sqe, Some(idx)));
-            }
-            return Ok(());
-        }
-
-        let len = staged_len(&sqe);
-        if len == 0 {
-            self.fail_recv(ctx, tag, &sqe, status::DATA_SGL_LEN_INVALID | status::DNR);
-            return Ok(());
-        }
-        if !self.try_stage_write(tag, sqe, len) {
-            // Pool momentarily full: the lease must come from the registered
-            // arena (it is the RDMA READ's local target), so defer — do NOT
-            // fail. Retried by the reap loop as completions release leases
-            // (see `pool_wait`).
-            self.pool_wait.push_back((tag, sqe, None));
-        }
-        Ok(())
-    }
-
-    /// Stage an in-capsule write: lease the pool buffer, copy the payload out
-    /// of the capsule, submit the slot (the data is already here — no RDMA
-    /// READ), and re-post the capsule RECV its caller held back. `false` when
-    /// the pool cannot satisfy the lease right now — the caller parks the
-    /// command on `pool_wait` (capsule still held) and the reap loop retries.
-    fn try_stage_inline(
-        &mut self,
-        tag: u16,
-        sqe: Sqe,
-        idx: u32,
-        off: usize,
-        len: usize,
-    ) -> io::Result<bool> {
-        if !self.core.slots.try_lease(tag, len) {
-            return Ok(false);
-        }
-        let slot = self.core.slots.slot(tag);
-        slot.set_data_len(len as u32);
-        // Copy the payload from the capsule into the lease's segments. ~100 ns
-        // for a 4k page — three orders cheaper than the RDMA READ round trip
-        // it replaces.
-        let src = &self.recv_slice(idx)[SQE_LEN + off..SQE_LEN + off + len];
-        let mut copied = 0usize;
-        for seg in slot.data().segs() {
-            if copied == len {
-                break;
-            }
-            let take = (len - copied).min(seg.len);
-            // SAFETY: `seg` is a live pool-lease segment owned by this slot
-            // (leased just above, released only after the response completes);
-            // `src` is the registered capsule buffer, disjoint from the pool.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src.as_ptr().add(copied), seg.ptr, take);
-            }
-            copied += take;
-        }
-        self.core.submit(tag, sqe);
-        self.post_recv(idx)?;
-        Ok(true)
-    }
-
-    /// Stage a validated write command: lease its pool buffer, stash the SQE,
-    /// and queue the host-data RDMA READ. `false` (nothing staged) when the
-    /// pool cannot satisfy the lease right now — the caller parks the command
-    /// on `pool_wait` and the reap loop retries it as leases free.
-    fn try_stage_write(&mut self, tag: u16, sqe: Sqe, len: usize) -> bool {
-        if !self.core.slots.try_lease(tag, len) {
-            return false;
-        }
-        // io::write/dsm check `data_len()` (the *received* length), so set it
-        // to the SGL-advertised length the RDMA READ will fill.
-        self.core.slots.slot(tag).set_data_len(len as u32);
-        // Stash the SQE and defer the host-data RDMA READ into read_batch, so all
-        // of this CQ poll's write-command reads flush on one doorbell; the slot
-        // is submitted when the READ completes (`WrKind::Read` → submit_pending).
-        let sgl = parse_keyed_sgl(&sqe);
-        self.pending_read[tag as usize] = sqe;
-        self.read_batch.push(PendingRead {
-            tag,
-            len: len as u32,
-            rkey: sgl.rkey,
-            addr: sgl.addr,
-        });
-        true
-    }
-
-    /// Submit a deferred write command once its host-data RDMA READ completed —
-    /// the slot is now filled, so its slot task can dispatch.
-    fn submit_pending(&self, tag: u16) {
-        self.core.submit(tag, self.pending_read[tag as usize]);
-    }
-
-    /// Fail a still-`Receiving` command without dispatching it (the slot task
-    /// never sees it): step the slot to `Responding` and queue an error CQE.
-    fn fail_recv(&self, ctx: &Rc<ConnCtx<AnyBackend>>, tag: u16, sqe: &Sqe, status: u16) {
-        if !self.core.slots.respond_receiving(tag) {
-            return;
-        }
-        let cqe = ctx.cqe(0, sqe.cid.get(), status);
-        self.flow.responses().push(RdmaResp {
-            tag,
-            cmd: *sqe,
-            outcome: Outcome::status(cqe),
-        });
-    }
-
     /// Post every finished response in `batch` on ONE doorbell: for each, the
     /// work requests [`CommandFlow::plan_response`] plans — the read-data RDMA
     /// WRITE (if any) then the CQE SEND — all constructed on a single send
@@ -870,10 +621,10 @@ impl RdmaQueue {
     /// reactor wake collapse from up to 2N doorbells to one. Each WR still
     /// completes separately and is reported to
     /// [`CommandFlow::on_response_done`], which releases the tag after the
-    /// last.
-    fn post_responses_batch(&mut self, batch: &[RdmaResp]) -> io::Result<()> {
+    /// last. Returns the reap-loop step, like [`Self::process_cqes`].
+    fn post_responses_batch(&mut self, batch: &[RdmaResp]) -> io::Result<bool> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // Split `self` into disjoint field borrows: the send guard borrows
         // `&mut qp`, while planning (`flow`), CQE staging (`resp_buf`) and sge
@@ -904,10 +655,12 @@ impl RdmaQueue {
             lkey: 0,
         }; MAX_SEGS];
         for resp in batch {
-            // Refused (the queue is poisoned): post nothing for it; the reap
-            // loop ends on the violation.
-            let Some(plan) = flow.plan_response(resp) else {
-                continue;
+            // Refused: the queue is poisoned (or the tag is not ours). Post
+            // nothing of this batch: returning drops the guard, which aborts
+            // the WRs built so far, and the reap loop ends.
+            let plan = match flow.plan_response(resp) {
+                Ok(plan) => plan,
+                Err(e) => return flow_fatal(e),
             };
             let tag = plan.tag;
             if let Some(dst) = plan.write {
@@ -959,15 +712,10 @@ impl RdmaQueue {
         // One atomic ibv_post_send for the whole batch (extended guard's
         // ibv_wr_complete): all WRs post or none do, so no partial batch can
         // generate stray completions. `plan_response` counted each planned
-        // response's WRs in flight; on a post error they stay counted with no
-        // completion to clear them, but that is harmless — a post error is
-        // fatal and tears the queue down, discarding the residue. The stats
-        // below run only on the Ok path.
-        if writes + sends == 0 {
-            // Every response was refused above; nothing to flush (the guard
-            // aborts on drop).
-            return Ok(());
-        }
+        // response's WRs in flight; on a refusal above or a post error they
+        // stay counted with no completion to clear them, but that is
+        // harmless — both are fatal and tear the queue down, discarding the
+        // residue. The stats below run only on the Ok path.
         g.post().map_err(oerr)?;
         stats.write.post_n(writes);
         stats.send.post_n(sends);
@@ -975,7 +723,7 @@ impl RdmaQueue {
         stats
             .resp_db
             .record(usize::try_from(writes + sends).unwrap_or(usize::MAX));
-        Ok(())
+        Ok(false)
     }
 
     /// Receive the first capsule, the fabrics Connect, and its connect data,
@@ -989,8 +737,9 @@ impl RdmaQueue {
     /// [`parse_connect`] branches on the SGL descriptor type byte.
     async fn bootstrap(&mut self) -> io::Result<(Sqe, Box<ConnectData>)> {
         let idx = self.await_bootstrap(WrKind::Recv).await?;
-        let (sqe, source) = parse_connect(self.recv_slice(idx))?;
-        self.post_recv(idx)?;
+        let capsule = flow::capsule(&self.verbs.recv_buf, idx).ok_or(FlowError::BadIndex(idx))?;
+        let (sqe, source) = parse_connect(capsule)?;
+        self.verbs.post_recv(idx, &self.wr)?;
 
         let connect_data = match source {
             ConnectSource::Inline(cd) => cd,
@@ -1043,8 +792,8 @@ impl RdmaQueue {
     /// may send the instant the connection establishes, is never dropped — the
     /// kernel `nvmet-rdma` posts its RECVs before accepting too).
     pub fn prime(&mut self) -> io::Result<()> {
-        for idx in 0..self.nslots {
-            self.post_recv(idx)?;
+        for idx in 0..u32::from(self.core.sqsize) {
+            self.verbs.post_recv(idx, &self.wr)?;
         }
         crate::cq::arm(&self.verbs.cq)
     }
@@ -1124,8 +873,8 @@ impl RdmaQueue {
     /// run the keep-alive watchdog. Returns the reap-loop step (`Ok(true)` =
     /// tear down). Split out of the `reap` select arm so the fallible steps can
     /// use `?` here: the arm itself stays `?`-free, so every exit leaves through
-    /// the loop's `break` and its violation check, and forwards to this helper,
-    /// letting the result flow through `step`. See the backstop arm for the
+    /// the loop's `break` and the violation log after it, and forwards to this
+    /// helper, letting the result flow through `step`. See the backstop arm for the
     /// missed-events rationale. On the `?` error paths the timer is left unreset,
     /// which is harmless — an error breaks the reap loop, which drops it.
     fn backstop_tick(
@@ -1135,7 +884,7 @@ impl RdmaQueue {
         mut backstop: std::pin::Pin<&mut ioutgt_uring::ops::Sleep>,
     ) -> io::Result<bool> {
         crate::cq::arm(&self.verbs.cq)?;
-        let stop = self.process_cqes(ctx, comps)?;
+        let stop = self.process_cqes(comps)?;
         // Reset the persistent timer only after firing (a busy select! cannot
         // starve it, since it is not rebuilt every wake).
         backstop.set(ioutgt_uring::ops::sleep(BACKSTOP)?);
@@ -1166,7 +915,7 @@ impl RdmaQueue {
         // Reused across iterations: the steady IO path allocates nothing.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(64);
         // Drained-response batch, posted on one doorbell; reused, so no steady alloc.
-        let mut resp_batch: Vec<RdmaResp> = Vec::with_capacity(self.nslots as usize);
+        let mut resp_batch: Vec<RdmaResp> = Vec::with_capacity(usize::from(self.core.sqsize));
         // Persistent multishot poll on the comp-channel fd: one SQE, a CQE per
         // readiness edge (IORING_POLL_ADD_MULTI). Registered once, so the reap arm
         // never re-arms a one-shot poll every wake — no drop/re-submit churn.
@@ -1201,12 +950,12 @@ impl RdmaQueue {
                     // transition instead of once per completion batch.
                     Some(Ok(revents)) => match crate::cq::acknowledge(revents, &self.verbs.channel, &self.verbs.cq) {
                         Err(e) => Err(e),
-                        Ok(()) => self.process_cqes(ctx, &mut comps),
+                        Ok(()) => self.process_cqes(&mut comps),
                     },
                 },
                 // The park-probe staged completions while we were between
                 // wakes: process them (drain_into consumes `staged` first).
-                () = self.probe.staged_ready() => self.process_cqes(ctx, &mut comps),
+                () = self.probe.staged_ready() => self.process_cqes(&mut comps),
                 Some(resp) = responses.next() => {
                     // Collect this wake's response and any siblings, then post
                     // them all on one doorbell. The first push wakes this task
@@ -1220,7 +969,7 @@ impl RdmaQueue {
                     while let Some(rr) = responses.try_next() {
                         resp_batch.push(rr);
                     }
-                    self.post_responses_batch(&resp_batch).map(|()| false)
+                    self.post_responses_batch(&resp_batch)
                 }
                 // CM Disconnected for this connection (the QP isn't cm_id-bound,
                 // so this is the only prompt teardown signal).
@@ -1236,25 +985,23 @@ impl RdmaQueue {
                 // stranded completion is recovered within one interval (the
                 // userspace analog of nvmet-rdma's missed-events re-poll).
                 // NB: no `?` in this arm — errors flow through `step`, so every
-                // exit passes the violation check below.
+                // exit passes the violation log after the loop.
                 res = backstop.as_mut() => match res {
                     Ok(()) => self.backstop_tick(ctx, &mut comps, backstop.as_mut()),
                     Err(e) => Err(e),
                 }
             };
+            // A poisoned queue reaches here as `Ok(true)`: the flow refuses
+            // every event once poisoned, and `flush` checks once per CQ poll
+            // (the backstop polls at least once a second), see `flow_fatal`.
             match step {
-                Ok(false) => {
-                    // Logged once after the loop; `Ok` so the transport does
-                    // not log it again as a queue error.
-                    if self.core.slots.violation().is_some() {
-                        break Ok(());
-                    }
-                }
+                Ok(false) => {}
                 Ok(true) => break Ok(()),
                 Err(e) => break Err(e),
             }
         };
-
+        // A violation is logged once, here. Its exit is `Ok`, so the transport
+        // does not log it again as a queue error.
         if let Some(v) = self.core.slots.violation() {
             tracing::error!(
                 qid = self.core.qid,
@@ -1269,11 +1016,18 @@ impl RdmaQueue {
 /// The reap-loop step for a fatal [`FlowError`]. A slot-lifecycle violation,
 /// which the flow has already recorded by poisoning the queue, stops the loop:
 /// the loop logs it once on the way out and ends `Ok`, so the transport does
-/// not log it again. Any other error ends the queue with that error.
+/// not log it again. An input error (no slot to blame, nothing poisoned) ends
+/// the queue with that error, for the transport to log. Exhaustive on
+/// purpose: a new variant must pick its exit.
 fn flow_fatal(e: FlowError) -> io::Result<bool> {
     match e {
-        FlowError::SpuriousCompletion(_) => Ok(true),
-        e => Err(e.into()),
+        FlowError::Poisoned(_) | FlowError::SpuriousCompletion(_) | FlowError::NoPendingRead(_) => {
+            Ok(true)
+        }
+        FlowError::ShortCapsule
+        | FlowError::BadIndex(_)
+        | FlowError::BadTag(_)
+        | FlowError::DepthExceeded => Err(e.into()),
     }
 }
 
@@ -1306,7 +1060,7 @@ fn build_conn_resources(
     let channel = ctx.create_comp_channel().map_err(oerr)?;
     channel.set_nonblocking(true)?;
     // Data WRs are single-SGE, one per contiguous pool run (see
-    // `post_reads_batch`), so the in-flight WR bound follows from the POOL,
+    // `Verbs::post_reads`), so the in-flight WR bound follows from the POOL,
     // not the queue depth: every run holds ≥1 pool grain, so live runs across
     // all leases ≤ pool grains — reads and response-writes each bounded by
     // that, plus one response SEND per slot. Clamped for absurd pool sizes.
@@ -1710,6 +1464,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    use ioutgt_core::slotq::{SlotState, Violation};
     use ioutgt_core::subsystem::TransportType;
     use ioutgt_nvme::fabrics::{
         ConnectCommand, DISCOVERY_NQN, PropertyCommand, cc as fabrics_cc, fctype, prop,
@@ -1721,6 +1476,7 @@ mod tests {
     use super::*;
     use crate::cm::{CmChannel, EventType};
     use crate::cmproto::CmReq;
+    use crate::sgl::INLINE_SGL_TYPE;
 
     fn capsule(len: usize, sgl_type: u8, rkey: u32, sgl_len: u32, addr: u64) -> Vec<u8> {
         let mut c = vec![0u8; len];
@@ -1822,6 +1578,36 @@ mod tests {
         // SQE present but inline connect data truncated.
         let c = capsule(SQE_LEN + 100, INLINE_SGL_TYPE, 0, 0, 0);
         assert_eq!(parse_connect(&c).err(), Some(FlowError::ShortCapsule));
+    }
+
+    /// Slot-lifecycle violations (the flow poisoned the queue) stop the reap
+    /// loop with `Ok`, logged once by the loop; input errors end it with
+    /// their error. `DepthExceeded` keeps the text the rxe test matches.
+    #[test]
+    fn flow_fatal_stops_ok_on_violations_and_errs_otherwise() {
+        let v = Violation {
+            tag: 1,
+            op: "test",
+            found: SlotState::Free,
+        };
+        for e in [
+            FlowError::Poisoned(v),
+            FlowError::SpuriousCompletion(1),
+            FlowError::NoPendingRead(1),
+        ] {
+            assert!(matches!(flow_fatal(e), Ok(true)), "{e:?}");
+        }
+        for e in [
+            FlowError::ShortCapsule,
+            FlowError::BadIndex(9),
+            FlowError::BadTag(9),
+            FlowError::DepthExceeded,
+        ] {
+            let err = flow_fatal(e).expect_err("an error exit");
+            assert_eq!(err.to_string(), io::Error::from(e).to_string(), "{e:?}");
+        }
+        let err = flow_fatal(FlowError::DepthExceeded).expect_err("an error exit");
+        assert!(err.to_string().contains("command overflow"), "{err}");
     }
 
     /// A port with no NVM subsystems: only the discovery controller.

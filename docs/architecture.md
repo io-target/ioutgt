@@ -277,10 +277,12 @@ A transport supplies six pieces (authoritative statement):
    already popped the tag, unreachable today since freelisted tags are
    always `Free`) and poisons the
    array (`SlotArray::violation`, first one sticky; `await_tag` returns
-   `None`). Each transport checks once per loop iteration and closes the
-   connection with an `error!` log (no C2HTermReq: the host did nothing
-   wrong). RDMA also poisons on a response completion with nothing in
-   flight rather than releasing a slot the NIC may still read.
+   `None`). Each transport notices it and closes the connection with an
+   `error!` log (no C2HTermReq: the host did nothing wrong): TCP once
+   per loop iteration, RDMA at the next event, since its `CommandFlow`
+   refuses every call once the queue is poisoned and checks once per CQ
+   poll. RDMA also poisons on a response or write-data READ completion
+   with nothing in flight rather than releasing or resubmitting a slot.
 5. **Send path**: drain and ship, then **`release_tag` only when the
    kernel or NIC no longer reads slot memory**: at the send CQE (copy),
    the ZC notification (`SENDMSG_ZC`), or the SEND completion (RDMA).

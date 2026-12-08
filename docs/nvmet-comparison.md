@@ -211,7 +211,7 @@ backstop against missed wakeups (`reactor.rs`).
 |---|---|---|
 | Bad PDU | socket shutdown or `nvmet_ctrl_fatal_error` | C2HTermReq with a spec FES code; the hardening suite (`tests/hardening.rs`) asserts the code and that the target stays healthy |
 | KA expiry | `nvmet_ctrl_fatal_error`: CSTS.CFS, then `ops->delete_ctrl` kills every queue of the controller | admin socket closes and the controller is reaped; TCP IO queues close only when the host closes them; RDMA IO queues poll `Registry::contains` and follow |
-| Slot-lifecycle violation (internal target fault) | `nvmet_tcp_fatal_error()` / socket shutdown; no term PDU for internal errors | `SlotArray` poisons itself; the connection closes with an `error!` log and no C2HTermReq (NVMe/TCP defines no FES for a target-internal fault). TCP shuts the socket down immediately via the poison hook; RDMA notices on its backstop tick |
+| Slot-lifecycle violation (internal target fault) | `nvmet_tcp_fatal_error()` / socket shutdown; no term PDU for internal errors | `SlotArray` poisons itself; the connection closes with an `error!` log and no C2HTermReq (NVMe/TCP defines no FES for a target-internal fault). TCP shuts the socket down immediately via the poison hook; RDMA notices at its next completion, response or backstop tick (≤ 1 s) |
 | Teardown | `percpu_ref` kill + drain | `close()` (resolve AERs) → drain executing slots → abort tasks → registry removal; the reactor reclaims orphaned ops on their terminal CQEs |
 | Connect sqsize too big | `CONNECT_INVALID_PARAM` | TCP: connection closed during handshake, no Connect response; RDMA: clamped in the CM reply |
 
