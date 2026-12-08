@@ -68,10 +68,6 @@ Open:
   stalled host outlives its controller. Fix: the registry keeps a
   shutdown handle per installed queue and controller removal uses it
   (nvmet: `nvmet_ctrl_fatal_error`).
-- **Mailbox sends to a dead queue thread pile up.** The sender queues
-  unconditionally; if a queue thread exited, every NsChanged nudge or
-  stats request leaks one message. Fix: a closed flag set when the
-  receiver drops.
 - RAE semantics on log pages; real SMART / error-log content; Get Log
   Page offset beyond discovery.
 - **Persistent discovery controllers**: bump genctr on subsystem
