@@ -135,13 +135,48 @@ impl ProbeShared {
     }
 }
 
+/// The pool arena's io_uring fixed-buffer registration. Drop order inside:
+/// unregister the slot first (so no op can name the index once release
+/// starts), then the pool `Rc` (so the arena cannot be freed before the
+/// unregister). Also clears the pool's `buf_index`.
+struct PoolRegistration {
+    fixed: ioutgt_uring::FixedBuffer,
+    pool: Rc<ioutgt_core::pool::BufPool>,
+}
+
+impl PoolRegistration {
+    /// Teardown-timeout path: keep the kernel slot pinned and the pool's
+    /// `buf_index` set (no unregister), but release the guard's reactor
+    /// reference. The pool is leaked with the queue anyway, so its `Rc` is
+    /// forgotten.
+    fn leak(self) {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so each field is
+        // moved out exactly once and `Drop` (take_buf_index) is skipped.
+        let (fixed, pool) = unsafe { (std::ptr::read(&this.fixed), std::ptr::read(&this.pool)) };
+        fixed.leak();
+        std::mem::forget(pool);
+    }
+}
+
+impl Drop for PoolRegistration {
+    fn drop(&mut self) {
+        // Stop handing out the index before the slot is released (the
+        // `fixed` field drops after this body runs).
+        self.pool.take_buf_index();
+    }
+}
+
 /// One RC connection's RDMA resources + the NVMe slot engine. Owns the receive
 /// capsule buffers and a send/response staging buffer, all registered as MRs.
 ///
 /// Field order is the drop order and is load-bearing: the QP is destroyed first
 /// (no in-flight DMA, and it frees the CQ for destroy), then each MR is
 /// deregistered *before* the memory it pins is freed (an MR outliving its backing
-/// buffer would `ibv_dereg_mr` an already-freed region). [`Drop`] additionally
+/// buffer would `ibv_dereg_mr` an already-freed region). The fixed-buffer
+/// registration (`_fixed`) is released after the pool MR and before `nvme`, so it
+/// is cleared on every exit path (including early `?` returns) while the arena is
+/// still alive. [`Drop`] additionally
 /// drains the comp channel so destroying the CQ cannot block.
 pub struct RdmaQueue {
     qp: GenericQueuePair,
@@ -151,6 +186,10 @@ pub struct RdmaQueue {
     /// before `nvme`, which owns the arena memory.
     _pool_mr: Arc<MemoryRegion>,
     pool_lkey: u32,
+    /// io_uring fixed-buffer registration of the pool arena, if any; dropped
+    /// before `nvme` frees the arena. `mem::forget(self)` on teardown timeout
+    /// is leaked via `PoolRegistration::leak`.
+    _fixed: Option<PoolRegistration>,
     nvme: Rc<QueueCore<Sqe>>,
     /// MR over the `nslots` receive capsule buffers; dropped before `recv_buf`.
     recv_mr: Arc<MemoryRegion>,
@@ -247,10 +286,16 @@ impl RdmaQueue {
         // reuses the pre-pinned mapping instead of get_user_pages + IOMMU-
         // mapping the pages on every IO (measured at ~7% of the io-thread on
         // 4k randwrite). Best-effort: None (no kernel support / table full)
-        // keeps the plain readv/writev path. Released at run() teardown.
-        if let Some(idx) = ioutgt_uring::register_pool_buffer(ptr, len) {
-            nvme.slots.pool().set_buf_index(idx);
-        }
+        // keeps the plain readv/writev path. Released when the queue drops.
+        // SAFETY: the arena is owned by `nvme`, which outlives the
+        // registration (field order) or is leaked together with it.
+        let fixed = unsafe { ioutgt_uring::register_fixed_buffer(ptr, len) }.map(|fixed| {
+            nvme.slots.pool().set_buf_index(fixed.index());
+            PoolRegistration {
+                fixed,
+                pool: Rc::clone(nvme.slots.pool()),
+            }
+        });
 
         let nslots = u32::from(sqsize);
         let mut recv_buf = vec![0u8; sqsize as usize * CAPSULE_LEN];
@@ -297,6 +342,7 @@ impl RdmaQueue {
             nvme,
             pool_lkey,
             _pool_mr: pool_mr,
+            _fixed: fixed,
             recv_buf,
             recv_mr,
             resp_buf,
@@ -1210,15 +1256,16 @@ impl RdmaQueue {
                 "nvme-rdma: teardown drain timed out; leaking queue + tasks"
             );
             std::mem::forget(slot_tasks);
-            std::mem::forget(self);
+            let mut this = self;
+            if let Some(reg) = this._fixed.take() {
+                reg.leak();
+            }
+            std::mem::forget(this);
             return result;
         }
-        // All ops have drained: release the pool's fixed-buffer slot so the
-        // index is reusable before the queue (and its arena) is freed on
-        // return. The leak branch above intentionally keeps it pinned.
-        if let Some(idx) = self.nvme.slots.pool().take_buf_index() {
-            ioutgt_uring::unregister_pool_buffer(idx);
-        }
+        // All ops have drained: dropping `self` releases the fixed-buffer
+        // registration (see `RdmaQueue::_fixed`). The leak branch above
+        // intentionally keeps it pinned.
         result
     }
 

@@ -26,6 +26,7 @@
 
 pub mod bufring;
 mod cqe;
+mod fixed;
 pub mod mailbox;
 mod op;
 pub mod ops;
@@ -36,6 +37,7 @@ pub mod sendbatch;
 
 pub use bufring::{BufRing, RecvChunk};
 pub use cqe::CqeResult;
+pub use fixed::{FixedBuffer, fixed_buffers_free, register_fixed_buffer};
 pub use ops::BackendFd;
 pub use probe::{Features, probe};
 pub use reactor::{Reactor, ReactorStats, RingConfig};
@@ -82,23 +84,8 @@ pub fn remove_park_probe(id: u64) {
     }
 }
 
-/// Pin `ptr..ptr+len` as one fixed buffer on the current thread's reactor,
-/// returning its index — `Some` means `READV_FIXED`/`WRITEV_FIXED` are usable
-/// against it, `None` means fall back to plain readv/writev. Used to register
-/// a connection's whole data-buffer pool arena at install. See
-/// [`Reactor::register_buffer`].
-///
-/// The returned index is valid only on the reactor that minted it (the
-/// calling thread's). That is sound because a pool lease carrying the index
-/// is produced and consumed entirely on its owning queue thread (task-per-tag
-/// on the same current-thread runtime), and reactor handles are `!Send`, so an
-/// index can never reach another thread's ring.
-pub fn register_pool_buffer(ptr: *const u8, len: usize) -> Option<u16> {
-    reactor::Reactor::current().ok()?.register_buffer(ptr, len)
-}
-
 /// Whether the current thread's reactor supports the fixed-buffer table —
-/// lets a `None` from [`register_pool_buffer`] be reported as "no kernel
+/// lets a `None` from [`register_fixed_buffer`] be reported as "no kernel
 /// support" vs "table full". `false` if there is no live reactor.
 pub fn fixed_buffers_supported() -> bool {
     reactor::Reactor::current()
@@ -106,19 +93,12 @@ pub fn fixed_buffers_supported() -> bool {
         .unwrap_or(false)
 }
 
-/// Release a fixed-buffer index from [`register_pool_buffer`] at teardown.
-pub fn unregister_pool_buffer(idx: u16) {
-    if let Ok(r) = reactor::Reactor::current() {
-        r.unregister_buffer(idx);
-    }
-}
-
 /// Fixed-file table index for `fd` on the current thread's reactor, lazily
 /// registering it on first use — `Some(idx)` means disk ops may address `fd`
 /// via [`BackendFd::Fixed`], `None` means use [`BackendFd::Raw`]. `None` when
 /// there is no live reactor. See [`Reactor::fixed_file_index`].
 ///
-/// As with [`register_pool_buffer`], the returned index is valid only on the
+/// As with [`register_fixed_buffer`], the returned index is valid only on the
 /// reactor that minted it (the calling thread's); reactor handles are `!Send`,
 /// so an index can never reach another thread's ring.
 pub fn fixed_file_index(fd: std::os::fd::RawFd) -> Option<u16> {

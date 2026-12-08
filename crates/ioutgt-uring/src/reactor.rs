@@ -644,6 +644,11 @@ impl Reactor {
         self.fixed_supported
     }
 
+    /// Number of unclaimed slots in the fixed-buffer table.
+    pub fn fixed_buffers_free(&self) -> usize {
+        self.free_bufs.borrow().len()
+    }
+
     /// Release a fixed-buffer slot taken by [`register_buffer`](Self::register_buffer),
     /// clearing the kernel's pin and returning the index to the free list.
     pub fn unregister_buffer(&self, idx: u16) {

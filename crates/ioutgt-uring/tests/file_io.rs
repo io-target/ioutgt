@@ -378,3 +378,50 @@ fn block_discard_on_regular_file_is_rejected() {
         );
     });
 }
+
+// A `FixedBuffer` guard returns its table slot on drop: churn far past the
+// table size without leaking.
+#[test]
+fn fixed_buffer_guard_returns_slot_on_drop() {
+    let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+    rt.block_on(async {
+        if !ioutgt_uring::fixed_buffers_supported() {
+            eprintln!("kernel lacks fixed buffers; skipping");
+            return;
+        }
+        let buf = vec![0u8; 4096];
+        let base = ioutgt_uring::fixed_buffers_free();
+        for _ in 0..200 {
+            // SAFETY: `buf` outlives the guard, which is dropped each iteration.
+            let g = unsafe { ioutgt_uring::register_fixed_buffer(buf.as_ptr(), buf.len()) }
+                .expect("slot available");
+            drop(g);
+        }
+        assert_eq!(ioutgt_uring::fixed_buffers_free(), base);
+    });
+}
+
+// `leak()` keeps the kernel slot pinned (index not returned) but releases the
+// guard's reactor reference, unlike `mem::forget`.
+#[test]
+fn leaked_fixed_buffer_keeps_slot_and_releases_reactor() {
+    let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+    let reactor = std::rc::Rc::clone(rt.reactor());
+    rt.block_on(async {
+        if !ioutgt_uring::fixed_buffers_supported() {
+            eprintln!("kernel lacks fixed buffers; skipping");
+            return;
+        }
+        // Leaked on purpose: the registration must outlive the guard.
+        let buf: &'static [u8] = Box::leak(vec![0u8; 4096].into_boxed_slice());
+        let strong = std::rc::Rc::strong_count(&reactor);
+        let base = ioutgt_uring::fixed_buffers_free();
+        // SAFETY: `buf` is leaked, so it outlives the leaked registration.
+        let g = unsafe { ioutgt_uring::register_fixed_buffer(buf.as_ptr(), buf.len()) }
+            .expect("slot available");
+        assert_eq!(std::rc::Rc::strong_count(&reactor), strong + 1);
+        g.leak();
+        assert_eq!(ioutgt_uring::fixed_buffers_free(), base - 1);
+        assert_eq!(std::rc::Rc::strong_count(&reactor), strong);
+    });
+}

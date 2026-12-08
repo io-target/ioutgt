@@ -392,6 +392,7 @@ fn thread_stats_json(
     serde_json::json!({
         "name": name,
         "tid": ioutgt_cpus::thread::current_tid(),
+        "fixed_bufs_free": ioutgt_uring::fixed_buffers_free(),
         "ring": { "parks": ring.parks, "sqes": ring.sqes,
                   "send_sqes": ring.send_sqes, "recv_sqes": ring.recv_sqes,
                   "read_sqes": ring.read_sqes, "write_sqes": ring.write_sqes,
@@ -739,7 +740,10 @@ fn teardown_pool<C: Send>(senders: &Mutex<Option<PoolSenders<C>>>) {
 /// A zeroed per-thread stats snapshot, the reply for a stats query while
 /// the pool is down (no thread to ask).
 fn zeroed_stats(name: &str) -> serde_json::Value {
-    thread_stats_json(name, &[], &QueueStatsSnapshot::default())
+    let mut v = thread_stats_json(name, &[], &QueueStatsSnapshot::default());
+    // No reactor on the control thread: "unknown", not "table exhausted".
+    v["fixed_bufs_free"] = serde_json::Value::Null;
+    v
 }
 
 /// One stats source per queue thread (admin + each IO). Each reads the
@@ -1070,6 +1074,12 @@ pub fn spawn<T: Transport>(config: TargetConfig) -> io::Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::refuse_live_socket;
+
+    #[test]
+    fn zeroed_stats_reports_null_fixed_bufs_free() {
+        let v = super::zeroed_stats("t");
+        assert!(v["fixed_bufs_free"].is_null(), "{v}");
+    }
 
     #[test]
     fn socket_probe_distinguishes_live_stale_missing() {
