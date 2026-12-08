@@ -65,10 +65,8 @@ pub struct QueueConn<B> {
 /// `on_ctx` runs once the dispatch context exists — the binary's admin
 /// thread uses it to register live controllers for AER nudges.
 pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<ConnCtx<B>>)) {
-    // From here on the socket and the permit are freed only by
-    // `Queue::shutdown`; see `ConnResources`.
-    let mut resources = ConnResources::new(conn.fd, conn.permit);
-    let fd = resources.raw_fd();
+    // The socket's raw fd, for the queue's tasks and the poison hook.
+    let fd = conn.fd.as_raw_fd();
     // Admin: a pool sized so its (synchronous) data leases never block.
     // IO: a shared pool deliberately smaller than depth × MDTS — slots
     // lease on demand and park / fall back under pressure.
@@ -119,6 +117,12 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // removes it from the registry if that cannot block or panic.
     let _abandon = ctx.abandon_on_drop();
 
+    // From here on the socket and the permit are freed only by
+    // `Queue::shutdown`; see `ConnResources`. Before this nothing but this
+    // function used the fd, so an early panic closes the socket and
+    // returns the permit (after the unstarted queue, declared later, has
+    // disarmed its poison hook).
+    let mut resources = ConnResources::new(conn.fd, conn.permit);
     // One task per command slot: wait for the tag's next command, execute
     // it, and queue the completion for the send path.
     let exec_ctx = Rc::clone(&ctx);
@@ -204,16 +208,17 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         );
     }
     // The controller leaves the registry with its admin queue, after the
-    // drain, so a Connect that ran during the drain is removed too. The
-    // permit was already returned inside `shutdown` (on a clean drain), so
-    // the pool may count this connection gone a moment before the registry
-    // does.
+    // drain (nvmet's order); a Connect that the drain let run was refused,
+    // since the queue was closing. The permit was already returned inside
+    // `shutdown` (on a clean drain), so the pool may count this connection
+    // gone a moment before the registry does.
     ctx.retire();
 }
 
-/// The connection's socket and permit, until `run_queue` hands them to
-/// `Queue::shutdown`, the one place that may free them; and, from then
-/// on, whether it did.
+/// The connection's socket and permit, from `Queue::start` until
+/// `run_queue` hands them to `Queue::shutdown`, the one place that may free
+/// them; and, from then on, whether it did. (Before `start`, as on RDMA,
+/// nothing else uses them and they are freed normally.)
 ///
 /// Once the queue has started, its tasks use the raw fd, and a started
 /// [`Queue`] dropped without `shutdown` (the `run_queue` future dropped
@@ -247,14 +252,6 @@ impl ConnResources {
             held: Some((fd, permit)),
             freed: false,
         }
-    }
-
-    /// The socket's raw fd, for the queue's tasks and the poison hook.
-    fn raw_fd(&self) -> RawFd {
-        self.held
-            .as_ref()
-            .map(|(fd, _)| fd.as_raw_fd())
-            .expect("held until hand_over")
     }
 
     /// Hand the socket and permit to `Queue::shutdown`. Until `settle`
