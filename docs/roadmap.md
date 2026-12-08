@@ -92,6 +92,11 @@ Open:
 - NVMe passthrough: skip nvmet-style controller passthru; a `/dev/ng`
   uring_cmd IO backend is the interesting slice.
 - Metadata/PI formats, Write Protect, reservations: on demand.
+- **Disk-IO seam (safe `Backend::read_segs`/`write_segs`).** Both are
+  `unsafe fn` today: raw io_uring ops keep only the SQE alive, so buffer
+  validity rests on the caller (slot `Executing`, then teardown
+  quiesce-or-leak). A fully safe version needs the op itself to own the
+  buffer lease until its terminal CQE.
 
 ## 5. Operational
 

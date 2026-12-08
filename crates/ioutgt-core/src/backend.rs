@@ -86,10 +86,22 @@ pub trait Backend: Send + Sync + 'static {
     /// thread whose reactor registered it and on which this op runs — which
     /// the task-per-tag model guarantees.
     ///
-    /// # Safety contract
-    /// Each [`Seg`] must describe a buffer valid and exclusively borrowed
-    /// for the duration of the returned future.
-    fn read_segs(
+    /// # Safety
+    /// Every [`Seg`] must point at memory that stays valid and exclusively
+    /// borrowed until the returned future completes — and, if the future is
+    /// dropped before completion, until the queue's teardown quiesce has
+    /// proved no op still references it (raw io_uring ops keep only the SQE
+    /// alive, not the memory).
+    ///
+    /// Calling it outside an `unsafe` block does not compile:
+    ///
+    /// ```compile_fail
+    /// use ioutgt_core::{pool::Seg, Backend};
+    /// async fn f<B: Backend>(b: &B, segs: &[Seg]) {
+    ///     let _ = b.read_segs(0, segs, 0, None).await;
+    /// }
+    /// ```
+    unsafe fn read_segs(
         &self,
         slba: u64,
         segs: &[Seg],
@@ -105,8 +117,9 @@ pub trait Backend: Send + Sync + 'static {
                     break;
                 }
                 let take = remaining.min(seg.len);
-                // SAFETY: per the method's safety contract, `seg` is a valid
-                // exclusively-borrowed buffer of at least `seg.len` bytes.
+                // SAFETY: the caller of `read_segs` guarantees (fn contract)
+                // `seg` is valid and exclusively borrowed for `seg.len`
+                // bytes until this future completes or teardown quiesces.
                 let s = unsafe { std::slice::from_raw_parts_mut(seg.ptr, take) };
                 self.read(cur, s).await?;
                 cur += (take as u64) >> self.block_shift();
@@ -121,9 +134,9 @@ pub trait Backend: Send + Sync + 'static {
     /// support vectored IO override with a single op. `buf_index` is as in
     /// [`Self::read_segs`]; the default ignores it.
     ///
-    /// # Safety contract
+    /// # Safety
     /// As [`Self::read_segs`] (the buffers are read only).
-    fn write_segs(
+    unsafe fn write_segs(
         &self,
         slba: u64,
         segs: &[Seg],
@@ -139,8 +152,9 @@ pub trait Backend: Send + Sync + 'static {
                     break;
                 }
                 let take = remaining.min(seg.len);
-                // SAFETY: per the method's safety contract, `seg` is a valid
-                // exclusively-borrowed buffer of at least `seg.len` bytes.
+                // SAFETY: the caller of `write_segs` guarantees (fn contract)
+                // `seg` is valid for `seg.len` bytes until this future
+                // completes or teardown quiesces.
                 let s = unsafe { std::slice::from_raw_parts(seg.ptr, take) };
                 self.write(cur, s).await?;
                 cur += (take as u64) >> self.block_shift();
