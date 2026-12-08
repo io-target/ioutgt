@@ -668,9 +668,10 @@ mod tests {
     #[test]
     fn recycle_releases_notif_tags_to_the_slot_array() {
         let slots: SlotArray<u8> = SlotArray::new(4, 64, 0);
-        // Walk a tag to Responding so release_tag's debug_assert holds.
+        // Walk a tag to Responding: release_tag refuses (and poisons) any
+        // other state, even in release builds.
         let tag = slots.claim_tag().unwrap();
-        slots.respond_receiving(tag);
+        assert!(slots.respond_receiving(tag));
 
         let mut batch = GatherSendBatch::new(4, 8, 4);
         batch.tags_at_notif.push(tag);

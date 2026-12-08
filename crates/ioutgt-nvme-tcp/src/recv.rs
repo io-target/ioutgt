@@ -7,13 +7,14 @@ use std::rc::Rc;
 
 use crate::queue::NvmeTcpQueue;
 use ioutgt_core::pool::{RingProvider, SlotData};
+use ioutgt_core::slotq::Violation;
 use ioutgt_nvme::pdu::{self, PduDecoder, PduError, PduKind};
 use ioutgt_nvme::spec::{Cqe, Sqe, sgl};
 use ioutgt_nvme::{digest, status};
 use ioutgt_stream::StreamReader;
 use ioutgt_uring::bufring::BufRing;
 use ioutgt_uring::ops;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 /// Transport-side [`RingProvider`]: the bridge that lets a core
 /// [`SlotData::ring`] lease carry the recv-ring sub-buffer's fixed-buffer
@@ -246,6 +247,9 @@ enum RecvEnd {
     HostTerm { fes: u16, fei: u32 },
     /// Orderly EOF mid-payload (direct-recv tail path).
     Closed,
+    /// The slot lifecycle was violated (an engine bug, not host
+    /// misbehavior): close without a C2HTermReq.
+    Poisoned(Violation),
 }
 
 impl RecvEnd {
@@ -343,6 +347,14 @@ pub(crate) async fn recv_loop(
             warn!(qid = queue.qid, fes, fei, "host terminated connection");
             Ok(())
         }
+        Err(RecvEnd::Poisoned(v)) => {
+            error!(
+                qid = queue.qid,
+                ?v,
+                "slot lifecycle violation; closing connection"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -392,10 +404,18 @@ async fn drive_recv(
         .map(|r| Rc::new(RingHandle { ring: Rc::clone(r) }) as Rc<dyn RingProvider>);
 
     loop {
+        if let Some(v) = queue.violation() {
+            return Err(RecvEnd::Poisoned(v));
+        }
         // `fill_with_bid` bundles the sub-buffer id with the window so a
         // zero-copy consumer records the in-place borrow against the right
         // buffer without a second `&reader` query racing the window's borrow.
         let (window, window_bid) = reader.fill_with_bid().await?;
+        // A poison raised while parked on the socket is acted on before the
+        // window is claimed or dispatched.
+        if let Some(v) = queue.violation() {
+            return Err(RecvEnd::Poisoned(v));
+        }
         if window.is_empty() {
             return Ok(()); // orderly shutdown
         }
@@ -655,7 +675,13 @@ async fn handle_capsule_cmd(
     // even a genuinely over-submitting host is correctly flow-controlled,
     // not killed. Kernel nvmet differs: out of commands, nvmet_tcp_get_cmd
     // fails and the receive path errors out with -ENOMEM.
-    let tag = queue.await_tag().await;
+    let Some(tag) = queue.await_tag().await else {
+        // Poisoned while parked; `violation()` is set.
+        return Err(match queue.violation() {
+            Some(v) => RecvEnd::Poisoned(v),
+            None => RecvEnd::Closed,
+        });
+    };
     let slot = queue.slot(tag);
     if data_len > 0 {
         // In-capsule payload follows the capsule on the wire.
@@ -674,7 +700,7 @@ async fn handle_capsule_cmd(
             queue.lease_or_owned(tag, data_len as usize);
         }
         slot.set_data_len(data_len);
-        slot.stash_cmd(sqe);
+        queue.stash_cmd(tag, sqe);
         Ok(Some(RecvPhase::Data(DataPhase {
             tag,
             base: 0,
@@ -692,7 +718,7 @@ async fn handle_capsule_cmd(
         queue.lease_or_owned(tag, length as usize);
         slot.set_data_len(length);
         slot.set_recv_offset(0);
-        slot.stash_cmd(sqe);
+        queue.stash_cmd(tag, sqe);
         // Solicit the whole transfer with one R2T; the host may
         // split it into several H2CData PDUs.
         queue.solicit(tag, sqe.cid.get(), 0, length);

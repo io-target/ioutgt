@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use ioutgt_core::queue::QueueCore;
-use ioutgt_core::slotq::{SendList, SlotState};
+use ioutgt_core::slotq::{SendList, SlotState, Violation};
 use ioutgt_nvme::spec::{Cqe, Sqe};
 
 /// A completed command waiting for the send path.
@@ -89,7 +89,9 @@ impl NvmeTcpQueue {
 
     /// Queue a completion for the send path (slot task side).
     pub fn complete(&self, tag: u16, cqe: Cqe, data_len: u32) {
-        self.nvme.begin_respond(tag);
+        if !self.nvme.begin_respond(tag) {
+            return;
+        }
         self.send
             .push(SendWork::Response(Completion { tag, cqe, data_len }));
     }
@@ -98,7 +100,9 @@ impl NvmeTcpQueue {
     /// without dispatching it — e.g. a data-digest mismatch, where
     /// executing the write would persist corrupt data.
     pub fn complete_receiving(&self, tag: u16, cqe: Cqe) {
-        self.nvme.respond_receiving(tag);
+        if !self.nvme.respond_receiving(tag) {
+            return;
+        }
         self.send.push(SendWork::Response(Completion {
             tag,
             cqe,
@@ -109,7 +113,15 @@ impl NvmeTcpQueue {
     /// Queue an R2T soliciting write data for `tag` (recv path side;
     /// the slot stays `Receiving`).
     pub fn solicit(&self, tag: u16, cid: u16, offset: u32, length: u32) {
-        debug_assert_eq!(self.nvme.slot(tag).state(), SlotState::Receiving);
+        let found = self.nvme.slot(tag).state();
+        if found != SlotState::Receiving {
+            self.nvme.poison(Violation {
+                tag,
+                op: "solicit",
+                found,
+            });
+            return;
+        }
         self.send.push(SendWork::R2t {
             tag,
             cid,
