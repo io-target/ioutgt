@@ -166,6 +166,14 @@ says whether the pool is up (`None` = down). It is control-plane only.
 - Grace window: 30 s (`--idle-teardown-secs`, `0` = never). Longer than
   a host reconnect (~10 s).
 - `active` counts connections; `ConnPermit` decrements it on close.
+- A **leaked connection** (its teardown ran out of budget, its send task
+  panicked, or its connection future was dropped mid-flight; see §5.1
+  step 6) never returns its permit: it keeps its slot against
+  `MAX_CONNECTIONS` until the process restarts, so enough leaks refuse
+  new hosts. Each transport counts its leaks once, process-wide
+  (`ioutgt_core::permit::leaked_connections`); `GET_STATS` reports the
+  count as `leaked_connections` (never cleared), `stat` prints it when
+  nonzero, and the connection-limit warning includes it.
 - Startup handshake: each queue thread builds its ring on its own
   thread and reports ready (or the init error) over a channel before
   `ensure_pool_up` moves on. The pool is published all-or-nothing: if any
@@ -454,7 +462,7 @@ never block.
 | `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + typed `CtrlEvent` AEN scoped to the edited subsystem; hosts rescan without reconnect |
 | `LIST_NAMESPACE` | namespaces per subsystem |
 | `LIST_CONTROLLER` | live controllers: queues, thread ids, KATO (the live value, after any Set Features), namespaces |
-| `GET_STATS` | per-thread snapshot, optional `clear`; each thread reports `fixed_bufs_free` (free io_uring fixed-buffer registrations on that thread; `null` while the pool is down) |
+| `GET_STATS` | per-thread snapshot, optional `clear`; each thread reports `fixed_bufs_free` (free io_uring fixed-buffer registrations on that thread; `null` while the pool is down); top-level `leaked_connections`: connections leaked since start, each holding a connection slot until restart (not cleared) |
 
 Stats use no shared counters. `QueueStats` (per queue) and
 `ReactorStats` (enters, parks, SQEs, CQEs) are `Cell`s written only by

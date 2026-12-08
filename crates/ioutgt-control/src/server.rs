@@ -291,6 +291,9 @@ async fn handle(state: &CtlState, request: Request) -> Response {
             }
             Response::ok(Some(json!({
                 "controllers": state.registry.len(),
+                // Process-wide and never cleared: each leaked connection
+                // still holds a connection slot.
+                "leaked_connections": ioutgt_core::permit::leaked_connections(),
                 "controller_info": controller_info,
                 "subsystems": subsystems,
                 "threads": threads,

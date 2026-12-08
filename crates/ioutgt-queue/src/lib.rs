@@ -57,7 +57,10 @@
 //!   ConnPermit)` for TCP, `(RdmaQueue, ConnPermit)` for RDMA. After a leak
 //!   the permit is never returned, so the queue-thread pool never idles
 //!   down: the detached tasks stay alive in their `LocalSet`, and the fd
-//!   number cannot be reused while a leaked task still holds it.
+//!   number cannot be reused while a leaked task still holds it. The
+//!   connection also keeps its slot against the target's connection limit
+//!   until the process exits; the transport counts it
+//!   (`ioutgt_core::permit::leaked_connections`, reported by `GET_STATS`).
 //! - **The exec closure is stored once, in an `Rc<F>`** shared by the slot
 //!   tasks. It is statically dispatched, with no per-command allocation
 //!   and no `dyn`.

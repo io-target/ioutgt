@@ -285,7 +285,10 @@ pub fn announce_listening(name: &str, addr: SocketAddr) {
 
 /// Maximum concurrent connections accepted. Bounds total preallocated
 /// queue memory; a host that exceeds it is rejected at accept. (Deeper
-/// mitigation — lazy slot-buffer allocation — is in the roadmap.)
+/// mitigation — lazy slot-buffer allocation — is in the roadmap.) A
+/// leaked connection (a teardown that could not drain) keeps its slot
+/// until the process exits; `GET_STATS` reports them as
+/// `leaked_connections`.
 const MAX_CONNECTIONS: usize = 256;
 
 /// A queue thread whose mailbox (and sender) already exist but whose OS
@@ -1022,7 +1025,15 @@ fn handle_accept<T: Transport>(
     let count = active.fetch_add(1, Ordering::Relaxed) + 1;
     if count > MAX_CONNECTIONS {
         active.fetch_sub(1, Ordering::Relaxed);
-        warn!(%peer, "connection limit {MAX_CONNECTIONS} reached; rejecting");
+        // Leaked connections keep their slots until restart: say how many
+        // of the limit they hold.
+        let leaked = ioutgt_core::permit::leaked_connections();
+        warn!(
+            %peer,
+            leaked,
+            "connection limit {MAX_CONNECTIONS} reached ({leaked} held by leaked \
+             connections until restart); rejecting"
+        );
         return; // raw drops here, closing the connection
     }
     let permit = ConnPermit::new(Arc::clone(active));

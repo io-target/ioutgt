@@ -225,6 +225,16 @@ fn render_stat(data: &serde_json::Value, prev: Option<(&serde_json::Value, f64)>
             c["hostnqn"].as_str().unwrap_or("?"),
         );
     }
+    // A leaked connection (a teardown that could not drain) holds one of
+    // the target's connection slots until restart: always the lifetime
+    // count, and only when there is one.
+    let leaked = u(data, "leaked_connections");
+    if leaked > 0 {
+        let _ = writeln!(
+            out,
+            "leaked connections: {leaked} (each holds a connection slot until restart)"
+        );
+    }
     for thread in data["threads"].as_array().into_iter().flatten() {
         if let Some(err) = thread["error"].as_str() {
             let _ = writeln!(
@@ -793,6 +803,17 @@ mod tests {
         let v = serde_json::json!({ "threads": [{ "error": "thread unresponsive" }] });
         let out = super::render_stat(&v, None);
         assert!(out.contains("unresponsive"), "{out}");
+    }
+
+    #[test]
+    fn render_stat_reports_leaked_connections() {
+        let out = super::render_stat(&stat_sample(), None);
+        assert!(!out.contains("leaked"), "none leaked, no line: {out}");
+        let mut v = stat_sample();
+        v["leaked_connections"] = 2.into();
+        // A lifetime count, never a rate.
+        let out = super::render_stat(&v, Some((&stat_sample(), 2.0)));
+        assert!(out.contains("leaked connections: 2"), "{out}");
     }
 
     #[test]

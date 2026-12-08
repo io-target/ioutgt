@@ -1355,7 +1355,7 @@ pub async fn run_conn(
 
     // From here on the verbs resources and the permit are freed only by
     // `Queue::shutdown`; see `ConnResources`.
-    let mut resources = ConnResources(Some((rdma, permit)));
+    let mut resources = ConnResources::new(rdma, permit);
     start_queue(&mut q, &ctx);
     // The Connect runs through the slot pipeline as this queue's first
     // command, and the reap loop posts its response like any other.
@@ -1367,12 +1367,12 @@ pub async fn run_conn(
     // using the queue's buffers and the host sees the queue end, whether the
     // drain below frees them or leaks them.
     resources.rdma().halt();
-    if let Teardown::Leaked { executing, .. } =
-        close_queue(q, &ctx, move || resources.into_inner()).await
-    {
+    let teardown = close_queue(q, &ctx, || resources.hand_over()).await;
+    resources.settle(teardown);
+    if let Teardown::Leaked { executing, .. } = teardown {
         // A wedged backend op still references the pool arena: the queue, its
         // tasks, the verbs resources and the permit are leaked rather than
-        // freed under it.
+        // freed under it. `resources` counts the leak when it drops.
         tracing::warn!(
             qid,
             executing,
@@ -1430,7 +1430,7 @@ async fn close_queue<R>(
 
 /// The connection's verbs resources and permit, from `Queue::start` until
 /// `run_conn` hands them to `Queue::shutdown`, the one place that may free
-/// them.
+/// them; and, from then on, whether it did.
 ///
 /// Once the queue has started, a slot task may have a backend op in flight
 /// into the pool arena, and the NIC may still DMA into it (and into the
@@ -1443,31 +1443,61 @@ async fn close_queue<R>(
 /// only signals: the NIC stops using the leaked buffers, and the host sees the
 /// queue end as it does on a normal teardown. It sends no CM disconnect, as
 /// the normal teardown does not either. `run_conn` halts the QP before
-/// `into_inner`, so resources leaked later, inside `Queue::shutdown`, are
+/// `hand_over`, so resources leaked later, inside `Queue::shutdown`, are
 /// halted too.
+///
+/// Every leak of the resources is counted once, when this guard drops
+/// ([`ioutgt_core::permit::leaked_connections`]): still held, or handed
+/// over to a `shutdown` that did not report [`Teardown::Clean`] (it
+/// returned `Leaked`, or its future was dropped).
 ///
 /// The controller is not leaked with them: `run_conn` also holds the
 /// context's `abandon_on_drop` guard, through the drain, which marks the
 /// controller gone and takes it out of the registry.
-struct ConnResources(Option<(RdmaQueue, ConnPermit)>);
+struct ConnResources {
+    /// The verbs side and the permit, until `hand_over`.
+    held: Option<(RdmaQueue, ConnPermit)>,
+    /// `Queue::shutdown` drained cleanly and freed them.
+    freed: bool,
+}
 
 impl ConnResources {
-    /// The verbs side, for the reap loop.
-    fn rdma(&mut self) -> &mut RdmaQueue {
-        &mut self.0.as_mut().expect("held until into_inner").0
+    fn new(rdma: RdmaQueue, permit: ConnPermit) -> Self {
+        ConnResources {
+            held: Some((rdma, permit)),
+            freed: false,
+        }
     }
 
-    /// Hand the resources over (to `Queue::shutdown`).
-    fn into_inner(mut self) -> (RdmaQueue, ConnPermit) {
-        self.0.take().expect("held until into_inner")
+    /// The verbs side, for the reap loop.
+    fn rdma(&mut self) -> &mut RdmaQueue {
+        &mut self.held.as_mut().expect("held until hand_over").0
+    }
+
+    /// Hand the resources to `Queue::shutdown`. Until `settle` sees a clean
+    /// teardown, they count as leaked.
+    fn hand_over(&mut self) -> (RdmaQueue, ConnPermit) {
+        self.held.take().expect("handed over once")
+    }
+
+    /// Record how the `Queue::shutdown` given the resources ended.
+    fn settle(&mut self, teardown: Teardown) {
+        self.freed = teardown == Teardown::Clean;
     }
 }
 
 impl Drop for ConnResources {
     fn drop(&mut self) {
-        if let Some(mut resources) = self.0.take() {
-            resources.0.halt();
-            std::mem::forget(resources);
+        match self.held.take() {
+            Some((mut rdma, permit)) => {
+                rdma.halt();
+                std::mem::forget(rdma);
+                permit.leak();
+            }
+            // `Queue::shutdown` forgot them: it returned `Leaked`, or its
+            // future was dropped before it finished.
+            None if !self.freed => ioutgt_core::permit::record_leaked_connection(),
+            None => {}
         }
     }
 }
