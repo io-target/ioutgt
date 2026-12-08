@@ -17,27 +17,42 @@
 //!
 //! - **The caller stops intake first.** For NVMe that means `ctx.close()`.
 //!   The drain itself only waits.
-//! - **`shutdown` runs these steps:**
+//! - **[`Queue::shutdown`] runs these steps:**
 //!   1. quiesce until `executing == 0`;
 //!   2. `send.close()`;
 //!   3. `unwedge()`;
-//!   4. quiesce until the sender has finished;
-//!   5. on **Clean**: abort the tasks, drop the arena registration (take
-//!      the pool's `buf_index`, then unregister), then drop the resources
-//!      `R`, then drop the `Rc`s;
-//!   6. on **Leaked**: forget `R` and the queue. The arena registration
-//!      is leaked with `FixedBuffer::leak`, which keeps the kernel slot
-//!      pinned but releases the reactor reference.
+//!   4. quiesce until the sender has finished and no slot is executing
+//!      (a slot submitted but not yet picked up at step 1 may start its
+//!      exec during this step);
+//!   5. on [`Teardown::Clean`] (nothing executing, and the sender, if
+//!      any, *returned*): abort the tasks, drop the arena registration
+//!      (take the pool's `buf_index`, then unregister), then drop the
+//!      resources `R`, then drop the `Rc`s;
+//!   6. on [`Teardown::Leaked`] (a quiesce ran out of budget, or the
+//!      sender panicked, which can unwind past its own drain and leave
+//!      sends in flight): forget `R` and the queue. A slot task that
+//!      panicked inside `exec` stays counted as executing, so it leaks
+//!      the queue too. The arena
+//!      registration is leaked with
+//!      [`FixedBuffer::leak`](ioutgt_uring::FixedBuffer::leak), which keeps
+//!      the kernel slot pinned but releases the reactor reference, so the
+//!      ring still closes when its thread exits.
 //!
-//!   Each quiesce polls every 2 ms for up to `teardown_budget`. The poison
-//!   hook is disarmed before any of this, so a leaked task that poisons
-//!   the queue later can never act on a closed (and maybe reused) fd.
+//!   Each quiesce polls every 2 ms for up to
+//!   [`teardown_budget`](QueueConfig::teardown_budget). Before any of
+//!   this, `shutdown` disarms the queue's poison hook (`Drop` does too), so
+//!   a leaked task that poisons the queue later can never act on a closed,
+//!   and possibly reused, fd.
 //! - **Leaking is the default on every unusual path.**
-//!   - Dropping a *started* `Queue` without `shutdown` leaks it.
+//!   - Dropping a *started* `Queue` (after [`Queue::start`] or
+//!     [`Queue::spawn_sender`]) without `shutdown` leaks it.
 //!   - Cancelling `shutdown` leaks it, because `R` sits in a
-//!     `ManuallyDrop` inside the future.
+//!     `ManuallyDrop` inside the future from the moment `shutdown` is
+//!     called; this holds even for a future dropped before its first poll.
 //!   - Dropping an *unstarted* `Queue` releases normally, so a transport's
 //!     early error exits between `install` and `start` need no teardown.
+//!     The one exception is a slot left executing by a transport that
+//!     drove `await_command` itself: that queue leaks too.
 //! - **Transports pass the connection's resources as `R`:** `(OwnedFd,
 //!   ConnPermit)` for TCP, `(RdmaQueue, ConnPermit)` for RDMA. After a leak
 //!   the permit is never returned, so the queue-thread pool never idles
@@ -47,6 +62,7 @@
 //!   tasks. It is statically dispatched, with no per-command allocation
 //!   and no `dyn`.
 
+use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -56,8 +72,11 @@ use tokio::task::JoinHandle;
 
 mod arena;
 mod slots;
+mod teardown;
 
 use arena::ArenaRegistration;
+use teardown::Sender;
+pub use teardown::Teardown;
 
 /// Production budget for each teardown quiesce step.
 pub const TEARDOWN_BUDGET: Duration = Duration::from_secs(10);
@@ -97,14 +116,20 @@ pub struct Queue<C: Copy + 'static, W: 'static> {
     send: Rc<SendList<W>>,
     /// One per slot once [`Queue::start`] has run.
     tasks: Vec<JoinHandle<()>>,
+    /// The transport's send loop, if it handed one to
+    /// [`Queue::spawn_sender`], and how it ended once it has.
+    sender: Sender,
+    /// Budget for each teardown quiesce step.
+    budget: Duration,
     phase: Phase,
 }
 
 /// Where a [`Queue`] is in its lifetime; decides what `Drop` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// No task spawned: nothing can reference slot memory, so dropping
-    /// releases normally.
+    /// No task spawned. Dropping releases normally unless a slot is
+    /// executing (the transport drove `await_command` itself), which
+    /// leaks.
     Installed,
     /// Tasks may still reference slot memory: dropping leaks.
     Started,
@@ -142,6 +167,8 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
             core,
             send,
             tasks: Vec::new(),
+            sender: Sender::None,
+            budget: cfg.teardown_budget,
             phase: Phase::Installed,
         }
     }
@@ -179,6 +206,29 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
         self.phase = Phase::Started;
     }
 
+    /// Spawn the transport's send loop as this queue's sender, which
+    /// [`shutdown`](Self::shutdown) joins before anything it may reference
+    /// is freed. The loop must return once the send list is closed and
+    /// drained (`SendList::next` yields `None`) or once `unwedge` has
+    /// failed its in-flight send, and only after every send it issued has
+    /// completed. If it panics instead, `shutdown` leaks the queue.
+    ///
+    /// Optional: a transport that drains the send list from its own loop
+    /// (RDMA's reap loop) has no sender. At most once. From here on,
+    /// dropping the queue without `shutdown` leaks it.
+    ///
+    /// # Panics
+    ///
+    /// If called twice, or outside a `LocalSet`.
+    pub fn spawn_sender(&mut self, sender: impl Future<Output = ()> + 'static) {
+        assert!(
+            matches!(self.sender, Sender::None),
+            "Queue::spawn_sender called twice"
+        );
+        self.sender = Sender::Running(tokio::task::spawn_local(sender));
+        self.phase = Phase::Started;
+    }
+
     /// Leak everything a running task, or the kernel, may still
     /// reference. The kernel slot stays registered (but its reactor
     /// reference is released), the arena and the send list are never
@@ -192,6 +242,7 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
         std::mem::forget(Rc::clone(&self.send));
         // Dropping a `JoinHandle` detaches its task; it does not abort it.
         self.tasks.clear();
+        self.sender.detach();
         self.phase = Phase::Done;
     }
 }
@@ -202,9 +253,13 @@ impl<C: Copy + 'static, W: 'static> Drop for Queue<C, W> {
         // before the transport can close that fd.
         self.core.set_poison_hook(None);
         match self.phase {
-            // Nothing ever ran on the arena. Release the registration
-            // (take the index, then unregister) before the `Rc`s.
-            Phase::Installed => drop(self.arena.take()),
+            // No slot task ever ran and no slot is executing. Release the
+            // registration (take the index, then unregister) before the
+            // `Rc`s.
+            Phase::Installed if self.core.executing() == 0 => drop(self.arena.take()),
+            // Unstarted, but the transport left a slot executing, so a
+            // backend op may still reference slot memory.
+            Phase::Installed => self.leak(),
             // Dropped without `shutdown`: a task may be inside a backend
             // op that references slot memory.
             Phase::Started => self.leak(),

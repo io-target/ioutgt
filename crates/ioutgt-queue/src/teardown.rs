@@ -1,0 +1,176 @@
+//! Teardown: drain the queue, or leak it.
+
+use std::future::Future;
+use std::mem::ManuallyDrop;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+use tokio::task::JoinHandle;
+
+use crate::{Phase, Queue};
+
+/// How often a quiesce step re-checks its condition.
+const QUIESCE_TICK: Duration = Duration::from_millis(2);
+
+/// How [`Queue::shutdown`] ended. The transport logs a `Leaked` result.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Teardown {
+    /// Drained: the tasks were aborted, the arena registration was
+    /// released, and `R` was dropped.
+    Clean,
+    /// A quiesce step ran out of budget, or the sender panicked, so the
+    /// queue, its arena registration and `R` were leaked rather than freed
+    /// under a kernel op that may still use them.
+    Leaked {
+        /// Slots still executing a command when the budget ran out. A slot
+        /// task that panicked inside `exec` stays counted here.
+        executing: u16,
+        /// The sender had not finished.
+        sender_running: bool,
+        /// The sender ended by panicking (or was cancelled) instead of
+        /// returning, so it may have skipped its own drain.
+        sender_panicked: bool,
+    },
+}
+
+impl<C: Copy + 'static, W: 'static> Queue<C, W> {
+    /// Drain the queue and free it, or leak it. The caller must have
+    /// stopped intake first (for NVMe, `ctx.close()`); this only waits.
+    ///
+    /// The steps, each wait bounded by `teardown_budget`:
+    ///
+    /// 1. wait until no slot is executing;
+    /// 2. close the send list;
+    /// 3. run `unwedge` (TCP shuts the socket down, so a send parked on
+    ///    a full socket buffer returns);
+    /// 4. wait until the sender has finished and, again, no slot is
+    ///    executing: a slot that was submitted but not yet picked up at
+    ///    step 1 may start its exec during this step.
+    ///
+    /// Then, if nothing is executing and the sender has returned (not
+    /// panicked: a panic can unwind past the sender's own drain and leave
+    /// sends in flight), the result is [`Teardown::Clean`]: the tasks are
+    /// aborted, the arena registration is released (index taken, then
+    /// unregistered), `R` is dropped, then the queue's `Rc`s. Otherwise it is
+    /// [`Teardown::Leaked`]: the queue and `R` are leaked, and the arena
+    /// stays registered while the reactor reference is released.
+    ///
+    /// The poison hook is disarmed when this is called, and `R` is held in
+    /// a `ManuallyDrop` from then on: dropping the returned future before
+    /// it completes, polled or not, leaks `R`, and the queue too once
+    /// started (see the `Drop` rules in the crate docs).
+    pub fn shutdown<R>(
+        self,
+        unwedge: impl FnOnce(),
+        resources: R,
+    ) -> impl Future<Output = Teardown> {
+        // Both before the future exists, so they also hold for a future
+        // dropped without ever being polled.
+        self.core.set_poison_hook(None);
+        let resources = ManuallyDrop::new(resources);
+        async move {
+            let mut this = self;
+            quiesce(this.budget, || this.core.executing() == 0).await;
+            this.send.close();
+            unwedge();
+            // Wait on both: a slot that was `Ready` (submitted, not yet
+            // picked up) at step 1 can start its exec during this step.
+            quiesce(this.budget, || {
+                this.core.executing() == 0 && !this.sender.running()
+            })
+            .await;
+
+            // Re-read both as the safety check: no await from here on, so
+            // nothing can change between the check and the release.
+            let executing = this.core.executing();
+            let sender_running = this.sender.running();
+            let sender_panicked = matches!(this.sender, Sender::Panicked);
+            if executing > 0 || sender_running || sender_panicked {
+                this.leak();
+                // `resources` stays in its `ManuallyDrop`: forgotten.
+                return Teardown::Leaked {
+                    executing,
+                    sender_running,
+                    sender_panicked,
+                };
+            }
+            this.release();
+            drop(ManuallyDrop::into_inner(resources));
+            drop(this);
+            Teardown::Clean
+        }
+    }
+
+    /// The clean path, once nothing references slot memory: abort the
+    /// tasks (each is parked in `await_command`), then release the arena
+    /// registration while the arena is still alive.
+    fn release(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Sender::Running(sender) = &self.sender {
+            sender.abort();
+        }
+        drop(self.arena.take());
+        self.phase = Phase::Done;
+    }
+}
+
+/// The transport's send loop, as far as teardown knows it.
+pub(crate) enum Sender {
+    /// None was spawned.
+    None,
+    /// Spawned, and not yet seen to end.
+    Running(JoinHandle<()>),
+    /// It returned: by the [`Queue::spawn_sender`] contract, nothing it
+    /// sent is still in flight.
+    Returned,
+    /// It ended without returning (a panic, or a cancellation). The unwind
+    /// may have skipped its drain, so sends may still be in flight.
+    Panicked,
+}
+
+impl Sender {
+    /// Whether the sender is still running. Collects a finished task's
+    /// result the first time it is seen, so a panic is told apart from a
+    /// return.
+    pub(crate) fn running(&mut self) -> bool {
+        let Sender::Running(handle) = self else {
+            return false;
+        };
+        if !handle.is_finished() {
+            return true;
+        }
+        // A finished task's output is ready: one poll collects it without
+        // registering a real waker.
+        let mut cx = Context::from_waker(Waker::noop());
+        *self = match Pin::new(handle).poll(&mut cx) {
+            Poll::Ready(Ok(())) => Sender::Returned,
+            Poll::Ready(Err(_)) => Sender::Panicked,
+            Poll::Pending => return true,
+        };
+        false
+    }
+
+    /// Detach a running sender (dropping a `JoinHandle` does not abort its
+    /// task); a finished one is left as it is.
+    pub(crate) fn detach(&mut self) {
+        if let Sender::Running(_) = self {
+            *self = Sender::None;
+        }
+    }
+}
+
+/// Poll `done` every [`QUIESCE_TICK`] until it holds or `budget` runs
+/// out. Returns early, without waiting, if the ring cannot take a timer.
+async fn quiesce(budget: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + budget;
+    while !done() && Instant::now() < deadline {
+        let Ok(tick) = ioutgt_uring::ops::sleep(QUIESCE_TICK) else {
+            return;
+        };
+        let _ = tick.await;
+    }
+}
