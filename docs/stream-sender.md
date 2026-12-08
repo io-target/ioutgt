@@ -44,15 +44,16 @@ are not NVMe-specific, so they live in their own crate.
   (no IO)           (no protocol)
 ```
 
-Per connection, three kinds of task share one `Rc<NvmeTcpQueue>` and
-never call each other:
+Per connection, three kinds of task share one queue's slot engine and
+send list (owned by an `ioutgt_queue::Queue`; the recv and send paths
+reach them through `NvmeTcpQueue`) and never call each other:
 
 ```text
-  recv loop --claim_tag/submit--+        +--complete()-- slot tasks
+  recv loop --claim_tag/submit--+        +--push SendWork-- slot tasks
                                 v        v
                   +-------------------------------+
-                  | NvmeTcpQueue (1 thread, no    |
-                  | locks)                        |
+                  | Queue core + send list        |
+                  | (1 thread, no locks)          |
                   |  SlotArray<Sqe>  slots + tags |
                   |  SendList<SendWork>  FIFO     |
                   +-------------------------------+
@@ -411,15 +412,18 @@ work arriving.**
 
 ## 8. Teardown
 
-Driven by `teardown()` in `crates/ioutgt-nvme-tcp/src/connection.rs`:
+Driven by `Queue::shutdown` (`crates/ioutgt-queue/src/teardown.rs`),
+which `run_queue` in `crates/ioutgt-nvme-tcp/src/connection.rs` calls
+with the socket and the permit:
 
 ```text
   recv loop ends (EOF / error / protocol term)
         |
   quiesce: wait for executing slots == 0
         |
-  queue.close_send()          -> SendList::close()
-  shutdown(fd, SHUT_RDWR)     -> unblocks a send parked on a full socket
+  send.close()                -> SendList::close()
+  unwedge: shutdown(fd, SHUT_RDWR)
+                              -> unblocks a send parked on a full socket
         |
   send_batches() returns (None from next, or a send error)
         |
@@ -428,10 +432,10 @@ Driven by `teardown()` in `crates/ioutgt-nvme-tcp/src/connection.rs`:
         . reap both batches again (covers a batch a send error left
           mid-ship: not on inflight, but may hold notifs)
         |
-  wait for send task to finish
-        |-- finished: queue memory can be freed
-        '-- timeout:  leak the queue and tasks (never free memory the
-                      kernel may still touch)
+  wait for send task to finish (and executing slots == 0 again)
+        |-- finished: queue memory can be freed, then the socket closed
+        '-- timeout:  leak the queue, tasks, socket and permit (never
+                      free memory the kernel may still touch)
 ```
 
 `Drop for StreamSender` has a `debug_assert!` tripwire: `inflight`
@@ -469,9 +473,10 @@ shipped ZC ops without draining, which is a use-after-free risk.
 
 Setup:
 
-1. At queue install (`run_queue`, `connection.rs`), the data pool is
+1. At queue install (`Queue::install`, called by `run_queue` with
+   `send_arena_bytes = 2 * sqsize * ARENA_PER_ITEM`), the data pool is
    registered as one fixed buffer. If that works, the pool reserves
-   `2 * sqsize * ARENA_PER_ITEM` bytes as the send arena.
+   that many bytes as the send arena.
 2. `send_loop` reads `pool.send_arena()`, asserts it is big enough, and
    pairs it with `pool.buf_index()`. If the pool is not registered,
    `pool_arena` is `None`.
@@ -494,8 +499,8 @@ sender.run(fd, send_zc, &queue.nvme.slots, &queue.send,
 
 | Variant | Pushed by | Staged as | `release_class` |
 |---|---|---|---|
-| `Response(c)`, `c.data_len > 0` | `complete()` | C2HData header, payload segs in place, DDGST, capsule (unless elided) | `AtNotif(c.tag)` |
-| `Response(c)`, `c.data_len == 0` | `complete()`, `complete_receiving()` | Capsule only | `AtCqe(c.tag)` |
+| `Response(c)`, `c.data_len > 0` | slot task (`Queue::start`'s exec) | C2HData header, payload segs in place, DDGST, capsule (unless elided) | `AtNotif(c.tag)` |
+| `Response(c)`, `c.data_len == 0` | slot task, `complete_receiving()` | Capsule only | `AtCqe(c.tag)` |
 | `R2t { tag, cid, offset, length }` | `solicit()` (recv path) | R2T PDU | `NoRelease` |
 
 `Completion` is `{ tag, cqe: Cqe, data_len }`. R2Ts go through the

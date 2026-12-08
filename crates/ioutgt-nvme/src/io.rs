@@ -119,7 +119,7 @@ fn checked_len<B: Backend>(backend: &B, sqe: &Sqe) -> Result<(RwCommand, u32), u
 
 // Slot-data borrows held across backend awaits are sound: the slot is
 // `Executing`, so neither the recv path nor the send path touches it
-// until `complete()`; everything is one thread.
+// until its slot task calls `begin_respond`; everything is one thread.
 #[allow(clippy::await_holding_refcell_ref)]
 async fn read<B: Backend>(ctx: &Rc<ConnCtx<B>>, ns: &Namespace<B>, tag: u16, sqe: &Sqe) -> Outcome {
     let cid = sqe.cid.get();

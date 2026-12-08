@@ -5,9 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// RAII guard for the active-connection counter: the count is
 /// incremented by the acceptor before the permit is built, and
-/// decremented here when the connection's `run_queue` returns. This is
-/// how the control thread bounds concurrent connections (and thus total
-/// preallocated queue memory) across queue threads.
+/// decremented here when the permit drops. A transport hands the permit
+/// to `ioutgt-queue`'s `Queue::shutdown` with the connection's other
+/// resources, which drops it once the queue has drained cleanly; a
+/// connection that fails before its queue starts drops it at once, and
+/// one whose queue leaks never returns it. This is how the control
+/// thread bounds concurrent connections (and thus total preallocated
+/// queue memory) across queue threads.
 pub struct ConnPermit(Arc<AtomicUsize>);
 
 impl ConnPermit {

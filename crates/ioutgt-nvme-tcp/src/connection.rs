@@ -1,26 +1,30 @@
-//! Queue-thread connection lifecycle: spin up the queue and its tasks,
-//! drive the connection (Connect, then the recv loop), and tear it down.
+//! Queue-thread connection lifecycle: install the connection's
+//! [`Queue`], drive it (Connect, then the recv loop), and tear it down.
 //! All IO goes through the thread's io_uring reactor.
 //!
-//! The recv state machine (capsule commands with in-capsule or
-//! R2T-solicited data, DDGST verification) lives in [`crate::recv`]; the
-//! ordered send path (C2HData, R2Ts, response capsules) lives in
-//! [`crate::send`]. This module only spawns and joins them.
+//! The queue's lifetime (fixed-buffer registration, one task per command
+//! slot, drain-or-leak teardown) is `ioutgt-queue`'s. The recv state
+//! machine (capsule commands with in-capsule or R2T-solicited data, DDGST
+//! verification) lives in [`crate::recv`]; the ordered send path
+//! (C2HData, R2Ts, response capsules) lives in [`crate::send`]. This
+//! module wires them together.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
-use crate::queue::NvmeTcpQueue;
+use crate::queue::{Completion, NvmeTcpQueue, SendWork};
 use crate::recv::recv_loop;
 use crate::send::{self, ARENA_PER_ITEM};
 use ioutgt_core::backend::Backend;
+use ioutgt_core::pool::BufPool;
+use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
 use ioutgt_core::subsystem::PortConfig;
 use ioutgt_nvme::dispatch::{self, ConnCtx, Role};
 use ioutgt_nvme::fabrics::ConnectData;
 use ioutgt_nvme::spec::Sqe;
+use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
 use ioutgt_uring::ops;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -50,7 +54,8 @@ pub struct QueueConn<B> {
     pub port: Arc<PortConfig<B>>,
     /// Cross-thread controller registry.
     pub registry: Arc<Registry>,
-    /// Active-connection accounting; dropped when this connection ends.
+    /// Active-connection accounting: returned when the queue is torn down
+    /// cleanly, leaked with the queue when it is not.
     pub permit: ConnPermit,
 }
 
@@ -59,6 +64,10 @@ pub struct QueueConn<B> {
 /// `on_ctx` runs once the dispatch context exists — the binary's admin
 /// thread uses it to register live controllers for AER nudges.
 pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<ConnCtx<B>>)) {
+    // From here on the socket and the permit are freed only by
+    // `Queue::shutdown`; see `ConnResources`.
+    let resources = ConnResources(Some((conn.fd, conn.permit)));
+    let fd = resources.raw_fd();
     // Admin: a pool sized so its (synchronous) data leases never block.
     // IO: a shared pool deliberately smaller than depth × MDTS — slots
     // lease on demand and park / fall back under pressure.
@@ -67,60 +76,26 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     } else {
         conn.port.queue_buf_bytes
     };
-    let queue = NvmeTcpQueue::new(conn.qid, conn.sqsize, pool_bytes, conn.sqhd_disabled);
-    // Register the whole data-buffer pool arena as one io_uring fixed buffer,
-    // so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED — the kernel
-    // reuses the pre-pinned mapping instead of mapping the pages every IO.
-    // Best-effort: a no-op on kernels without fixed-buffer support, and the
-    // backend then stays on plain readv/writev. The guard releases the slot
-    // on drop; `teardown` consumes it.
-    let fixed = {
-        let pool = queue.nvme.slots.pool();
-        let (ptr, len) = pool.arena();
-        // SAFETY: the arena is owned by `queue`, which outlives the guard
-        // (`teardown` drops it before returning, or leaks it together with
-        // the queue and arena on timeout).
-        match unsafe { ioutgt_uring::register_fixed_buffer(ptr, len) } {
-            Some(guard) => {
-                let idx = guard.index();
-                pool.set_buf_index(idx);
-                // Reserve the send-path header arena (page-aligned) from the
-                // same registered buffer now, before any slot allocates, so a
-                // contiguous run is guaranteed and arena + payloads share this
-                // buf_index for vectored fixed-buffer ZC sends.
-                let arena_bytes = 2 * usize::from(conn.sqsize) * ARENA_PER_ITEM;
-                let reserved = pool.reserve_arena(arena_bytes).is_some();
-                debug!(
-                    qid = conn.qid,
-                    idx, reserved, "pool buffer registered: fixed disk IO + send arena"
-                );
-                Some(guard)
-            }
-            // Distinguish the two None causes: a full table is a capacity
-            // event worth a warning (the connection loses the optimization);
-            // no kernel support is expected and stays quiet.
-            None if ioutgt_uring::fixed_buffers_supported() => {
-                warn!(
-                    qid = conn.qid,
-                    "fixed-buffer table full; disk IO on plain readv/writev"
-                );
-                None
-            }
-            None => {
-                debug!(
-                    qid = conn.qid,
-                    "no kernel fixed-buffer support; plain readv/writev"
-                );
-                None
-            }
-        }
-    };
-    let fd = conn.fd.as_raw_fd();
-    close_on_poison(&queue, fd);
+    // `install` registers the whole pool arena as one io_uring fixed
+    // buffer, so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED,
+    // and reserves the send path's header arena from it, so arena and
+    // payloads share one buf_index for vectored fixed-buffer ZC sends.
+    let mut q: Queue<Sqe, SendWork> = Queue::install(QueueConfig {
+        qid: conn.qid,
+        sqsize: conn.sqsize,
+        pool_bytes,
+        sqhd_disabled: conn.sqhd_disabled,
+        init: Sqe::zeroed(),
+        send_arena_bytes: 2 * usize::from(conn.sqsize) * ARENA_PER_ITEM,
+        teardown_budget: TEARDOWN_BUDGET,
+    });
+    log_registration(conn.qid, q.core().pool());
+    close_on_poison(q.core(), fd);
+    let queue = NvmeTcpQueue::new(Rc::clone(q.core()), Rc::clone(q.send()));
     let peer = peer_of(fd);
     let ctx = if conn.qid == 0 {
         ConnCtx::new_admin(
-            Rc::clone(&queue.nvme),
+            Rc::clone(q.core()),
             Arc::clone(&conn.port),
             Arc::clone(&conn.registry),
             conn.connect_data,
@@ -128,7 +103,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         )
     } else {
         ConnCtx::new_io(
-            Rc::clone(&queue.nvme),
+            Rc::clone(q.core()),
             Arc::clone(&conn.port),
             Arc::clone(&conn.registry),
             conn.connect_data,
@@ -138,18 +113,28 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 
     on_ctx(&ctx);
 
-    let mut tasks = spawn_slot_tasks(&queue, &ctx);
-    match &ctx.role {
-        Role::Admin(_) => tasks.push(spawn_keepalive_watchdog(Rc::clone(&ctx), fd)),
-        Role::Io(_) => tasks.push(spawn_traffic_beacon(Rc::clone(&ctx), Rc::clone(&queue))),
-    }
-    let send_task = spawn_send_task(
+    // One task per command slot: wait for the tag's next command, execute
+    // it, and queue the completion for the send path.
+    let exec_ctx = Rc::clone(&ctx);
+    q.start(async move |tag, sqe: Sqe| {
+        let outcome = dispatch::execute(&exec_ctx, tag, &sqe).await;
+        SendWork::Response(Completion {
+            tag,
+            cqe: outcome.cqe,
+            data_len: outcome.data_len,
+        })
+    });
+    let aux = match &ctx.role {
+        Role::Admin(_) => spawn_keepalive_watchdog(Rc::clone(&ctx), fd),
+        Role::Io(_) => spawn_traffic_beacon(Rc::clone(&ctx), Rc::clone(&queue)),
+    };
+    q.spawn_sender(send_task(
         Rc::clone(&queue),
         fd,
         conn.hdr_digest,
         conn.data_digest,
         conn.send_zc,
-    );
+    ));
 
     // The Connect command was consumed on the control thread; run it
     // through the normal slot pipeline as this queue's first command.
@@ -177,48 +162,134 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         debug!(qid = conn.qid, "connection closed: {err}");
     }
 
-    teardown(&queue, &ctx, fd, send_task, tasks, fixed).await;
-    // conn.fd drops here, closing the socket; in-flight ops orphan and
-    // drain through the reactor.
+    // Teardown. Stop the watchdog or beacon. The watchdog holds the raw fd,
+    // so it must be gone before the fd can be closed (an aborted task is
+    // never polled again); the beacon has nothing left to do, since
+    // `ctx.close()` below sets the traffic flag itself.
+    aux.abort();
+    // Stop intake: resolve parked AERs (their slots count as executing but
+    // reference no kernel-visible memory), so the drain terminates
+    // promptly.
+    ctx.close();
+    // Wait for executing slots (backend ops reference slot memory), close
+    // the send list, shut the socket down to unwedge a send parked on a
+    // full socket buffer, join the send task; then free the queue, the
+    // socket and the permit — or leak them all on timeout or a send-task
+    // panic.
+    let unwedge = move || {
+        // SAFETY: `Queue::shutdown` runs this before it can drop the
+        // resources, so `fd` is still the connection's socket; shutdown
+        // only signals.
+        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+    };
+    if let Teardown::Leaked {
+        executing,
+        sender_running,
+        sender_panicked,
+    } = q.shutdown(unwedge, resources.into_inner()).await
+    {
+        // A wedged backend op or send, or a send task that panicked past
+        // its drain: the queue, its tasks, the socket and the permit are
+        // leaked rather than freed under a kernel op that may still use
+        // them.
+        warn!(
+            qid = conn.qid,
+            executing,
+            sender_running,
+            sender_panicked,
+            "teardown incomplete; leaking queue and tasks"
+        );
+    }
+    // Tear down the controller when its admin queue dies.
+    if let Role::Admin(admin) = &ctx.role {
+        let cntlid = admin.cntlid.get();
+        if cntlid != 0 {
+            ctx.registry.remove(cntlid);
+            info!(cntlid, "controller removed");
+        }
+    }
+}
+
+/// The connection's socket and permit, until `run_queue` hands them to
+/// `Queue::shutdown`, the one place that may free them.
+///
+/// Once the queue has started, its tasks use the raw fd, and a started
+/// [`Queue`] dropped without `shutdown` (the `run_queue` future dropped
+/// mid-flight, or a panic) leaks those tasks. Dropping this guard leaks the
+/// socket and permit with them: the fd number cannot be reused under a
+/// leaked task, and the permit, never returned, keeps the queue-thread
+/// pool (and so the tasks' `LocalSet`) alive. It does shut the socket
+/// down, which only signals, so the host sees the connection end. The
+/// one exception: once `into_inner` has handed the pair to
+/// `Queue::shutdown`, a `run_queue` dropped before `shutdown` has run its
+/// `unwedge` leaks the socket without shutting it down.
+struct ConnResources(Option<(OwnedFd, ConnPermit)>);
+
+impl ConnResources {
+    /// The socket's raw fd, for the queue's tasks and the poison hook.
+    fn raw_fd(&self) -> RawFd {
+        self.0
+            .as_ref()
+            .map(|(fd, _)| fd.as_raw_fd())
+            .expect("held until into_inner")
+    }
+
+    /// Hand the socket and permit over (to `Queue::shutdown`).
+    fn into_inner(mut self) -> (OwnedFd, ConnPermit) {
+        self.0.take().expect("held until into_inner")
+    }
+}
+
+impl Drop for ConnResources {
+    fn drop(&mut self) {
+        if let Some(resources) = self.0.take() {
+            // SAFETY: the fd is open (it is leaked just below, never
+            // closed); shutdown only signals.
+            unsafe { libc::shutdown(resources.0.as_raw_fd(), libc::SHUT_RDWR) };
+            std::mem::forget(resources);
+        }
+    }
+}
+
+/// Log how the pool-arena registration went. Only a full table is worth a
+/// warning (the connection loses the optimization); no kernel support is
+/// expected and stays quiet.
+fn log_registration(qid: u16, pool: &BufPool) {
+    match pool.buf_index() {
+        Some(idx) => {
+            let reserved = pool.send_arena().is_some();
+            debug!(
+                qid,
+                idx, reserved, "pool buffer registered: fixed disk IO + send arena"
+            );
+        }
+        None if ioutgt_uring::fixed_buffers_supported() => {
+            warn!(
+                qid,
+                "fixed-buffer table full; disk IO on plain readv/writev"
+            );
+        }
+        None => debug!(qid, "no kernel fixed-buffer support; plain readv/writev"),
+    }
 }
 
 /// Shut the socket down as soon as the queue is poisoned, so a recv loop
-/// parked on the socket completes and the normal teardown runs. Cleared at
-/// the start of `teardown`, before the fd can be closed.
-fn close_on_poison(queue: &NvmeTcpQueue, fd: RawFd) {
+/// parked on the socket completes and the normal teardown runs.
+/// `Queue::shutdown` (or the `Queue`'s drop) disarms it before the fd can
+/// be closed.
+fn close_on_poison(queue: &QueueCore<Sqe>, fd: RawFd) {
     queue.set_poison_hook(Some(Box::new(move || {
-        // SAFETY: the hook is cleared before the fd is closed, so `fd` is
+        // SAFETY: the hook is disarmed before the fd is closed, so `fd` is
         // still the connection's socket; shutdown only signals.
         unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
     })));
-}
-
-/// One persistent task per command slot: each waits for its tag's next
-/// command, executes it, and posts the completion.
-fn spawn_slot_tasks<B: Backend>(
-    queue: &Rc<NvmeTcpQueue>,
-    ctx: &Rc<ConnCtx<B>>,
-) -> Vec<JoinHandle<()>> {
-    (0..queue.sqsize)
-        .map(|tag| {
-            let queue = Rc::clone(queue);
-            let ctx = Rc::clone(ctx);
-            tokio::task::spawn_local(async move {
-                loop {
-                    let sqe = queue.await_command(tag).await;
-                    let outcome = dispatch::execute(&ctx, tag, &sqe).await;
-                    queue.complete(tag, outcome.cqe, outcome.data_len);
-                }
-            })
-        })
-        .collect()
 }
 
 /// Keep-alive watchdog (admin queues): close the socket when the host
 /// goes silent past KATO + grace, which unwinds the whole connection.
 /// "Silent" counts traffic on the controller's IO queues too — see
 /// [`spawn_traffic_beacon`] and `AdminState::keepalive_expired`.
-fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: i32) -> JoinHandle<()> {
+fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: RawFd) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
         loop {
             let Role::Admin(admin) = &ctx.role else {
@@ -238,8 +309,9 @@ fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: i32) -> JoinHan
                     silent_ms = silent,
                     "keep-alive expired; closing connection"
                 );
-                // SAFETY: fd is valid for the connection's lifetime;
-                // shutdown only signals, never frees.
+                // SAFETY: the fd is closed only after `run_queue` has
+                // aborted this task (or never: `ConnResources` leaks it if
+                // `run_queue` is dropped first); shutdown only signals.
                 unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
                 return;
             }
@@ -296,121 +368,24 @@ fn spawn_traffic_beacon<B: Backend>(
     })
 }
 
-/// Send path. Held separately from the slot tasks: teardown must join
-/// it (the gather send references slot buffers) before freeing the
-/// queue.
-fn spawn_send_task(
+/// Send path, run as the queue's sender: `Queue::shutdown` joins it
+/// before freeing anything its gather send references.
+async fn send_task(
     queue: Rc<NvmeTcpQueue>,
-    fd: i32,
+    fd: RawFd,
     hdr_digest: bool,
     data_digest: bool,
     send_zc: bool,
-) -> JoinHandle<()> {
-    tokio::task::spawn_local(async move {
-        if let Err(err) = send::send_loop(&queue, fd, hdr_digest, data_digest, send_zc).await {
-            debug!(qid = queue.qid, "send loop ended: {err}");
-            // A dead send path leaves the connection half-alive:
-            // the recv loop keeps accepting commands whose
-            // responses can never ship, and the host only notices
-            // at its IO timeout (~30 s). Shut the socket down so
-            // the recv loop sees EOF and teardown runs now.
-            // SAFETY: fd is valid for the connection's lifetime;
-            // shutdown only signals, never frees.
-            unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
-        }
-    })
-}
-
-/// Poll `done` every 2 ms for up to 10 s; each call gets its own
-/// budget. The teardown quiesce primitive.
-async fn quiesce(mut done: impl FnMut() -> bool) {
-    let mut waited = 0u32;
-    while !done() && waited < 10_000 {
-        match ops::sleep(Duration::from_millis(2)) {
-            Ok(sleep) => {
-                let _ = sleep.await;
-            }
-            Err(_) => break,
-        }
-        waited += 2;
-    }
-}
-
-/// Post-recv teardown: quiesce executing slots and the send task, then
-/// abort the per-tag tasks — or leak everything on timeout.
-async fn teardown<B: Backend>(
-    queue: &Rc<NvmeTcpQueue>,
-    ctx: &Rc<ConnCtx<B>>,
-    fd: i32,
-    send_task: JoinHandle<()>,
-    tasks: Vec<JoinHandle<()>>,
-    fixed: Option<ioutgt_uring::FixedBuffer>,
 ) {
-    // Disarm the poison hook before the fd can be closed: a leaked task
-    // poisoning later must never shutdown a reused fd number.
-    queue.set_poison_hook(None);
-    // Resolve parked AERs (their slots count as executing but reference
-    // no kernel-visible memory) so the drain below terminates promptly.
-    ctx.close();
-
-    // Backend ops in flight reference slot memory: wait for executing
-    // slots to finish before aborting tasks and freeing the queue.
-    quiesce(|| queue.executing() == 0).await;
-    // Stop the send task and wait for any in-flight send op before
-    // anything it references is freed. shutdown() unwedges a send
-    // parked on a full socket buffer; close_send() unparks an idle
-    // send loop.
-    queue.close_send();
-    // SAFETY: fd is valid for the connection's lifetime; shutdown only
-    // signals, never frees.
-    unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
-    // Own budget: the executing drain may have spent all of its wait,
-    // and the send task needs at least one poll cycle to observe
-    // close_send/shutdown.
-    quiesce(|| send_task.is_finished()).await;
-    if queue.executing() > 0 || !send_task.is_finished() {
-        // A wedged backend op: leak the queue AND the slot tasks rather
-        // than free memory the kernel may still write to. A suspended
-        // backend future can own a private buffer (e.g. the write-zeroes
-        // fallback chunk) referenced by an in-flight raw kernel op;
-        // aborting the task would drop and free that buffer mid-DMA.
-        // Leaking the tasks keeps every such future — and its buffer —
-        // alive for the process's remaining lifetime. The same applies
-        // to the send task: its in-flight gather op references slot
-        // buffers and the batch arena.
-        warn!(
-            qid = queue.qid,
-            executing = queue.executing(),
-            "teardown timeout; leaking queue and tasks"
-        );
-        std::mem::forget(Rc::clone(queue));
-        std::mem::forget(send_task);
-        for task in tasks {
-            std::mem::forget(task);
-        }
-        // The kernel may still reference the pinned arena: keep it registered
-        // (but release the guard's reactor reference).
-        if let Some(fixed) = fixed {
-            fixed.leak();
-        }
-    } else {
-        send_task.abort();
-        for task in &tasks {
-            task.abort();
-        }
-        // All ops have drained: release the pool's fixed-buffer slot so the
-        // index is reusable before the queue (and its arena) is freed on
-        // return. The leak branch above intentionally keeps it pinned.
-        queue.nvme.slots.pool().take_buf_index();
-        drop(fixed);
-    }
-    // Tear down the controller when its admin queue dies.
-    if let Role::Admin(admin) = &ctx.role {
-        let cntlid = admin.cntlid.get();
-        if cntlid != 0 {
-            ctx.registry.remove(cntlid);
-            info!(cntlid, "controller removed");
-        }
+    if let Err(err) = send::send_loop(&queue, fd, hdr_digest, data_digest, send_zc).await {
+        debug!(qid = queue.qid, "send loop ended: {err}");
+        // A dead send path leaves the connection half-alive: the recv
+        // loop keeps accepting commands whose responses can never ship,
+        // and the host only notices at its IO timeout (~30 s). Shut the
+        // socket down so the recv loop sees EOF and teardown runs now.
+        // SAFETY: the fd is closed only after this task has finished (or
+        // never, if the queue leaks); shutdown only signals, never frees.
+        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
     }
 }
 
@@ -448,27 +423,187 @@ fn peer_of(fd: std::os::fd::RawFd) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::io::{ErrorKind, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
+    use ioutgt_backend::AnyBackend;
     use ioutgt_core::slotq::{SlotState, Violation};
+    use ioutgt_core::subsystem::TransportType;
+    use ioutgt_uring::{QueueRuntime, RingConfig};
+    use tokio::task::JoinHandle;
+    use zerocopy::FromZeros;
 
     use super::*;
+
+    fn violation() -> Violation {
+        Violation {
+            tag: 0,
+            op: "test",
+            found: SlotState::Free,
+        }
+    }
 
     #[test]
     fn poison_shuts_down_socket() {
         let (a, mut b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let queue = NvmeTcpQueue::new(1, 4, 4096, false);
-        close_on_poison(&queue, a.as_raw_fd());
-        queue.poison(Violation {
-            tag: 0,
-            op: "test",
-            found: SlotState::Free,
-        });
+        let core = QueueCore::new(1, 4, 4096, false, Sqe::zeroed());
+        close_on_poison(&core, a.as_raw_fd());
+        core.poison(violation());
         let mut buf = [0u8; 1];
         assert_eq!(b.read(&mut buf).unwrap(), 0);
+    }
+
+    /// An IO-queue connection on one end of a socket pair: the conn, the
+    /// non-blocking peer end (the host), and the counter its permit holds.
+    fn io_conn() -> (QueueConn<AnyBackend>, UnixStream, Arc<AtomicUsize>) {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let active = Arc::new(AtomicUsize::new(1));
+        // No subsystems: the Connect fails, but still gets a response.
+        let port = Arc::new(PortConfig {
+            traddr: String::new(),
+            trsvcid: String::new(),
+            trtype: TransportType::Tcp,
+            max_qid: 1,
+            io_queue_size: 4,
+            queue_buf_bytes: 16 * ioutgt_core::pool::PAGE,
+            recv_buf_bytes: 0,
+            poll: false,
+            subsystems: BTreeMap::new(),
+        });
+        let conn = QueueConn {
+            fd: OwnedFd::from(ours),
+            hdr_digest: false,
+            data_digest: false,
+            qid: 1,
+            sqsize: 4,
+            sqhd_disabled: false,
+            send_zc: false,
+            connect_sqe: Sqe::zeroed(),
+            connect_data: Box::new(ConnectData::new_zeroed()),
+            port,
+            registry: Registry::new(1, 0xffef),
+            permit: ConnPermit::new(Arc::clone(&active)),
+        };
+        (conn, peer, active)
+    }
+
+    /// Identity (device, inode) of the open file `fd` names, so a test can
+    /// tell "still our socket" from "closed and the number reused".
+    fn file_id(fd: RawFd) -> Option<(u64, u64)> {
+        // SAFETY: a zeroed `stat` is a valid buffer for fstat to fill.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` is a valid, writable `stat`; a closed fd only fails.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        Some((st.st_dev, st.st_ino))
+    }
+
+    /// Run `step` every millisecond on the ring until it returns `Some`,
+    /// failing after 5 s instead of hanging the suite.
+    async fn poll_until<T>(what: &str, mut step: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(v) = step() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            ops::sleep(Duration::from_millis(1))
+                .expect("sleep op")
+                .await
+                .expect("sleep");
+        }
+    }
+
+    /// Wait until the target has sent the host something (the Connect
+    /// response).
+    async fn await_response(peer: &mut UnixStream) {
+        let mut buf = [0u8; 64];
+        poll_until("the Connect response", || match peer.read(&mut buf) {
+            Ok(0) => panic!("EOF before the Connect response"),
+            Ok(_) => Some(()),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+            Err(e) => panic!("read: {e}"),
+        })
+        .await;
+    }
+
+    /// Wait until the host side reads EOF: the target shut the socket
+    /// down or closed it.
+    async fn await_eof(peer: &mut UnixStream) {
+        let mut buf = [0u8; 64];
+        poll_until("EOF", || match peer.read(&mut buf) {
+            Ok(0) => Some(()),
+            Ok(_) => None,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => None,
+            Err(e) => panic!("read: {e}"),
+        })
+        .await;
+    }
+
+    async fn await_finished(task: &JoinHandle<()>) {
+        poll_until("run_queue to end", || task.is_finished().then_some(())).await;
+    }
+
+    #[test]
+    fn poisoned_parked_recv_tears_down_and_returns_permit() {
+        let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+        rt.block_on(async {
+            let (conn, mut peer, active) = io_conn();
+            let core = Rc::new(RefCell::new(None));
+            let task = tokio::task::spawn_local(run_queue(conn, {
+                let core = Rc::clone(&core);
+                move |ctx| *core.borrow_mut() = Some(Rc::clone(&ctx.queue))
+            }));
+            // The response shows the slot task and the sender ran; the
+            // recv loop is parked on the socket by now.
+            await_response(&mut peer).await;
+            let core = core.borrow_mut().take().expect("on_ctx ran");
+
+            core.poison(violation());
+            await_finished(&task).await;
+            assert_eq!(
+                active.load(Ordering::Relaxed),
+                0,
+                "a clean teardown returns the permit"
+            );
+            await_eof(&mut peer).await;
+        });
+    }
+
+    #[test]
+    fn cancelled_run_queue_leaks_socket_and_permit() {
+        let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+        rt.block_on(async {
+            let (conn, mut peer, active) = io_conn();
+            let fd = conn.fd.as_raw_fd();
+            let id = file_id(fd).expect("socket open");
+            let task = tokio::task::spawn_local(run_queue(conn, |_| {}));
+            await_response(&mut peer).await;
+
+            // Dropped mid-recv: the started queue leaks with its tasks,
+            // which still use the raw fd.
+            task.abort();
+            await_finished(&task).await;
+            assert_eq!(
+                active.load(Ordering::Relaxed),
+                1,
+                "the permit leaks with the queue"
+            );
+            assert_eq!(
+                file_id(fd),
+                Some(id),
+                "the socket leaks with the queue: its fd number is not reused"
+            );
+            // Shut down, though, so the host sees the connection end.
+            await_eof(&mut peer).await;
+        });
     }
 }

@@ -22,7 +22,7 @@ what each side does, and why ioutgt differs. For *what is missing* and
 |---|---|---|
 | Per-command state | `struct nvmet_req` inside `nvmet_tcp_cmd`; `nvmet_tcp_alloc_cmds` preallocates `2 × sqsize` per queue | `Slot<Sqe>` array sized from the negotiated sqsize, preallocated at queue install |
 | Execution model | explicit state machine, driven from work-queue context | one persistent async task per tag: await command → dispatch → complete |
-| Flow | `nvmet_req_init` → `req->execute()` → `nvmet_req_complete` | `claim_tag`/`submit` → `await_command` → `dispatch::execute` → `complete()` |
+| Flow | `nvmet_req_init` → `req->execute()` → `nvmet_req_complete` | `claim_tag`/`submit` → `await_command` → `dispatch::execute` → `begin_respond` + push `SendWork` |
 | CID handling | lookup by command index | TCP transfer tag = slot index; the host CID is stored and echoed, never looked up |
 | SQ head | `nvmet_update_sq_head`: `try_cmpxchg` loop | plain `Cell<u16>` |
 | Completions to send side | lock-free `llist` (`resp_list`) | queue-local `SendList<SendWork>` |
