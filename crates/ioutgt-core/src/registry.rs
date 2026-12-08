@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 /// A controller's liveness, shared by its admin queue and every IO queue
 /// (one `Arc` per controller, handed out by the [`Registry`]).
@@ -20,17 +20,18 @@ use std::sync::{Arc, Mutex};
 ///   have seen commands; the admin queue's keep-alive check
 ///   [`take_traffic`](Self::take_traffic)s it and treats a set flag as "the
 ///   host is alive", exactly as nvmet's `reset_tbkas` does.
-/// - `gone`: set when the controller is removed from the registry, so a
-///   queue holding a clone learns its controller is gone without a
-///   registry lookup.
+/// - `gone`: set when the controller goes away: its admin queue closes,
+///   its keep-alive expires, or it leaves the registry. Every IO queue's
+///   liveness tick reads it and closes the queue, so the controller's
+///   queues follow it down without a registry lookup.
 ///
 /// Touched only on the control and timer paths (Connect, Get/Set
-/// Features, keep-alive ticks, teardown), never per command: each submit
+/// Features, liveness ticks, teardown), never per command: each submit
 /// marks only its queue's thread-local activity flag
 /// ([`SlotArray::take_activity`](crate::slotq::SlotArray::take_activity)),
-/// which the queue publishes here at most once per keep-alive tick. "Was there
-/// traffic since the last check" is all the keep-alive check asks. No
-/// data is published through these fields, so every access is
+/// which the queue publishes here at most once per liveness tick. "Was
+/// there traffic since the last check" is all the keep-alive check asks.
+/// No data is published through these fields, so every access is
 /// `Relaxed`.
 #[derive(Debug, Default)]
 pub struct Liveness {
@@ -69,7 +70,7 @@ impl Liveness {
         self.traffic.swap(false, Ordering::Relaxed)
     }
 
-    /// Record that the controller is gone (removed from the registry).
+    /// Record that the controller is gone, so its IO queues close.
     pub fn mark_gone(&self) {
         self.gone.store(true, Ordering::Relaxed);
     }
@@ -212,7 +213,13 @@ impl Registry {
         None
     }
 
-    /// Validate an IO-queue Connect: cntlid exists, same host, qid fresh.
+    /// Validate an IO-queue Connect: cntlid exists and is not gone, same
+    /// host, qid fresh.
+    ///
+    /// A controller marked gone (its admin queue is closing, or was
+    /// abandoned) stays in the map until it is removed; a Connect to it
+    /// gets the unknown-controller refusal, so no queue attaches to a
+    /// controller that is going away.
     pub fn install_io_queue(
         &self,
         cntlid: u16,
@@ -223,6 +230,7 @@ impl Registry {
         let entry = inner
             .controllers
             .get_mut(&cntlid)
+            .filter(|entry| !entry.liveness.is_gone())
             .ok_or(IoConnectError::UnknownController)?;
         if entry.hostnqn != hostnqn {
             return Err(IoConnectError::HostMismatch);
@@ -255,6 +263,24 @@ impl Registry {
         Some(entry)
     }
 
+    /// [`remove`](Self::remove) for a path that may run while the thread
+    /// unwinds (a connection's leak guard): it never blocks and never
+    /// panics. A lock held by another thread at that instant leaves the
+    /// entry in place and returns `None`; the caller marks the
+    /// [`Liveness`] it holds gone itself, so the IO queues follow either
+    /// way. A poisoned lock is recovered: no section that holds it leaves
+    /// the map half-updated.
+    pub fn try_remove(&self, cntlid: u16) -> Option<ControllerEntry> {
+        let mut inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let entry = inner.controllers.remove(&cntlid)?;
+        entry.liveness.mark_gone();
+        Some(entry)
+    }
+
     /// This controller's shared [`Liveness`] (the admin queue picks it up
     /// right after [`allocate`](Self::allocate); IO queues get it from
     /// their [`install_io_queue`](Self::install_io_queue) entry).
@@ -265,16 +291,6 @@ impl Registry {
             .controllers
             .get(&cntlid)
             .map(|entry| Arc::clone(&entry.liveness))
-    }
-
-    /// Whether a controller is still live (IO-queue liveness watchdogs poll
-    /// this to follow their controller down when its admin queue is gone).
-    pub fn contains(&self, cntlid: u16) -> bool {
-        self.inner
-            .lock()
-            .expect("registry poisoned")
-            .controllers
-            .contains_key(&cntlid)
     }
 
     /// Number of live controllers.
@@ -493,6 +509,55 @@ mod tests {
         assert!(!liveness.is_gone());
         registry.remove(a).unwrap();
         assert!(liveness.is_gone(), "a held clone sees the controller go");
+    }
+
+    /// A controller marked gone (its admin queue is closing, or was
+    /// abandoned while the registry lock was busy) stays in the registry
+    /// until it is removed. An IO-queue Connect to it in that window is
+    /// refused like one to an unknown controller, and attaches nothing.
+    #[test]
+    fn io_connect_to_gone_controller_refused() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        let a = registry
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .unwrap();
+        registry.liveness(a).unwrap().mark_gone();
+        assert_eq!(
+            registry.install_io_queue(a, "nqn.host", qi(1)).unwrap_err(),
+            IoConnectError::UnknownController
+        );
+        let qids: Vec<u16> = registry.snapshot()[0]
+            .queues
+            .iter()
+            .map(|q| q.qid)
+            .collect();
+        assert_eq!(qids, [0], "no queue attached to the gone controller");
+    }
+
+    #[test]
+    fn try_remove_never_blocks_or_panics() {
+        let registry = Registry::new(1, super::CNTLID_MAX);
+        let a = registry
+            .allocate("nqn.test", "nqn.host", 4, 5000, qi(0), false)
+            .unwrap();
+        let liveness = registry.liveness(a).unwrap();
+
+        // Busy lock: no wait, nothing removed.
+        let held = registry.inner.lock().unwrap();
+        assert!(registry.try_remove(a).is_none());
+        drop(held);
+        assert_eq!(registry.len(), 1);
+        assert!(!liveness.is_gone());
+
+        // Poisoned lock: removed all the same, no panic.
+        let poison = std::panic::catch_unwind(|| {
+            let _held = registry.inner.lock().unwrap();
+            panic!("poison the registry");
+        });
+        assert!(poison.is_err());
+        assert_eq!(registry.try_remove(a).map(|e| e.cntlid), Some(a));
+        assert!(liveness.is_gone(), "removal marks the liveness gone");
+        assert!(registry.try_remove(a).is_none(), "already gone");
     }
 
     #[test]

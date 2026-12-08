@@ -74,8 +74,9 @@ IO: reactor + op futures + gather-send mechanics, zero protocol
 knowledge). `ioutgt-nvme` layers the NVMe protocol on the engine:
 sans-IO codec modules (bytes ↔ structs — shared by target, test
 client, and the decoder fuzz test) plus command execution (dispatch,
-admin/IO handlers, fabrics, CC/CSTS register state), mirroring kernel
-nvmet's `core.c`. `ioutgt-stream` is the
+admin/IO handlers, fabrics, CC/CSTS register state, and controller
+liveness — keep-alive, TBKAS and the controller-gone fan-out, one tick
+shared by both transports), mirroring kernel nvmet's `core.c`. `ioutgt-stream` is the
 transport-shared, ZC-aware gather-send harness `StreamSender`, layered
 above core + uring (walked end to end in `docs/stream-sender.md`).
 `ioutgt-queue`, also above core + uring, is the transport-shared queue

@@ -33,8 +33,9 @@ use ioutgt_core::pool::MAX_SEGS;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
 use ioutgt_core::subsystem::PortConfig;
-use ioutgt_nvme::dispatch::{self, ConnCtx, Role};
+use ioutgt_nvme::dispatch::{self, ConnCtx};
 use ioutgt_nvme::fabrics::ConnectData;
+use ioutgt_nvme::liveness::Verdict;
 use ioutgt_nvme::spec::Sqe;
 use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
 use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
@@ -75,8 +76,9 @@ const CQE_LEN: usize = 16;
 /// against event-delivery bugs below us (rxe has priors; userspace has no
 /// IB_CQ_REPORT_MISSED_EVENTS to detect a miss) — 1 s keeps it well under the
 /// keep-alive timeout so a stranded completion can never starve the controller
-/// into a host-side reset, and it also paces the KATO watchdog (every 2nd
-/// tick ≈ 2 s).
+/// into a host-side reset, and it also paces the controller-liveness tick
+/// (run on the first backstop after each `liveness_interval`, and on any
+/// backstop that finds an IO queue's controller gone).
 const BACKSTOP: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Poll-mode spin-down hysteresis: after the queue drains idle, keep spinning
@@ -281,8 +283,9 @@ pub struct RdmaQueue {
     /// Park-probe rendezvous (see [`ProbeShared`]); the probe itself is
     /// registered by [`Self::reap`] and removed at its exits.
     probe: Rc<ProbeShared>,
-    /// Backstop ticks since start; rate-gates the keep-alive watchdog.
-    watchdog_tick: u32,
+    /// When the controller-liveness tick last ran; the backstop runs it
+    /// again once `liveness_interval` has passed.
+    last_liveness: std::time::Instant,
 }
 
 // Capsule/CQE lengths are small compile-time constants and slot tags fit u16
@@ -371,7 +374,7 @@ impl RdmaQueue {
             core,
             wr,
             probe: Rc::new(ProbeShared::default()),
-            watchdog_tick: 0,
+            last_liveness: std::time::Instant::now(),
         })
     }
 
@@ -539,46 +542,36 @@ impl RdmaQueue {
         Ok(false)
     }
 
-    /// Keep-alive / controller-liveness watchdog, run on the backstop cadence
-    /// (checked every 2nd tick ≈ 2 s). The RDMA path has no socket death to
-    /// unwind a vanished host, so without this a dead host leaks every QP it
-    /// had (observed: an aborted connect left 17 QPs in RTS). Returns `true`
-    /// when the queue must tear down:
-    ///  - admin queue: the host has been silent past KATO×2 + grace — mirrors
-    ///    nvmet's keep-alive timer and the TCP path's watchdog (`last_heard`
-    ///    is bumped by every dispatched command; kato 0 = disabled, e.g. a
-    ///    persistent discovery controller);
-    ///  - IO queue: its controller is gone from the registry (the admin
-    ///    queue's teardown removed it), so it follows the controller down.
-    fn watchdog(&mut self, ctx: &Rc<ConnCtx<AnyBackend>>) -> bool {
-        self.watchdog_tick = self.watchdog_tick.wrapping_add(1);
-        if !self.watchdog_tick.is_multiple_of(2) {
+    /// The controller-liveness tick (`ioutgt_nvme::liveness`), run from the
+    /// backstop once `liveness_interval` has passed since the last one: at
+    /// most once per `BACKSTOP`, so with a short KATO every backstop. Between
+    /// ticks an IO queue still checks on every backstop whether its
+    /// controller is gone (one relaxed load), so it follows within a
+    /// backstop rather than an interval (up to 5 s). The RDMA path has no
+    /// socket death to unwind a vanished host, so without the tick a dead
+    /// host leaks every QP it had (observed: an aborted connect left 17 QPs
+    /// in RTS). Hands the queue's activity since the last tick to the
+    /// controller (traffic-based keep-alive), and returns `true` when the
+    /// queue must tear down:
+    ///  - admin queue: keep-alive expired (the controller is marked gone);
+    ///  - IO queue: its controller is gone (its admin queue closed or
+    ///    expired), so it follows it down.
+    fn liveness(&mut self, ctx: &Rc<ConnCtx<AnyBackend>>) -> bool {
+        if self.last_liveness.elapsed() < ctx.liveness_interval() && !ctx.controller_gone() {
             return false;
         }
-        match &ctx.role {
-            Role::Admin(admin) => {
-                if let Some(silent) = admin.keepalive_expired() {
-                    tracing::info!(
-                        cntlid = admin.cntlid.get(),
-                        silent_ms = silent,
-                        "nvme-rdma: keep-alive expired; tearing down controller"
-                    );
-                    return true;
-                }
-            }
-            Role::Io(io) => {
-                let cntlid = io.cntlid.get();
-                if cntlid != 0 && !ctx.registry.contains(cntlid) {
-                    tracing::info!(
-                        cntlid,
-                        qid = self.core.qid,
-                        "nvme-rdma: controller gone; tearing down io queue"
-                    );
-                    return true;
-                }
-            }
+        self.last_liveness = std::time::Instant::now();
+        let verdict = ctx.liveness_tick(self.core.slots.take_activity());
+        if verdict == Verdict::Alive {
+            return false;
         }
-        false
+        tracing::info!(
+            qid = self.core.qid,
+            cntlid = self.core.stats.cntlid.get(),
+            ?verdict,
+            "nvme-rdma: closing queue"
+        );
+        true
     }
 
     /// Bootstrap-only: park on the completion channel until a completion of
@@ -765,21 +758,30 @@ impl RdmaQueue {
     /// Move the QP to the error state. This only signals; nothing is freed.
     /// The NIC flushes every posted WR and stops touching this queue's
     /// buffers, and the host's next send is never acknowledged, so the host
-    /// sees the queue fail, as it does when the QP is destroyed. Idempotent; a
-    /// failure is only logged, since the QP is being torn down either way.
+    /// sees the queue fail, as it does when the QP is destroyed. Idempotent.
+    /// A failure is logged as a warning, not returned: the QP is being torn
+    /// down either way, but on the leak path the halt is the only thing
+    /// that ends the queue for the host, so a failed one must be visible.
     fn halt(&mut self) {
+        /// `ibv_modify_qp`'s attribute mask (a C `int`) for a state-only
+        /// change. Converted at compile time, so it cannot silently become
+        /// a different mask.
+        const STATE_MASK: i32 = {
+            let bits = ibv_qp_attr_mask::IBV_QP_STATE.0;
+            assert!(bits <= i32::MAX as u32, "IBV_QP_STATE fits a C int");
+            bits as i32
+        };
         // SAFETY: an all-zero `ibv_qp_attr` is a valid value (plain C data);
         // only `qp_state` is read, per the mask below.
         let mut attr: ibv_qp_attr = unsafe { std::mem::zeroed() };
         attr.qp_state = ibv_qp_state::IBV_QPS_ERR;
-        let mask = i32::try_from(ibv_qp_attr_mask::IBV_QP_STATE.0).unwrap_or(1);
         // SAFETY: the QP is live (owned by `self`); `ibv_modify_qp` reads
         // `attr` during the call only. Raw rather than sideway's `modify`,
         // whose error path can panic, since this also runs from a `Drop`
         // during unwinding.
-        let rc = unsafe { ibv_modify_qp(self.verbs.qp.qp().as_ptr(), &mut attr, mask) };
+        let rc = unsafe { ibv_modify_qp(self.verbs.qp.qp().as_ptr(), &mut attr, STATE_MASK) };
         if rc != 0 {
-            tracing::debug!(
+            tracing::warn!(
                 qid = self.core.qid,
                 rc,
                 "nvme-rdma: moving the QP to the error state failed"
@@ -870,11 +872,12 @@ impl RdmaQueue {
 
     /// One backstop-timer tick: re-arm the CQ, drain any completion whose
     /// comp-channel event was lost, re-arm the timer, and — on a healthy poll —
-    /// run the keep-alive watchdog. Returns the reap-loop step (`Ok(true)` =
-    /// tear down). Split out of the `reap` select arm so the fallible steps can
-    /// use `?` here: the arm itself stays `?`-free, so every exit leaves through
-    /// the loop's `break` and the violation log after it, and forwards to this
-    /// helper, letting the result flow through `step`. See the backstop arm for the
+    /// run the controller-liveness tick when it is due. Returns the reap-loop
+    /// step (`Ok(true)` = tear down). Split out of the `reap` select arm so
+    /// the fallible steps can use `?` here: the arm itself stays `?`-free, so
+    /// every exit leaves through the loop's `break` and the violation log
+    /// after it, and forwards to this helper, letting the result flow through
+    /// `step`. See the backstop arm for the
     /// missed-events rationale. On the `?` error paths the timer is left unreset,
     /// which is harmless — an error breaks the reap loop, which drops it.
     fn backstop_tick(
@@ -888,20 +891,21 @@ impl RdmaQueue {
         // Reset the persistent timer only after firing (a busy select! cannot
         // starve it, since it is not rebuilt every wake).
         backstop.set(ioutgt_uring::ops::sleep(BACKSTOP)?);
-        // Piggyback the keep-alive / controller-liveness watchdog on the backstop
-        // cadence (see [`Self::watchdog`]); skip it on a peer-gone poll.
+        // Piggyback the controller-liveness tick on the backstop cadence (see
+        // [`Self::liveness`]); skip it on a peer-gone poll.
         if stop {
             Ok(true)
         } else {
-            Ok(self.watchdog(ctx))
+            Ok(self.liveness(ctx))
         }
     }
 
     /// The reap loop: process capsules, completions and finished responses
     /// until the QP errors (peer disconnect), `stop` fires (CM Disconnected),
-    /// the watchdog trips, the queue is poisoned, or a fatal error. It frees
-    /// nothing: the caller tears down whatever ended it. The park probe it
-    /// installs is removed on every exit, a dropped future's included.
+    /// the liveness tick closes the queue, the queue is poisoned, or a fatal
+    /// error. It frees nothing: the caller tears down whatever ended it. The
+    /// park probe it installs is removed on every exit, a dropped future's
+    /// included.
     ///
     /// `poll` selects poll mode (`--poll`, IO queues only; see
     /// [`Self::install_park_probe`]).
@@ -1224,8 +1228,8 @@ pub struct RdmaConn {
 /// Until the queue starts, an error return releases everything: the verbs
 /// resources, then the queue and its arena, then the permit. From then on
 /// there is one exit, whatever ends the reap loop: `close_queue` closes the
-/// context, removes an admin queue's controller, and drains the queue or leaks
-/// it.
+/// context, drains the queue or leaks it, and then removes an admin queue's
+/// controller.
 pub async fn run_conn(
     conn: RdmaConn,
     on_ctx: impl FnOnce(&Rc<ConnCtx<AnyBackend>>),
@@ -1342,6 +1346,12 @@ pub async fn run_conn(
         ConnCtx::new_io(Rc::clone(q.core()), port, registry, connect_data, peer)
     };
     on_ctx(&ctx);
+    // Should this future be dropped before `close_queue` retires the
+    // controller (a panic, or a cancellation), the queue leaks (see
+    // `ConnResources`), and this abandons the controller: marks it gone, so
+    // its IO queues close, and removes it from the registry if that cannot
+    // block or panic.
+    let _abandon = ctx.abandon_on_drop();
 
     // From here on the verbs resources and the permit are freed only by
     // `Queue::shutdown`; see `ConnResources`.
@@ -1387,12 +1397,15 @@ fn start_queue(q: &mut Queue<Sqe, RdmaResp>, ctx: &Rc<ConnCtx<AnyBackend>>) {
 
 /// The one exit of a connection whose queue has started, whatever ended its
 /// reap loop, an error included (a failed response post or a fatal capsule
-/// must not leave a ghost controller behind): stop intake, take the
-/// controller down with its admin queue, then drain the queue or leak it.
+/// must not leave a ghost controller behind): stop intake, drain the queue
+/// or leak it, then take the controller down with its admin queue.
 ///
-/// The controller leaves the registry before the drain, so the IO queues'
-/// watchdogs see it gone and follow promptly; an abruptly vanished host sends
-/// no per-queue DREQs. Generic over the resources so the path can be tested
+/// `ctx.close()` marks an admin queue's controller gone before the drain, so
+/// its IO queues follow on their next liveness tick; an abruptly vanished
+/// host sends no per-queue DREQs. The controller leaves the registry only
+/// after the drain (nvmet's order); a Connect that the drain lets run is
+/// refused (the queue is closing), so it creates none. Generic over the
+/// resources so the path can be tested
 /// without verbs; `run_conn` passes `(RdmaQueue, ConnPermit)`.
 ///
 /// The resources come as a closure called only as `Queue::shutdown`'s
@@ -1405,17 +1418,14 @@ async fn close_queue<R>(
 ) -> Teardown {
     tracing::debug!(qid = ctx.queue.qid, "nvme-rdma: queue teardown");
     // Stop intake: resolve parked AERs (their slots count as executing), so
-    // the drain terminates promptly.
+    // the drain terminates promptly, and mark an admin queue's controller
+    // gone.
     ctx.close();
-    if let Role::Admin(admin) = &ctx.role {
-        let cntlid = admin.cntlid.get();
-        if cntlid != 0 && ctx.registry.remove(cntlid).is_some() {
-            tracing::info!(cntlid, "nvme-rdma: controller removed");
-        }
-    }
     // Nothing to unwedge: RDMA has no send task, and the reap loop, which
     // posted the responses, has returned.
-    q.shutdown(|| {}, resources()).await
+    let teardown = q.shutdown(|| {}, resources()).await;
+    ctx.retire();
+    teardown
 }
 
 /// The connection's verbs resources and permit, from `Queue::start` until
@@ -1435,6 +1445,10 @@ async fn close_queue<R>(
 /// the normal teardown does not either. `run_conn` halts the QP before
 /// `into_inner`, so resources leaked later, inside `Queue::shutdown`, are
 /// halted too.
+///
+/// The controller is not leaked with them: `run_conn` also holds the
+/// context's `abandon_on_drop` guard, through the drain, which marks the
+/// controller gone and takes it out of the registry.
 struct ConnResources(Option<(RdmaQueue, ConnPermit)>);
 
 impl ConnResources {
@@ -1670,15 +1684,15 @@ mod tests {
     }
 
     /// The ghost-controller fix, below the verbs: a Connect run through the
-    /// slot pipeline (as `run_conn` runs it) creates a controller; when the
-    /// reap loop then ends in an error before anything else happens (a failed
-    /// response post, a fatal capsule), `run_conn`'s single exit,
-    /// `close_queue`, still removes the controller, resolves the parked AER
-    /// so the drain is clean, and returns the permit. `run_conn` reaches
-    /// `close_queue` on every reap result by construction (no early return
-    /// after `start`); the rxe gate covers the verbs side.
+    /// slot pipeline (as `run_conn` runs it) creates a controller, and
+    /// `run_conn`'s single exit, `close_queue`, removes it, resolves the
+    /// parked AER so the drain is clean, and returns the permit. `run_conn`
+    /// reaches `close_queue` on every reap result, an error included, by
+    /// construction (no early return after `start`); the reap error itself
+    /// is covered over soft-RoCE by
+    /// `rxe_admin_reap_error_after_connect_leaves_no_controller`.
     #[test]
-    fn reap_error_after_connect_leaves_no_controller() {
+    fn close_queue_removes_controller_and_resolves_aer() {
         let rt = QueueRuntime::new(RingConfig::default()).unwrap();
         rt.block_on(async {
             let registry = Registry::new(1, 0xffef);
@@ -1744,6 +1758,76 @@ mod tests {
                 0,
                 "a clean teardown returns the permit"
             );
+        });
+    }
+
+    /// A Connect the reap loop received just before it ended may still be
+    /// waiting for its slot task when the queue closes; it must not leave a
+    /// controller behind. If the drain never waits, `Queue::shutdown` aborts
+    /// that task unpolled. If the drain does wait (here a sender that takes
+    /// a few ms to finish stands in for any reason it may wait), the slot
+    /// task runs the Connect during the drain, and the Connect is refused:
+    /// the queue is closing, and nothing would retire a controller created
+    /// now.
+    #[test]
+    fn connect_pending_at_close_leaves_no_controller() {
+        let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+        rt.block_on(async {
+            for drain_waits in [false, true] {
+                let registry = Registry::new(1, 0xffef);
+                let active = Arc::new(AtomicUsize::new(1));
+                let mut q: Queue<Sqe, RdmaResp> = Queue::install(QueueConfig {
+                    qid: 0,
+                    sqsize: 4,
+                    pool_bytes: 4 * ioutgt_nvme::ADMIN_DATA_MAX,
+                    sqhd_disabled: false,
+                    init: Sqe::zeroed(),
+                    send_arena_bytes: 0,
+                    teardown_budget: Duration::from_secs(2),
+                });
+                let (connect, data) = discovery_connect(1);
+                let ctx = ConnCtx::new_admin(
+                    Rc::clone(q.core()),
+                    discovery_port(),
+                    Arc::clone(&registry),
+                    data,
+                    "rdma:qid0".into(),
+                );
+                start_queue(&mut q, &ctx);
+                if drain_waits {
+                    q.spawn_sender(async {
+                        ioutgt_uring::ops::sleep(Duration::from_millis(20))
+                            .expect("sleep op")
+                            .await
+                            .expect("sleep");
+                    });
+                }
+
+                // The reap loop received the Connect and ended before the
+                // slot task ran it.
+                let tag = q.core().claim_tag().expect("free tag");
+                q.core().submit(tag, connect);
+                let permit = ConnPermit::new(Arc::clone(&active));
+                let teardown = close_queue(q, &ctx, || permit).await;
+
+                assert_eq!(teardown, Teardown::Clean, "drain_waits={drain_waits}");
+                assert_eq!(
+                    ctx.queue.stats.other_cmds.get() != 0,
+                    drain_waits,
+                    "the Connect ran during the drain exactly when the drain waited"
+                );
+                let admin = ctx.admin().expect("admin queue");
+                assert_eq!(
+                    admin.cntlid.get(),
+                    0,
+                    "the closing queue refused the Connect (drain_waits={drain_waits})"
+                );
+                assert!(
+                    registry.is_empty(),
+                    "no ghost controller is left (drain_waits={drain_waits})"
+                );
+                assert_eq!(active.load(Ordering::Relaxed), 0, "permit returned");
+            }
         });
     }
 

@@ -193,7 +193,7 @@ clean `Queue::shutdown` aborts them.
                                               post on one doorbell
    stop.notified() (CM DISCONNECTED)       ─► teardown
    backstop, every 1 s                     ─► re-arm + re-drain CQ,
-                                              watchdog every 2nd tick
+                                              liveness tick when due
  any failed completion (flush or error)    ─► teardown
 ```
 
@@ -241,12 +241,28 @@ not tied to the cm_id: `rdma_disconnect` does not flush it.
 | Failed completion | reap loop ends; non-flush errors log WR class + stashed SGL |
 | Slot-lifecycle violation | the flow poisons the queue (a refused transition, or a response/READ completion with nothing in flight); every later flow call refuses with `Poisoned`, so the CQ batch stops at the next event; the loop ends `Ok` and logs the violation once |
 | Host or completion error | tag or buffer index out of range, more commands than the depth (`command overflow`): the loop ends with the error |
-| Host vanished | watchdog (≈ 2 s): admin silent > KATO×2 + one tick → down; IO queue whose controller left the registry → down |
+| Host vanished | liveness tick: admin silent > KATO×2 + one tick → down, controller marked gone; IO queue whose controller is gone → down |
 
 `stop` is a bare `Notify`, not the mailbox, so a fully idle queue may
-see it only at the next backstop (≤ 1 s). The watchdog sees only admin
-traffic, so RDMA does **not** advertise `CTRATT.TBKAS`; hosts keep
-sending Keep Alive.
+see it only at the next backstop (≤ 1 s).
+
+**Liveness.** The backstop runs the transport-neutral liveness tick
+(`ioutgt-nvme/src/liveness.rs`, shared with TCP) once
+`ctx.liveness_interval()` (KATO/2, clamped to 250 ms..5 s; 5 s at KATO 0)
+has passed since the last one, so at most once per backstop. The KATO
+is granted in whole seconds, as nvmet does, which keeps the admin
+queue's expiry limit (2×KATO + one tick, at least 2.5 s) clear of the
+1 s backstop cadence. Between ticks an IO queue checks
+`ctx.controller_gone()` (one relaxed load) on every backstop, so it
+follows a gone controller within a backstop (≤ 1 s). It passes
+`core.slots.take_activity()`: every submit (`CommandFlow` and the Connect
+replay) marks it. The admin queue's tick is the keep-alive check, and
+counts the IO queues' traffic as being heard from; an IO queue's tick
+publishes that traffic and closes the queue once its controller is gone
+(admin queue closed or keep-alive expired). Any verdict but `Alive` ends
+the reap loop like any other stop, through `halt` and `close_queue`.
+Since every IO queue reports its traffic, RDMA controllers advertise
+`CTRATT.TBKAS` like TCP ones, and a busy host stops sending Keep Alive.
 
 Teardown takes one path whatever ended the reap loop, an error
 included, so a failed response post or a fatal capsule cannot leave a
@@ -257,19 +273,30 @@ ghost controller in the registry:
 2. `halt` moves the QP to the error state. This only signals: the NIC
    stops using the queue's buffers, and the host's next send is never
    acknowledged.
-3. `ctx.close()` resolves parked AERs.
-4. The admin queue removes its controller from the registry, before
-   the drain, so its IO queues' watchdogs follow fast.
-5. `Queue::shutdown` waits up to 10 s for executing slots (a backend op
+3. `ctx.close()` resolves parked AERs; on the admin queue it also
+   marks the controller gone, so its IO queues follow on their next
+   liveness tick.
+4. `Queue::shutdown` waits up to 10 s for executing slots (a backend op
    may target the arena). Drained: it unregisters the pool buffer, then
    drops `RdmaQueue` (QP, CQ, MRs) and the permit, then the queue.
    Timed out: it leaks the queue, its tasks, `RdmaQueue` and the permit.
+5. The admin queue's `ctx.retire()` removes its controller from the
+   registry, after the drain (nvmet's order). A Connect that the drain
+   lets run (its slot task had not picked it up when the reap loop
+   ended) is refused: an admin Connect on a closing queue, or after its
+   controller was retired or abandoned, fails with `INVALID_FIELD`, so
+   it cannot create a controller nothing would remove.
 
 An error before `Queue::start` releases normally instead: `RdmaQueue`
 (verbs first), then the unstarted queue, then the permit. After `start`,
 only `Queue::shutdown` frees the verbs resources and the permit: if
 `run_conn` is dropped or panics, its `ConnResources` guard halts the QP
-and leaks them with the queue. The `Drop` of `RdmaQueue`'s `Verbs` part
+and leaks them with the queue. The controller is not left live: the
+`abandon_on_drop` guard, held until step 5, marks it gone (its IO
+queues close) and removes it from the registry with
+`Registry::try_remove`, which never blocks or panics during an unwind;
+only if another thread holds the registry lock at that instant does the
+(gone) entry stay. The `Drop` of `RdmaQueue`'s `Verbs` part
 drains the comp channel before the CQ is destroyed (`ibv_destroy_cq` hangs
 on unacked events). `Verbs`' field order is the verbs destroy order, and
 `verbs` comes first in `RdmaQueue`; do not change either.
@@ -295,7 +322,7 @@ Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 
 | Gap | Effect |
 |-----|--------|
-| `conns` pruned only on graceful DISCONNECTED | abrupt host loss leaves its `ConnSlot` (the queue still tears down via the watchdog); a weak-ref sweep would fix it |
+| `conns` pruned only on graceful DISCONNECTED | abrupt host loss leaves its `ConnSlot` (the queue still tears down via the liveness tick); a weak-ref sweep would fix it |
 | `staged_len` = min(SGL len, MDTS), not checked against NLB | an undersized host SGL ends in an RDMA remote-access error → queue teardown, not `DATA_XFER_ERROR`; RDMA protection keeps local memory safe |
 | over `MAX_CONNECTIONS` (256) the harness drops the connection without `rdma_reject` | host times out instead of a CM reject (malformed connects *do* get one) |
 | `bind` returns the configured address | `--listen …:0` would advertise port 0 |

@@ -118,5 +118,53 @@ NS2=$(comm -13 <(echo "$before2") <(echo "$after2") | head -1)
 dd if="$NS2" of=/dev/null bs=4096 count=64 iflag=direct 2>&1 || fail "post-soak read"
 echo "[rdma] reconnect soak OK"
 
+# Traffic-based keep-alive (CTRATT.TBKAS). Every RDMA IO queue reports its
+# traffic to the controller's keep-alive check, so the controller advertises
+# TBKAS, and a host with IO in flight stops sending Keep Alive. Reconnect with
+# a short KATO (target expiry: 2*KATO + one tick = 5 s of silence) and check
+# both halves: IO alone holds the controller up, and the host's own Keep
+# Alives do while idle.
+KATO_S=2
+PHASE_S=12
+# Fail if the host reset, reconnected or lost the controller since dmesg
+# line $2 (the count taken before the phase).
+assert_undisturbed() {
+	local what="$1" since="$2" new
+	new=$(dmesg | sed -n "$((since + 1)),\$p")
+	if echo "$new" | grep -qiE "Removing ctrl|reconnect|Reconnecting|keep.alive|error recovery|resetting controller|connection lost"; then
+		echo "$new" | tail -30
+		fail "controller disturbed during $what"
+	fi
+	grep -q "KeepAliveExpired" "$LOG" && fail "target expired the controller during $what"
+	nvme id-ctrl "$NS3" >/dev/null 2>&1 || fail "admin queue dead after $what"
+	echo "[rdma] $what: controller undisturbed"
+}
+echo "[rdma] === TBKAS: advertised; IO and idle Keep Alive hold the controller (kato=${KATO_S}s) ==="
+nvme disconnect -n "$NQN" >/dev/null 2>&1 || true
+udevadm settle 2>/dev/null || sleep 1
+before3=$(nvme_ns_list)
+timeout 20 nvme connect -t rdma -a "$IP" -s "$PORT" -n "$NQN" --keep-alive-tmo="$KATO_S" 2>&1 ||
+	fail "nvme connect (kato=$KATO_S)"
+udevadm settle 2>/dev/null || sleep 1
+after3=$(nvme_ns_list)
+NS3=$(comm -13 <(echo "$before3") <(echo "$after3") | head -1)
+[ -n "${NS3:-}" ] || fail "no namespace after the kato=$KATO_S connect"
+ctratt=$(nvme id-ctrl "$NS3" -o json 2>/dev/null |
+	sed -n 's/.*"ctratt"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+[ -n "$ctratt" ] || fail "could not read ctratt from id-ctrl"
+[ $((ctratt & 64)) -ne 0 ] || fail "CTRATT.TBKAS (bit 6) not advertised (ctratt=$ctratt)"
+echo "[rdma] CTRATT.TBKAS advertised (ctratt=$ctratt)"
+mark=$(dmesg | wc -l)
+end=$((SECONDS + PHASE_S))
+while [ "$SECONDS" -lt "$end" ]; do
+	dd if="$NS3" of=/dev/null bs=4k count=256 iflag=direct status=none 2>/dev/null ||
+		fail "IO failed in the busy phase (controller torn down?)"
+	sleep 0.2
+done
+assert_undisturbed "busy phase (${PHASE_S}s of IO, no Keep Alive)" "$mark"
+mark=$(dmesg | wc -l)
+sleep "$PHASE_S"
+assert_undisturbed "idle phase (${PHASE_S}s, Keep Alive only)" "$mark"
+
 echo "[rdma] RESULT: PASS"
 exit 0

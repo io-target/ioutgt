@@ -117,7 +117,7 @@ pub mod ctratt {
     /// whenever it saw a completion in the last interval
     /// (`nvme_keep_alive_work`, `NVME_CTRL_ATTR_TBKAS`) — so a target must
     /// not claim it unless every queue really does feed its keep-alive
-    /// watchdog.
+    /// check (here: the liveness tick, `crate::liveness`).
     pub const TBKAS: u32 = 1 << 6;
 }
 

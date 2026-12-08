@@ -120,7 +120,9 @@ leaves     ┌───────────────────┐  ┌�
 - `ioutgt-nvme` codec modules (`spec`, `pdu`, `identify`, `fabrics`,
   `status`, `digest`) are **sans-IO**: bytes ↔ structs, no sockets, no
   async. `dispatch`, `admin`, `io`, `fabrics_exec`, `controller` run
-  commands.
+  commands; `liveness` decides keep-alive, TBKAS and when an IO queue
+  follows its controller down (it returns a verdict; the transport
+  closes the queue).
 - `spread_cpus` is pure (takes a `CpuTopology`); only
   `CpuTopology::from_sysfs()` reads sysfs.
 
@@ -200,6 +202,9 @@ each other; they meet only in the queue:
    → begin_respond → push work ───────────────►│
  send loop ◄────────── drain send list ────────┘
    ship batch → release_tag once kernel/NIC is done with slot memory
+ liveness tick, every liveness_interval (TCP: a timer task; RDMA: the
+   reap loop's backstop) → ctx.liveness_tick(take_activity()) → close
+   the queue unless Alive
 ```
 
 | Seam | What crosses it |
@@ -263,9 +268,9 @@ A transport supplies six pieces (authoritative statement):
    that may block parks in `await_tag` (TCP, NBD); intake that must not
    uses `claim_tag` and parks the command (RDMA `parked`). Then fill the
    slot and `submit`. `submit` also marks the queue's activity (one
-   `Cell` store, no atomics); keep-alive reads it once per tick with
-   `take_activity`, so every submit path, Connect included, counts as
-   traffic. A per-command error calls `respond_receiving` and
+   `Cell` store, no atomics); the queue's liveness tick reads it once per
+   tick with `take_activity` (§6), so every submit path, Connect
+   included, counts as traffic. A per-command error calls `respond_receiving` and
    pushes an error item; a protocol violation terminates (C2HTermReq /
    close). Never a panic or silent drop.
 4. **Slot task**: `await_command` → dispatch → `begin_respond` → push
@@ -290,7 +295,9 @@ A transport supplies six pieces (authoritative statement):
    kernel or NIC no longer reads slot memory**: at the send CQE (copy),
    the ZC notification (`SENDMSG_ZC`), or the SEND completion (RDMA).
    This is the memory-safety line.
-6. **Teardown**: stop intake (`ctx.close()`) → wait for `executing` = 0
+6. **Teardown**: stop intake (`ctx.close()`; on an admin queue this also
+   marks the controller gone, so its IO queues close on their next
+   liveness tick) → wait for `executing` = 0
    → `SendList::close` + socket shutdown → join the send task (drain
    work and ZC notifications) → free. Each wait has a time budget; if a
    backend or send never finishes, leak rather than use-after-free. The
@@ -298,7 +305,13 @@ A transport supplies six pieces (authoritative statement):
    does the rest, and frees the transport's resources `R` (TCP: socket +
    permit; RDMA: verbs resources + permit) only after a clean drain. A
    timeout or a send-task panic leaks the queue and `R` instead, and so
-   does dropping a started queue without `shutdown`.
+   does dropping a started queue without `shutdown`. Last, an admin
+   queue's `ctx.retire()` takes the controller out of the registry, after
+   the drain; a Connect that the drain lets run is refused (the queue is
+   closing), so it cannot create a controller this would miss. A
+   connection future dropped before that (panic, cancellation) still
+   marks the controller gone through the `abandon_on_drop` guard, and
+   removes it if the registry lock is free.
 
 The §1/§2 invariants hold for every transport: no steady-state
 allocation, locks or atomic RMW on the IO path; mailbox-only entry;
@@ -343,9 +356,12 @@ Controller (cntlid), created by fabrics Connect on the admin queue
   ├── CC/CSTS state machine (enable → ready, shutdown)
   ├── Liveness (one per controller, in the registry, held by every queue):
   │   live KATO (Set Features KATO updates it), TBKAS traffic mark, gone
-  │   flag (set on registry removal); control/timer path only
-  ├── keep-alive watchdog (KAS = 10 s units); TCP also sets CTRATT.TBKAS
-  │   (IO traffic keeps the controller alive); RDMA does not yet
+  │   flag (set on admin close, keep-alive expiry, registry removal);
+  │   control/timer path only
+  ├── liveness tick on every queue (`liveness.rs`, KAS = 10 s units):
+  │   admin expires the controller after 2×KATO + one tick of silence;
+  │   IO publishes its traffic (CTRATT.TBKAS, every NVM controller, TCP
+  │   and RDMA) and closes once the controller is gone
   ├── AER: AERL = 3 (4 outstanding); Namespace Attribute Changed
   └── queues: admin + IO; NUM_QUEUES grants min(requested, IO threads)
 ```
@@ -353,7 +369,20 @@ Controller (cntlid), created by fabrics Connect on the admin queue
 Queue teardown (like nvmet's `percpu_ref`): fail parked AERs first
 (`ConnCtx::close`, like `nvmet_async_events_failall`; missing it leaked
 per disconnect), drain `executing` to zero, leak if a backend never
-returns.
+returns, then retire the controller (admin queue only).
+
+The KATO is granted in whole seconds, rounded up, as nvmet does. The
+liveness interval is KATO/2 clamped to 250 ms..5 s (5 s at KATO 0),
+re-read before every wait. Without a controller it is 250 ms (before
+Connect, and on an IO queue), or 5 s on an admin queue whose Connect
+failed, which has nothing to check. An IO queue follows a gone controller at its
+next tick on TCP, and at its next 1 s backstop on RDMA, which checks the
+gone flag between ticks; an IO-queue Connect to a controller already
+marked gone (it stays in the registry until its admin queue has
+drained) is refused as one to an unknown cntlid. A tick already asleep keeps the interval it
+went to sleep with, so after Set Features KATO the admin tick counts
+silence only from 5 s after the change: an IO tick still asleep on the
+old interval reports its traffic before the new limit applies.
 
 Namespace table: an `Arc` snapshot behind a generation counter; each
 connection checks it with one atomic load per command. A change fires
@@ -423,7 +452,7 @@ never block.
 |----|--------|
 | `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + typed `CtrlEvent` AEN scoped to the edited subsystem; hosts rescan without reconnect |
 | `LIST_NAMESPACE` | namespaces per subsystem |
-| `LIST_CONTROLLER` | live controllers: queues, thread ids, KATO, namespaces |
+| `LIST_CONTROLLER` | live controllers: queues, thread ids, KATO (the live value, after any Set Features), namespaces |
 | `GET_STATS` | per-thread snapshot, optional `clear`; each thread reports `fixed_bufs_free` (free io_uring fixed-buffer registrations on that thread; `null` while the pool is down) |
 
 Stats use no shared counters. `QueueStats` (per queue) and
@@ -496,7 +525,7 @@ On by default (`pin_threads`); `--no-pin` turns it off.
 | M17 | adaptive `--poll` (RDMA) | done — busy-poll while busy (+200 µs grace); qd1 latency randread 52.6 → 43.1 µs, randwrite 39.5 → 29.4 µs, qd128 unchanged; admin exempt |
 
 Landed after M17: nvmetcli config, one process per port, host ACLs,
-TBKAS (TCP), volatile write cache, bdev discard / write-zeroes /
+TBKAS (TCP, later RDMA), volatile write cache, bdev discard / write-zeroes /
 LBA size / topology, recv ring, fixed-buffer disk IO and ZC send.
 
 ## 13. Risks

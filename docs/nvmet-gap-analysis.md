@@ -55,7 +55,7 @@ does not repeat that.
 
 | Item | nvmet | ioutgt |
 |---|---|---|
-| KA expiry / fatal error | `nvmet_ctrl_fatal_error` sets CSTS.CFS; `ops->delete_ctrl` kills all queues | closes the admin socket only. TCP IO queues live until the host closes them (the registry holds no fd); RDMA IO queues follow via `Registry::contains` |
+| KA expiry / fatal error | `nvmet_ctrl_fatal_error` sets CSTS.CFS; `ops->delete_ctrl` kills all queues | the admin queue closes and marks the controller's `Liveness` gone; every IO queue (TCP and RDMA) closes on its next liveness tick (`N/liveness.rs`). Never sets CSTS.CFS, and there is no fatal-error path besides keep-alive expiry |
 | Error log | 128 slots filled by `nvmet_set_error`; CQE "more" bit | zero-filled |
 | CC field checks on enable | `nvmet_start_ctrl` sets CFS on bad IOSQES/IOCQES/MPS/AMS/CSS | none |
 | CC.SHN | clears RDY and CC | keeps RDY (neither side tears down queues) |

@@ -21,8 +21,9 @@ use ioutgt_core::pool::BufPool;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
 use ioutgt_core::subsystem::PortConfig;
-use ioutgt_nvme::dispatch::{self, ConnCtx, Role};
+use ioutgt_nvme::dispatch::{self, ConnCtx};
 use ioutgt_nvme::fabrics::ConnectData;
+use ioutgt_nvme::liveness::Verdict;
 use ioutgt_nvme::spec::Sqe;
 use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
 use ioutgt_uring::ops;
@@ -112,6 +113,11 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     };
 
     on_ctx(&ctx);
+    // Should this future be dropped before `retire` below (a panic, or a
+    // cancellation), the queue leaks (see `ConnResources`), and this
+    // abandons the controller: marks it gone, so its IO queues close, and
+    // removes it from the registry if that cannot block or panic.
+    let _abandon = ctx.abandon_on_drop();
 
     // One task per command slot: wait for the tag's next command, execute
     // it, and queue the completion for the send path.
@@ -124,10 +130,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
             data_len: outcome.data_len,
         })
     });
-    let aux = match &ctx.role {
-        Role::Admin(_) => spawn_keepalive_watchdog(Rc::clone(&ctx), fd),
-        Role::Io(_) => spawn_traffic_beacon(Rc::clone(&ctx), Rc::clone(&queue)),
-    };
+    let liveness = spawn_liveness_task(Rc::clone(&ctx), Rc::clone(&queue), fd);
     q.spawn_sender(send_task(
         Rc::clone(&queue),
         fd,
@@ -162,14 +165,15 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         debug!(qid = conn.qid, "connection closed: {err}");
     }
 
-    // Teardown. Stop the watchdog or beacon. The watchdog holds the raw fd,
-    // so it must be gone before the fd can be closed (an aborted task is
-    // never polled again); the beacon has nothing left to do, since
-    // `ctx.close()` below marks the controller's traffic itself.
-    aux.abort();
+    // Teardown. Stop the liveness task: it holds the raw fd, so it must be
+    // gone before the fd can be closed (an aborted task is never polled
+    // again). Nothing is lost: `ctx.close()` below marks an IO queue's
+    // traffic one last time, and an admin queue's controller gone.
+    liveness.abort();
     // Stop intake: resolve parked AERs (their slots count as executing but
     // reference no kernel-visible memory), so the drain terminates
-    // promptly.
+    // promptly. On the admin queue this also marks the controller gone, so
+    // its IO queues close on their next liveness tick.
     ctx.close();
     // Wait for executing slots (backend ops reference slot memory), close
     // the send list, shut the socket down to unwedge a send parked on a
@@ -200,14 +204,12 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
             "teardown incomplete; leaking queue and tasks"
         );
     }
-    // Tear down the controller when its admin queue dies.
-    if let Role::Admin(admin) = &ctx.role {
-        let cntlid = admin.cntlid.get();
-        if cntlid != 0 {
-            ctx.registry.remove(cntlid);
-            info!(cntlid, "controller removed");
-        }
-    }
+    // The controller leaves the registry with its admin queue, after the
+    // drain, so a Connect that ran during the drain is removed too. The
+    // permit was already returned inside `shutdown` (on a clean drain), so
+    // the pool may count this connection gone a moment before the registry
+    // does.
+    ctx.retire();
 }
 
 /// The connection's socket and permit, until `run_queue` hands them to
@@ -223,6 +225,10 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 /// one exception: once `into_inner` has handed the pair to
 /// `Queue::shutdown`, a `run_queue` dropped before `shutdown` has run its
 /// `unwedge` leaks the socket without shutting it down.
+///
+/// The controller is not leaked with them: `run_queue` also holds the
+/// context's `abandon_on_drop` guard, through the drain, which marks the
+/// controller gone and takes it out of the registry.
 struct ConnResources(Option<(OwnedFd, ConnPermit)>);
 
 impl ConnResources {
@@ -285,85 +291,44 @@ fn close_on_poison(queue: &QueueCore<Sqe>, fd: RawFd) {
     })));
 }
 
-/// Keep-alive watchdog (admin queues): close the socket when the host
-/// goes silent past KATO + grace, which unwinds the whole connection.
-/// "Silent" counts traffic on the controller's IO queues too — see
-/// [`spawn_traffic_beacon`] and `AdminState::keepalive_expired`.
-fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: RawFd) -> JoinHandle<()> {
+/// The queue's liveness task (`ioutgt_nvme::liveness`): every
+/// `liveness_interval`, hand the queue's activity since the last tick to
+/// `liveness_tick`, and shut the socket down on any verdict but `Alive`,
+/// which unwinds the whole connection:
+///
+/// - admin queue: keep-alive expired (the controller is marked gone);
+/// - IO queue: its controller is gone (its admin queue closed or
+///   expired), so it follows it down.
+///
+/// The interval is re-read before every sleep, so a KATO set by Set
+/// Features is followed from the next tick on. One relaxed store per tick
+/// at most; nothing per command.
+fn spawn_liveness_task<B: Backend>(
+    ctx: Rc<ConnCtx<B>>,
+    queue: Rc<NvmeTcpQueue>,
+    fd: RawFd,
+) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
         loop {
-            let Role::Admin(admin) = &ctx.role else {
-                return;
-            };
-            // Re-read the KATO every round: it is 0 until this queue's
-            // Connect executes, and the tick follows it from then on
-            // (Set Features KATO included).
-            let Ok(sleep) = ops::sleep(dispatch::keepalive_tick(admin.kato_ms())) else {
+            let Ok(sleep) = ops::sleep(ctx.liveness_interval()) else {
                 return;
             };
             if sleep.await.is_err() {
                 return;
             }
-            if let Some(silent) = admin.keepalive_expired() {
+            let verdict = ctx.liveness_tick(queue.take_activity());
+            if verdict != Verdict::Alive {
                 info!(
-                    cntlid = admin.cntlid.get(),
-                    silent_ms = silent,
-                    "keep-alive expired; closing connection"
+                    qid = queue.qid,
+                    cntlid = queue.stats.cntlid.get(),
+                    ?verdict,
+                    "closing connection"
                 );
                 // SAFETY: the fd is closed only after `run_queue` has
                 // aborted this task (or never: `ConnResources` leaks it if
                 // `run_queue` is dropped first); shutdown only signals.
                 unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
                 return;
-            }
-        }
-    })
-}
-
-/// Traffic beacon (IO queues): the publishing half of traffic-based
-/// keep-alive (`CTRATT.TBKAS`).
-///
-/// A controller's IO queues run on other threads than its admin queue, so
-/// they cannot touch its keep-alive deadline — and writing the shared flag
-/// per command would bounce its cacheline between the two threads. Instead
-/// every `SlotArray::submit` marks the queue's thread-local activity `Cell`,
-/// and this task forwards the mark (`take_activity`) once per keep-alive
-/// tick into the controller's shared
-/// [`Liveness`](ioutgt_core::registry::Liveness): one relaxed store per
-/// tick per busy queue, and the admin watchdog takes it as "the host is
-/// alive". That is what lets a host with IO in flight stop sending Keep
-/// Alive commands, exactly as nvmet's `reset_tbkas` does.
-///
-/// It runs for the queue's whole life, KATO 0 included: the KATO is read
-/// live every round, so a Set Features KATO after this queue connected
-/// arms traffic-based keep-alive here too.
-fn spawn_traffic_beacon<B: Backend>(
-    ctx: Rc<ConnCtx<B>>,
-    queue: Rc<NvmeTcpQueue>,
-) -> JoinHandle<()> {
-    tokio::task::spawn_local(async move {
-        let Role::Io(io) = &ctx.role else {
-            return;
-        };
-        loop {
-            // Before Connect neither the KATO nor the liveness is known:
-            // poll at the floor so a short-KATO controller is covered from
-            // its very first command.
-            let tick = match io.liveness.get() {
-                None => dispatch::KEEPALIVE_TICK_MIN,
-                Some(liveness) => dispatch::keepalive_tick(liveness.kato_ms()),
-            };
-            let Ok(sleep) = ops::sleep(tick) else {
-                return;
-            };
-            if sleep.await.is_err() {
-                return;
-            }
-            let Some(liveness) = io.liveness.get() else {
-                continue;
-            };
-            if queue.take_activity() {
-                liveness.mark_traffic();
             }
         }
     })
@@ -495,6 +460,31 @@ mod tests {
         (conn, peer, active)
     }
 
+    /// An admin-queue connection whose Connect, to the discovery
+    /// controller, succeeds; otherwise as [`io_conn`].
+    fn admin_conn() -> (QueueConn<AnyBackend>, UnixStream, Arc<AtomicUsize>) {
+        use ioutgt_nvme::fabrics::{ConnectCommand, DISCOVERY_NQN, fctype};
+        use ioutgt_nvme::spec::admin_opcode;
+        use zerocopy::{FromBytes, IntoBytes};
+
+        let (mut conn, peer, active) = io_conn();
+        let mut cmd: ConnectCommand = FromZeros::new_zeroed();
+        cmd.opcode = admin_opcode::FABRICS;
+        cmd.fctype = fctype::CONNECT;
+        cmd.cid.set(1);
+        cmd.sqsize.set(3);
+        cmd.kato.set(1_000);
+        let mut data = ConnectData::new_zeroed();
+        data.cntlid.set(0xFFFF);
+        data.subsysnqn[..DISCOVERY_NQN.len()].copy_from_slice(DISCOVERY_NQN.as_bytes());
+        let host = b"nqn.2014-08.org.nvmexpress:uuid:test-host";
+        data.hostnqn[..host.len()].copy_from_slice(host);
+        conn.qid = 0;
+        conn.connect_sqe = Sqe::read_from_bytes(cmd.as_bytes()).expect("64-byte command");
+        conn.connect_data = Box::new(data);
+        (conn, peer, active)
+    }
+
     /// Identity (device, inode) of the open file `fd` names, so a test can
     /// tell "still our socket" from "closed and the number reused".
     fn file_id(fd: RawFd) -> Option<(u64, u64)> {
@@ -604,6 +594,32 @@ mod tests {
                 "the socket leaks with the queue: its fd number is not reused"
             );
             // Shut down, though, so the host sees the connection end.
+            await_eof(&mut peer).await;
+        });
+    }
+
+    /// A connection future dropped after its Connect leaks its queue, but
+    /// not its controller: the controller is marked gone, so its IO queues
+    /// follow, and leaves the registry (`LIST_CONTROLLER` reads it).
+    #[test]
+    fn cancelled_admin_run_queue_abandons_controller() {
+        let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+        rt.block_on(async {
+            let (conn, mut peer, active) = admin_conn();
+            let registry = Arc::clone(&conn.registry);
+            let task = tokio::task::spawn_local(run_queue(conn, |_| {}));
+            await_response(&mut peer).await;
+            let entry = registry
+                .snapshot()
+                .pop()
+                .expect("Connect created the controller");
+            let liveness = Arc::clone(&entry.liveness);
+
+            task.abort();
+            await_finished(&task).await;
+            assert_eq!(active.load(Ordering::Relaxed), 1, "the permit leaks");
+            assert!(liveness.is_gone(), "its IO queues are told to follow");
+            assert!(registry.is_empty(), "no ghost controller is left");
             await_eof(&mut peer).await;
         });
     }

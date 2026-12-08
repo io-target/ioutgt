@@ -11,7 +11,7 @@ use crate::identify::{
 };
 use crate::spec::{Sqe, admin_opcode, cns, feat, log_page};
 use crate::status;
-use tracing::debug;
+use tracing::{debug, warn};
 use zerocopy::IntoBytes;
 
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
@@ -186,13 +186,13 @@ fn build_id_ctrl<B: Backend>(
     }
     id.kas.set(KAS_UNITS);
     // TBKAS: IO traffic keeps the controller alive, so a busy host stops
-    // sending Keep Alive commands entirely. Only claim it where every queue
-    // publishes its traffic to the admin queue's watchdog — TCP does (the
-    // per-queue traffic beacon in ioutgt-nvme-tcp), RDMA does not yet, and
-    // claiming it there would tear down a controller whose admin queue is
-    // idle while its IO queues are busy. Discovery controllers have no IO
-    // queues and follow nvmet, which leaves their CTRATT at zero.
-    if !discovery && matches!(ctx.port.trtype, TransportType::Tcp) {
+    // sending Keep Alive commands entirely. Every transport runs the
+    // liveness tick on every queue, which publishes the IO queues' traffic
+    // to the admin queue's keep-alive check (`crate::liveness`), so every
+    // NVM controller claims it, as nvmet does unconditionally. Discovery
+    // controllers have no IO queues and follow nvmet, which leaves their
+    // CTRATT at zero.
+    if !discovery {
         id.ctratt.set(ctratt::TBKAS);
     }
     id.sqes = 0x66;
@@ -350,11 +350,12 @@ fn set_features<B: Backend>(ctx: &Rc<ConnCtx<B>>, admin: &AdminState<B>, sqe: &S
             Outcome::status(ctx.cqe(granted | (granted << 16), cid, status::SUCCESS))
         }
         feat::KATO => {
-            // Admin commands past Connect run on an enabled controller,
-            // which Connect bound, so the liveness is set. Every queue of
-            // the controller reads the new value from it.
-            if let Some(liveness) = admin.liveness.get() {
-                liveness.set_kato_ms(sqe.cdw11.get());
+            // Every queue of the controller reads the new value. Admin
+            // commands past Connect run on an enabled controller, which
+            // Connect bound, so the liveness is always there.
+            if !admin.set_kato_ms(sqe.cdw11.get()) {
+                debug_assert!(false, "Set Features KATO on a controller without liveness");
+                warn!(cid, "set features KATO before Connect; ignored");
             }
             Outcome::status(ctx.cqe(0, cid, status::SUCCESS))
         }
@@ -468,9 +469,29 @@ fn build_discovery_log<B: Backend>(ctx: &Rc<ConnCtx<B>>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::ns_limits;
-    use crate::identify::nsfeat;
+    use super::{build_id_ctrl, ns_limits};
+    use crate::identify::{ctratt, nsfeat};
+    use crate::testutil::admin_ctx;
     use ioutgt_core::backend::Topology;
+    use ioutgt_core::registry::Registry;
+    use ioutgt_core::subsystem::TransportType;
+
+    /// Every IO transport publishes its queues' traffic to the controller's
+    /// liveness, so every NVM controller advertises TBKAS; a discovery
+    /// controller has no IO queues and, as in nvmet, does not.
+    #[test]
+    fn tbkas_advertised_on_every_transport_but_not_by_discovery() {
+        let registry = Registry::new(1, 0xffef);
+        for trtype in [TransportType::Tcp, TransportType::Rdma] {
+            let ctx = admin_ctx(&registry, trtype);
+            let admin = ctx.admin().expect("admin");
+            let id = build_id_ctrl(&ctx, admin);
+            assert_ne!(id.ctratt.get() & ctratt::TBKAS, 0, "{trtype:?}");
+            admin.discovery.set(true);
+            let id = build_id_ctrl(&ctx, admin);
+            assert_eq!(id.ctratt.get() & ctratt::TBKAS, 0, "{trtype:?} discovery");
+        }
+    }
 
     #[test]
     fn ns_limits_follow_the_device_topology() {

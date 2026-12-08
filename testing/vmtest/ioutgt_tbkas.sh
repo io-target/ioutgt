@@ -9,9 +9,9 @@
 #   testing/run_interop.sh "$PWD/testing/vmtest/ioutgt_tbkas.sh"
 #
 # Connects with a deliberately short KATO so the target's expiry window
-# (2*KATO + one keepalive tick) is far shorter than the IO phase: if IO
-# traffic did NOT feed the admin queue's watchdog, the controller would
-# be torn down mid-run.
+# (2*KATO + one liveness tick) is far shorter than the IO phase: if IO
+# traffic did NOT feed the admin queue's keep-alive check, the controller
+# would be torn down mid-run.
 set -eu
 
 . "$(dirname "$0")/../common/vt.sh"
@@ -98,7 +98,7 @@ ioutgt_run_tbkas() {
 
     # 2) Busy phase: sustained IO on the IO queues. The admin queue
     #    carries no commands of its own here, so the controller only
-    #    survives if IO traffic reaches its keep-alive watchdog.
+    #    survives if IO traffic reaches its keep-alive check.
     vt_log "busy phase: ${PHASE_S}s of IO with kato=${KATO_S}s"
     local end=$(( SECONDS + PHASE_S ))
     while [ "$SECONDS" -lt "$end" ]; do

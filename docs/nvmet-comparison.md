@@ -83,8 +83,8 @@ adaptive busy-poll mode (`--poll`).
 | VS / VER | `NVMET_DEFAULT_VS` = 2.1.0 | 1.3.0 |
 | CC write | `nvmet_update_cc`; enable checks IOSQES/IOCQES/MPS/AMS/CSS (`nvmet_start_ctrl`) and sets CFS on bad values | `write_cc`: EN/SHN state only, no field checks |
 | CC.SHN | `nvmet_clear_ctrl` clears RDY and CC, sets SHST_CMPLT; queues stay ("XXX: tear down queues?") | sets SHST_COMPLETE; RDY and queues stay |
-| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | ring-timer watchdog closes the admin socket after 2 × KATO + one tick |
-| TBKAS | `ctrl->reset_tbkas` set by any command on any queue (`nvmet_req_init`) | IO queues publish "saw traffic" to a shared flag once per tick, never per command; TCP only (RDMA does not publish, so it does not advertise the bit) |
+| Keep-alive | delayed work, fires `nvmet_ctrl_fatal_error` ~1 × KATO after the last Keep Alive | the admin queue's liveness tick (`ioutgt-nvme/src/liveness.rs`, run from a ring timer on TCP and the reap-loop backstop on RDMA) closes it after 2 × KATO + one tick of silence; the KATO is granted in whole seconds, rounded up, as nvmet does (`DIV_ROUND_UP` at Connect and Set Features); after Set Features KATO, silence counts only from 5 s (one maximum tick) after the change, so IO ticks asleep on the old interval can report first |
+| TBKAS | `ctrl->reset_tbkas` set by any command on any queue (`nvmet_req_init`) | every IO queue's liveness tick publishes "saw traffic" to the controller's shared `Liveness` once per tick, never per command; advertised on every NVM controller, TCP and RDMA, as nvmet does |
 | KAS | `NVMET_KAS` = 10 (1 s) | 100 (10 s) |
 
 **Why a control-thread hop.** ioutgt learns the qid before the socket
@@ -210,9 +210,9 @@ backstop against missed wakeups (`reactor.rs`).
 | Aspect | nvmet | ioutgt |
 |---|---|---|
 | Bad PDU | socket shutdown or `nvmet_ctrl_fatal_error` | C2HTermReq with a spec FES code; the hardening suite (`tests/hardening.rs`) asserts the code and that the target stays healthy |
-| KA expiry | `nvmet_ctrl_fatal_error`: CSTS.CFS, then `ops->delete_ctrl` kills every queue of the controller | admin socket closes and the controller is reaped; TCP IO queues close only when the host closes them; RDMA IO queues poll `Registry::contains` and follow |
+| KA expiry | `nvmet_ctrl_fatal_error`: CSTS.CFS, then `ops->delete_ctrl` kills every queue of the controller | the admin queue closes and marks the controller's `Liveness` gone; every IO queue follows it: on TCP at its next liveness tick (within its interval, KATO/2 clamped to 0.5–5 s; 5 s at KATO 0), on RDMA at its next backstop (≤ 1 s); the controller leaves the registry after the admin queue's drain. No CSTS.CFS |
 | Slot-lifecycle violation (internal target fault) | `nvmet_tcp_fatal_error()` / socket shutdown; no term PDU for internal errors | `SlotArray` poisons itself; the connection closes with an `error!` log and no C2HTermReq (NVMe/TCP defines no FES for a target-internal fault). TCP shuts the socket down immediately via the poison hook; RDMA notices at its next completion, response or backstop tick (≤ 1 s) |
-| Teardown | `percpu_ref` kill + drain | `close()` (resolve AERs) → drain executing slots → abort tasks → registry removal; the reactor reclaims orphaned ops on their terminal CQEs |
+| Teardown | `percpu_ref` kill + drain | `close()` (resolve AERs; admin: mark the controller gone) → drain executing slots → abort tasks → `retire()` (registry removal, admin only); the reactor reclaims orphaned ops on their terminal CQEs. A connection future dropped mid-flight leaks its queue but abandons the controller (marked gone, removed if the registry lock is free) |
 | Connect sqsize too big | `CONNECT_INVALID_PARAM` | TCP: connection closed during handshake, no Connect response; RDMA: clamped in the CM reply |
 
 M8 ran the whole workspace under AddressSanitizer clean. The open error
@@ -264,7 +264,8 @@ the subsystem by NQN string to stay protocol-neutral. `AdminState` and
 `Cell`/`RefCell` state on their own thread, plus a clone of the
 controller's `Liveness` (relaxed atomics, touched on the control and
 timer paths only, never per command). No cross-thread teardown command
-exists (the mailbox rule); see §8 for how IO queues end.
+exists (the mailbox rule): an IO queue ends when its own liveness tick
+reads the controller's `Liveness` as gone; see §8.
 
 **Benefits.** Connect resolves the subsystem with a lock-free read of a
 frozen map. The `Arc` graph is acyclic and its long-lived nodes are

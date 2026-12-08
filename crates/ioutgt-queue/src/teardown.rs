@@ -105,13 +105,15 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
 
     /// The clean path, once nothing references slot memory: abort the
     /// tasks (each is parked in `await_command`), then release the arena
-    /// registration while the arena is still alive.
+    /// registration while the arena is still alive. The sender, if any, has
+    /// already returned: `Clean` requires it.
     fn release(&mut self) {
+        debug_assert!(
+            !matches!(self.sender, Sender::Running(_)),
+            "clean release with the sender still running"
+        );
         for task in self.tasks.drain(..) {
             task.abort();
-        }
-        if let Sender::Running(sender) = &self.sender {
-            sender.abort();
         }
         drop(self.arena.take());
         self.phase = Phase::Done;
