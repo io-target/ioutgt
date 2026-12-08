@@ -51,7 +51,7 @@ do). Its accepted queues go to the same admin/IO threads.
 
 ## 3. Crate map and cross-crate call flow
 
-Ten crates form a strict DAG; each depends only on rows below it
+Eleven crates form a strict DAG; each depends only on rows below it
 (exact edges in the table).
 
 **Crate map — the dependency DAG**
@@ -59,8 +59,8 @@ Ten crates form a strict DAG; each depends only on rows below it
 ```text
 transports ┌──────────────────────────────┐  ┌───────────────────────────────┐
            │ ioutgt-nvme-tcp              │  │ ioutgt-nvme-rdma              │
-           │ ICReq, PDU recv/send         │  │ CM, verbs QP/CQ,              │
-           │ loops, slot tasks            │  │ reap loop, --poll             │
+           │ ICReq, PDU recv and          │  │ CM, verbs QP/CQ,              │
+           │ send loops                   │  │ reap loop, --poll             │
            │ bin: ioutgt-nvme-tcp         │  │ bin: ioutgt-nvme-rdma         │
            └──────────────────────────────┘  └───────────────────────────────┘
 harness    ┌─────────────────────────────────────────────────────────────────┐
@@ -72,14 +72,21 @@ config     ┌──────────────────────
            │ ioutgt-control — nvmetcli config schema, UDS JSON               │
            │ control server                                                  │
            └─────────────────────────────────────────────────────────────────┘
-mid        ┌───────────────────┐  ┌───────────────────┐  ┌───────────────────┐
-           │ ioutgt-nvme       │  │ ioutgt-backend    │  │ ioutgt-stream     │
-           │ sans-IO codec:    │  │ AnyBackend:       │  │ StreamSender:     │
-           │ Sqe/Cqe, PDUs,    │  │ Null / Memory /   │  │ gather/ZC send    │
-           │ CRC32C + command  │  │ File (+ blkdev)   │  │ StreamReader:     │
-           │ exec: dispatch,   │  │                   │  │ buffered recv     │
-           │ admin/IO, CC/CSTS │  │                   │  │                   │
-           └───────────────────┘  └───────────────────┘  └───────────────────┘
+mid        ┌───────────────────┐  ┌───────────────────┐
+           │ ioutgt-nvme       │  │ ioutgt-backend    │
+           │ sans-IO codec:    │  │ AnyBackend:       │
+           │ Sqe/Cqe, PDUs,    │  │ Null / Memory /   │
+           │ CRC32C + command  │  │ File (+ blkdev)   │
+           │ exec: dispatch,   │  │                   │
+           │ admin/IO, CC/CSTS │  │                   │
+           └───────────────────┘  └───────────────────┘
+shared     ┌───────────────────┐  ┌───────────────────┐
+           │ ioutgt-queue      │  │ ioutgt-stream     │
+           │ Queue: install,   │  │ StreamSender:     │
+           │ slot tasks,       │  │ gather/ZC send    │
+           │ drain-or-leak     │  │ StreamReader:     │
+           │ teardown          │  │ buffered recv     │
+           └───────────────────┘  └───────────────────┘
 leaves     ┌───────────────────┐  ┌───────────────────┐  ┌───────────────────┐
            │ ioutgt-core       │  │ ioutgt-uring      │  │ ioutgt-cpus       │
            │ slotq engine,     │  │ io_uring reactor, │  │ spread_cpus:      │
@@ -92,12 +99,13 @@ leaves     ┌───────────────────┐  ┌�
 
 | Crate | Role | Depends on |
 |-------|------|------------|
-| [`ioutgt-nvme-tcp`](../crates/ioutgt-nvme-tcp) | NVMe/TCP transport + binary | core, nvme, uring, stream, backend, control, harness |
-| [`ioutgt-nvme-rdma`](../crates/ioutgt-nvme-rdma) | NVMe/RDMA transport + binary | core, nvme, uring, backend, control, harness |
+| [`ioutgt-nvme-tcp`](../crates/ioutgt-nvme-tcp) | NVMe/TCP transport + binary | core, nvme, uring, queue, stream, backend, control, harness |
+| [`ioutgt-nvme-rdma`](../crates/ioutgt-nvme-rdma) | NVMe/RDMA transport + binary | core, nvme, uring, queue, backend, control, harness |
 | [`ioutgt-harness`](../crates/ioutgt-harness) | `spawn()`, queue-thread pool, control loop, `ctl`/`list`/`stat` client | core, backend, control, cpus, uring |
 | [`ioutgt-control`](../crates/ioutgt-control) | config (`config`, `nvmet`) + UDS control server | core, backend, cpus |
 | [`ioutgt-nvme`](../crates/ioutgt-nvme) | sans-IO codec + NVMe command execution | core, cpus |
 | [`ioutgt-backend`](../crates/ioutgt-backend) | storage backends (`AnyBackend`) | core, uring |
+| [`ioutgt-queue`](../crates/ioutgt-queue) | queue lifetime `Queue<C, W>`: install + pool-arena registration, one task per slot, drain-or-leak teardown | core, uring |
 | [`ioutgt-stream`](../crates/ioutgt-stream) | gather/ZC send `StreamSender`, buffered recv `StreamReader` | core, uring |
 | [`ioutgt-core`](../crates/ioutgt-core) | `slotq`, `BufPool`, `ConnPermit`, `Backend` trait, subsystem/namespace/registry model, limits | — |
 | [`ioutgt-uring`](../crates/ioutgt-uring) | reactor, op futures, mailbox, `sendbatch` | — |
@@ -106,6 +114,9 @@ leaves     ┌───────────────────┐  ┌�
 - `ioutgt-core` (protocol-neutral engine + target model) and
   `ioutgt-uring` (pure IO, no protocol) are opposite on purpose. The
   model lives in core, so harness and control never depend on NVMe code.
+- `ioutgt-queue` and `ioutgt-stream` hold what the transports share and
+  know no protocol either: `Queue<C, W>` is generic over the command and
+  send-work types, and `StreamSender` is driven by transport closures.
 - `ioutgt-nvme` codec modules (`spec`, `pdu`, `identify`, `fabrics`,
   `status`, `digest`) are **sans-IO**: bytes ↔ structs, no sockets, no
   async. `dispatch`, `admin`, `io`, `fabrics_exec`, `controller` run
@@ -174,15 +185,18 @@ says whether the pool is up (`None` = down). It is control-plane only.
 
 ### 3.2 Queue thread: the per-connection task set
 
-Each transport's `run_queue()` joins `QueueCore<C>` (core) with its own
-send list in one queue type (`NvmeTcpQueue` / `RdmaQueue`), then runs
-slot tasks, a send task, and a recv (TCP) or reap (RDMA) loop. The tasks
-never call each other; they meet only in that queue type:
+Each transport's `run_queue()` installs an `ioutgt_queue::Queue<C, W>`:
+the `QueueCore<C>` slot engine (core), the transport's send list, the
+pool arena's io_uring fixed-buffer registration, and one task per slot.
+The transport reaches the engine and the send list through its own type
+(`NvmeTcpQueue` / `RdmaQueue`) and runs the rest: a recv loop and a send
+task (TCP), or one reap loop that does both (RDMA). The tasks never call
+each other; they meet only in the queue:
 
 ```text
  recv loop ── claim_tag / await_tag, submit ──►┐
- slot tasks × sqsize                           │ QueueCore<C>
-   await_command → dispatch::execute           │ + send list
+ slot tasks × sqsize (ioutgt-queue)            │ QueueCore<C>
+   await_command → exec: dispatch::execute     │ + send list
    → begin_respond → push work ───────────────►│
  send loop ◄────────── drain send list ────────┘
    ship batch → release_tag once kernel/NIC is done with slot memory
@@ -193,6 +207,7 @@ never call each other; they meet only in that queue type:
 | harness → transport | `T::handshake`, `T::run_queue(conn, on_ctx)` (`on_ctx` registers per-connection stats) |
 | transport → uring | op futures, mailbox |
 | transport → core | `QueueCore<Sqe>` / `SlotArray` API; send work type (`SendWork`) is transport-owned |
+| transport → queue | `Queue::install`, `start(exec)`, `spawn_sender` (TCP), `shutdown(unwedge, R)`; `R` is the transport's resources (socket or verbs side, plus its `ConnPermit`) |
 | tcp → stream | `StreamSender` / `StreamReader`, driven by transport closures |
 | nvme → backend | `Backend` trait behind `Arc<Namespace>` |
 | control → core | `Registry`, `Subsystem` add/remove; `GET_STATS` via harness `StatsSource` closures over the mailboxes |
@@ -237,7 +252,10 @@ A transport supplies six pieces (authoritative statement):
 2. **Install** (queue thread): create `SlotArray<C>` + `SendList<W>`
    and the protocol context; spawn one task per slot. All slot and
    buffer memory is allocated here, once, on the owning thread
-   (first-touch NUMA locality).
+   (first-touch NUMA locality). `ioutgt-queue` provides this:
+   `Queue::install` allocates both and registers the pool arena as an
+   io_uring fixed buffer, the transport builds its context, and
+   `Queue::start(exec)` spawns the slot tasks.
 3. **Recv path**: get a tag. Exhaustion is **backpressure, not an
    error**: a correct host at full depth may send command N+1 before our
    send completion frees tag N (nvmet avoids running dry by allocating
@@ -248,10 +266,11 @@ A transport supplies six pieces (authoritative statement):
    pushes an error item; a protocol violation terminates (C2HTermReq /
    close). Never a panic or silent drop.
 4. **Slot task**: `await_command` → dispatch → `begin_respond` → push
-   `W`. Only the slot task calls `begin_respond`; it decrements the
-   `executing` counter that gates teardown. `begin_respond` and
-   `respond_receiving` return `bool`: on `false` (refused) the caller
-   pushes no send work.
+   `W`. `ioutgt-queue` runs this loop; the transport supplies `exec`
+   (dispatch, then build `W`). Only the slot task calls `begin_respond`;
+   it decrements the `executing` counter that gates teardown.
+   `begin_respond` and `respond_receiving` return `bool`: on `false`
+   (refused) the caller pushes no send work.
    Every transition is state-checked in release builds too: an illegal
    one (double `release_tag`, `begin_respond` outside `Executing`, ...)
    is **refused** (no state or counter change; a refused `claim_tag` has
@@ -269,7 +288,12 @@ A transport supplies six pieces (authoritative statement):
 6. **Teardown**: stop intake (`ctx.close()`) → wait for `executing` = 0
    → `SendList::close` + socket shutdown → join the send task (drain
    work and ZC notifications) → free. Each wait has a time budget; if a
-   backend or send never finishes, leak rather than use-after-free.
+   backend or send never finishes, leak rather than use-after-free. The
+   transport stops intake; `Queue::shutdown(unwedge, R)` (`ioutgt-queue`)
+   does the rest, and frees the transport's resources `R` (TCP: socket +
+   permit; RDMA: verbs resources + permit) only after a clean drain. A
+   timeout or a send-task panic leaks the queue and `R` instead, and so
+   does dropping a started queue without `shutdown`.
 
 The §1/§2 invariants hold for every transport: no steady-state
 allocation, locks or atomic RMW on the IO path; mailbox-only entry;
@@ -300,7 +324,7 @@ TransportType::Rdma` sets the discovery TRTYPE. Details:
 | Host write | keyed SGL → RDMA READ into the slot's pool lease → `submit` on completion; small writes in-capsule; tag/pool exhaustion parks the command |
 | Host read | dispatch fills the slot → RDMA WRITE, then SEND with the CQE (QP ordering) |
 | Release | after both signaled response completions are reaped |
-| Memory | pool arena registered as an MR and an io_uring fixed buffer at install; the fixed-buffer slot is an RAII guard (`ioutgt_uring::FixedBuffer`) released on drop, so every early exit frees it (a teardown timeout leaks it deliberately) |
+| Memory | pool arena registered as an io_uring fixed buffer by `Queue::install` and as an MR by `RdmaQueue::new`; an early exit before the queue starts releases both, and after that only a clean `Queue::shutdown` does (a teardown timeout leaks them deliberately) |
 | Wakeup | persistent multishot poll on the completion-channel fd + reactor park-probe |
 
 ## 6. NVMe model (`ioutgt-nvme`)

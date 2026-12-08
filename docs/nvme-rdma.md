@@ -95,9 +95,11 @@ a **CM thread** (`ioutgt-rdma-cm`) with its own reactor:
    clamp depth (admin ≤ 32, IO ≤ --io-queue-size)
    build PD, comp channel, CQ, QP on the cm_id's device
    INIT ─► RTR ─► RTS (CM attributes)
+   Queue::install (ioutgt-queue), then MRs over its pool arena
    post all RECVs + arm CQ   ← before rdma_accept: first capsule is safe
    rdma_accept (CmRep crqsize = depth-1)
-   run(): bootstrap Connect, then reap loop + slot tasks
+   bootstrap: receive the Connect (admin: RDMA READ its data)
+   Queue::start, submit the Connect, then the reap loop
 ```
 
 The cm_id crosses threads inside the `Send` types `RdmaRaw` /
@@ -122,7 +124,9 @@ multi-SGE bug.
 
 ## Queue pipeline (`target.rs`)
 
-`RdmaQueue` = `QueueCore<Sqe>` + QP + four MRs:
+`run_conn` owns a `Queue<Sqe, RdmaResp>` (`ioutgt-queue`: the
+`QueueCore<Sqe>` slot engine, the response send list, the slot tasks)
+and `RdmaQueue`, the verbs side: QP + CQ + four MRs.
 
 | MR | Covers | Used by |
 |----|--------|---------|
@@ -131,13 +135,18 @@ multi-SGE bug.
 | resp bufs | per slot: 16 B CQE | SEND |
 | cdata buf | admin Connect data | READ |
 
-The pool arena's io_uring fixed-buffer slot is held by an RAII guard
-(`ioutgt_uring::FixedBuffer`) inside `RdmaQueue`, released on drop on every
-exit path; only the teardown-timeout leak path keeps it pinned.
+The pool arena belongs to the `Queue`, which also registers it as an
+io_uring fixed buffer. Its MR belongs to `RdmaQueue`, which holds its own
+reference to the arena in a field declared after the MR, so the memory
+outlives the registration however the two are released.
 
 **Bootstrap.** The first RECV is the Connect. IO queues send its 1024 B
 data in-capsule; the admin host sends it by keyed SGL, so the target
-RDMA-READs it into the cdata buffer first.
+RDMA-READs it into the cdata buffer first. Bootstrap is verbs only: the
+Connect then runs through the slot pipeline as the queue's first command
+(`claim_tag` + `submit` after `Queue::start`, as on TCP), and the reap
+loop posts its response like any other. `on_ctx` runs before it
+executes.
 
 **wr_id** = `kind << 40 | low32` (no lookup maps): RECV (1) → recv
 buffer index; SEND (2), WRITE (3), READ (4) → tag. READ is a request WR
@@ -147,10 +156,11 @@ and is not counted in `inflight[]`.
 recv/response buffers. One preallocated task per tag runs
 `await_command → dispatch::execute → begin_respond → push`; slot tasks
 post nothing. This is required: a parked Async Event Request must idle
-only its own task. A `JoinSet` aborts them when `run()` exits.
+only its own task. The tasks are `ioutgt-queue`'s (`Queue::start`); a
+clean `Queue::shutdown` aborts them.
 
 ```text
- run(): select! over
+ reap(): select! over
    comp channel ready (multishot POLL_ADD) ─► poll CQ, handle CQEs
    park-probe staged CQEs                  ─► same
    response SendList                       ─► yield once, take all,
@@ -203,13 +213,30 @@ see it only at the next backstop (≤ 1 s). The watchdog sees only admin
 traffic, so RDMA does **not** advertise `CTRATT.TBKAS`; hosts keep
 sending Keep Alive.
 
-Teardown: remove the park probe → `ctx.close()` (resolve AERs) → admin
-removes its controller from the registry (so IO queues follow fast) →
-wait up to 10 s for executing slots (a backend op may target the arena)
-→ timed out: leak queue and tasks; else unregister the pool buffer and
-drop. `Drop` drains the comp channel before the CQ is destroyed
-(`ibv_destroy_cq` hangs on unacked events). Struct field order is the
-verbs destroy order; do not change it.
+Teardown takes one path whatever ended the reap loop, an error
+included, so a failed response post or a fatal capsule cannot leave a
+ghost controller in the registry:
+
+1. The reap loop removes its park probe on every exit (a guard, so a
+   dropped future removes it too).
+2. `halt` moves the QP to the error state. This only signals: the NIC
+   stops using the queue's buffers, and the host's next send is never
+   acknowledged.
+3. `ctx.close()` resolves parked AERs.
+4. The admin queue removes its controller from the registry, before
+   the drain, so its IO queues' watchdogs follow fast.
+5. `Queue::shutdown` waits up to 10 s for executing slots (a backend op
+   may target the arena). Drained: it unregisters the pool buffer, then
+   drops `RdmaQueue` (QP, CQ, MRs) and the permit, then the queue.
+   Timed out: it leaks the queue, its tasks, `RdmaQueue` and the permit.
+
+An error before `Queue::start` releases normally instead: `RdmaQueue`
+(verbs first), then the unstarted queue, then the permit. After `start`,
+only `Queue::shutdown` frees the verbs resources and the permit: if
+`run_conn` is dropped or panics, its `ConnResources` guard halts the QP
+and leaks them with the queue. `RdmaQueue`'s `Drop` drains the comp
+channel before the CQ is destroyed (`ibv_destroy_cq` hangs on unacked
+events). Its field order is the verbs destroy order; do not change it.
 
 ## Poll mode (`--poll`)
 

@@ -63,7 +63,7 @@ cargo run --release --example loadgen -- \
 
 ## Architecture
 
-Ten crates in a strict dependency DAG (full diagrams: architecture.md
+Eleven crates in a strict dependency DAG (full diagrams: architecture.md
 §3). The two foundation leaves are `ioutgt-core` (the protocol-neutral
 queue engine — slot array, buffer pool, permits, `Backend` trait, the
 generic per-connection context `QueueCore<C>` (`QueueCore<Sqe>` for
@@ -77,11 +77,17 @@ client, and the decoder fuzz test) plus command execution (dispatch,
 admin/IO handlers, fabrics, CC/CSTS register state), mirroring kernel
 nvmet's `core.c`. `ioutgt-stream` is the
 transport-shared, ZC-aware gather-send harness `StreamSender`, layered
-above core + uring (walked end to end in `docs/stream-sender.md`). The
-frontends compose these:
-`ioutgt-nvme-tcp` (NVMe/TCP transport — joins `QueueCore<Sqe>` with a
-`SendList<SendWork>` as `NvmeTcpQueue` and drives `StreamSender`) and
-`ioutgt-nvme-rdma` (NVMe/RDMA transport), plus `ioutgt-backend` and
+above core + uring (walked end to end in `docs/stream-sender.md`).
+`ioutgt-queue`, also above core + uring, is the transport-shared queue
+lifetime `Queue<C, W>`: `install` allocates the slot engine and send list
+and registers the pool arena as an io_uring fixed buffer, `start` spawns
+one task per command slot, and `shutdown` drains the queue, or leaks it
+together with the transport's resources when a backend op or send never
+finishes. The frontends compose these:
+`ioutgt-nvme-tcp` (NVMe/TCP transport — reaches its `Queue<Sqe,
+SendWork>` through `NvmeTcpQueue` and drives `StreamSender`) and
+`ioutgt-nvme-rdma` (NVMe/RDMA transport — a `Queue<Sqe, RdmaResp>` plus
+the verbs side `RdmaQueue` and its reap loop), plus `ioutgt-backend` and
 `ioutgt-control`. Each transport crate is self-contained: it ships its
 own binary and assembles the target in `spawn_target()` / `main()`
 (`crates/ioutgt-nvme-tcp/src/lib.rs`, mirrored by `ioutgt-nvme-rdma`),
@@ -104,7 +110,8 @@ queue's slot engine and send list, which the recv and send paths reach
 through `NvmeTcpQueue` (ioutgt-nvme-tcp): `claim_tag`/`submit` →
 `await_command` → `dispatch::execute` → `begin_respond` + push a
 `SendWork` → the `StreamSender` send loop drains `queue.send` →
-`release_tag`.
+`release_tag`. RDMA's `run_conn()` (ioutgt-nvme-rdma) installs the same
+`Queue`, with one reap loop in place of the recv and send loops.
 
 ### Invariants — do not break
 
@@ -118,8 +125,9 @@ through `NvmeTcpQueue` (ioutgt-nvme-tcp): `claim_tag`/`submit` →
   `fabrics`/`status`/`digest` — the decoder fuzz test and the
   control-thread handshake depend on it. `ioutgt-core` stays
   dependency-free and in particular must not depend on `ioutgt-uring`.
-  (The transport-shared send harness that needs both — `StreamSender` —
-  lives in its own crate `ioutgt-stream`.)
+  (The transport-shared pieces that need both live in their own crates:
+  the send harness `StreamSender` in `ioutgt-stream`, the queue lifetime
+  in `ioutgt-queue`.)
 - **Reactor cancellation safety**: the slab entry, not the op future,
   owns kernel-visible resources. A future dropped mid-flight orphans its
   entry; the entry is freed only on the terminal CQE. Anything touching

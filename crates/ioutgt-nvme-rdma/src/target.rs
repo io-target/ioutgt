@@ -1,12 +1,18 @@
 //! Focused-v1 NVMe/RDMA target queue: drive the transport-neutral NVMe model
 //! ([`ioutgt_nvme::dispatch`]) over RDMA capsules on one CM-established RC QP.
 //!
-//! Per command: RECV the command capsule → parse the [`Sqe`] (and, for Connect,
-//! the in-capsule [`ConnectData`]) → run it through the slot pipeline and
-//! `dispatch::execute` → if it produced read data, RDMA WRITE
-//! `slot.data().segs()` to the host's keyed SGL → SEND the response capsule
-//! (the [`Cqe`]) → release the slot and re-arm the RECV. Mirrors the
-//! `ioutgt-nvme-tcp` `run_queue`, swapping its PDU staging for verbs.
+//! Per command: RECV the command capsule → parse the [`Sqe`] → run it through
+//! the slot pipeline and `dispatch::execute` → if it produced read data, RDMA
+//! WRITE `slot.data().segs()` to the host's keyed SGL → SEND the response
+//! capsule (the [`Cqe`]) → release the slot and re-arm the RECV. The fabrics
+//! Connect takes the same path as every other command; only its capsule (and,
+//! on the admin queue, its keyed-SGL connect data) is received before the
+//! queue starts. Mirrors the `ioutgt-nvme-tcp` `run_queue`, swapping its PDU
+//! staging for verbs.
+//!
+//! The queue's lifetime (pool arena install, one task per command slot,
+//! drain-or-leak teardown) is `ioutgt-queue`'s; this module adds the verbs
+//! resources ([`RdmaQueue`]) and the reap loop that owns them.
 //!
 //! Each connection is single-threaded (its queue thread owns the QP/CQ/MR
 //! pool); the harness routes connections to queue threads by qid
@@ -19,6 +25,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ioutgt_backend::AnyBackend;
+use ioutgt_core::permit::ConnPermit;
 use ioutgt_core::pool::MAX_SEGS;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::Registry;
@@ -28,7 +35,8 @@ use ioutgt_nvme::dispatch::{self, ConnCtx, Outcome, Role};
 use ioutgt_nvme::fabrics::ConnectData;
 use ioutgt_nvme::spec::Sqe;
 use ioutgt_nvme::status;
-use rdma_mummy_sys::ibv_sge;
+use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
+use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
 use sideway::ibverbs::AccessFlags;
 use sideway::ibverbs::completion::{
     CompletionChannel, GenericCompletionQueue, WorkCompletionStatus,
@@ -41,7 +49,6 @@ use sideway::ibverbs::queue_pair::{
     SetScatterGatherEntry, WorkRequestFlags,
 };
 use tokio::sync::Notify;
-use tokio::task::JoinSet;
 use zerocopy::{FromBytes, IntoBytes};
 
 use rdma_mummy_sys::{ibv_post_recv, ibv_recv_wr};
@@ -135,61 +142,29 @@ impl ProbeShared {
     }
 }
 
-/// The pool arena's io_uring fixed-buffer registration. Drop order inside:
-/// unregister the slot first (so no op can name the index once release
-/// starts), then the pool `Rc` (so the arena cannot be freed before the
-/// unregister). Also clears the pool's `buf_index`.
-struct PoolRegistration {
-    fixed: ioutgt_uring::FixedBuffer,
-    pool: Rc<ioutgt_core::pool::BufPool>,
-}
-
-impl PoolRegistration {
-    /// Teardown-timeout path: keep the kernel slot pinned and the pool's
-    /// `buf_index` set (no unregister), but release the guard's reactor
-    /// reference. The pool is leaked with the queue anyway, so its `Rc` is
-    /// forgotten.
-    fn leak(self) {
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` is never used or dropped again, so each field is
-        // moved out exactly once and `Drop` (take_buf_index) is skipped.
-        let (fixed, pool) = unsafe { (std::ptr::read(&this.fixed), std::ptr::read(&this.pool)) };
-        fixed.leak();
-        std::mem::forget(pool);
-    }
-}
-
-impl Drop for PoolRegistration {
-    fn drop(&mut self) {
-        // Stop handing out the index before the slot is released (the
-        // `fixed` field drops after this body runs).
-        self.pool.take_buf_index();
-    }
-}
-
-/// One RC connection's RDMA resources + the NVMe slot engine. Owns the receive
-/// capsule buffers and a send/response staging buffer, all registered as MRs.
+/// One RC connection's verbs resources and the reap loop's state: the QP, its
+/// CQ and completion channel, and MRs over the pool arena and over the receive
+/// capsule, response staging and connect-data buffers this struct owns. The
+/// slot engine and the send list belong to the connection's [`Queue`]; this
+/// holds `Rc`s to them.
 ///
 /// Field order is the drop order and is load-bearing: the QP is destroyed first
 /// (no in-flight DMA, and it frees the CQ for destroy), then each MR is
 /// deregistered *before* the memory it pins is freed (an MR outliving its backing
-/// buffer would `ibv_dereg_mr` an already-freed region). The fixed-buffer
-/// registration (`_fixed`) is released after the pool MR and before `nvme`, so it
-/// is cleared on every exit path (including early `?` returns) while the arena is
-/// still alive. [`Drop`] additionally
-/// drains the comp channel so destroying the CQ cannot block.
+/// buffer would `ibv_dereg_mr` an already-freed region). The pool arena belongs
+/// to the queue's `QueueCore`, and `nvme` is declared after `_pool_mr`: this
+/// struct's own reference keeps the arena alive until its MR is gone, however
+/// the [`Queue`] is released. [`Drop`] additionally drains the comp channel so
+/// destroying the CQ cannot block.
 pub struct RdmaQueue {
     qp: GenericQueuePair,
     cq: Rc<GenericCompletionQueue>,
     channel: Arc<CompletionChannel>,
-    /// MR over the data pool arena (local key for RDMA WRITE sges); dropped
-    /// before `nvme`, which owns the arena memory.
+    /// MR over the data pool arena (local key for RDMA READ/WRITE sges);
+    /// dropped before `nvme`, which keeps the arena memory alive.
     _pool_mr: Arc<MemoryRegion>,
     pool_lkey: u32,
-    /// io_uring fixed-buffer registration of the pool arena, if any; dropped
-    /// before `nvme` frees the arena. `mem::forget(self)` on teardown timeout
-    /// is leaked via `PoolRegistration::leak`.
-    _fixed: Option<PoolRegistration>,
+    /// The queue's slot engine (it owns the pool arena).
     nvme: Rc<QueueCore<Sqe>>,
     /// MR over the `nslots` receive capsule buffers; dropped before `recv_buf`.
     recv_mr: Arc<MemoryRegion>,
@@ -205,8 +180,9 @@ pub struct RdmaQueue {
     nslots: u32,
     /// Outstanding response WRs (WRITE + SEND) per tag; release the tag at 0.
     inflight: Vec<u8>,
-    /// Finished responses, pushed by the per-tag slot tasks (and the reap loop's
-    /// validation-failure path) and drained + posted by the reap loop.
+    /// The queue's send list: finished responses, pushed by the per-tag slot
+    /// tasks (and the reap loop's validation-failure path) and drained +
+    /// posted by the reap loop.
     responses: Rc<SendList<RdmaResp>>,
     /// For a deferred write command: the SQE stashed at RECV, submitted to its
     /// slot only once its host write-data RDMA READ (`WrKind::Read`) completes.
@@ -218,7 +194,7 @@ pub struct RdmaQueue {
     /// doorbell after each CQ-poll's RECV batch. Reused; sized to the queue depth.
     read_batch: Vec<PendingRead>,
     /// Park-probe rendezvous (see [`ProbeShared`]); the probe itself is
-    /// registered by [`Self::run`] and removed at its exits.
+    /// registered by [`Self::reap`] and removed at its exits.
     probe: Rc<ProbeShared>,
     /// Commands parked because every slot tag is held. RDMA-only ordering
     /// window: the response SEND delivers the CQE to the host — freeing its SQ
@@ -253,49 +229,31 @@ impl Drop for RdmaQueue {
 
 // Capsule/CQE lengths are small compile-time constants and slot tags fit u16
 // (sqsize <= MAX_QUEUE_ENTRIES); the casts here are provably lossless.
-#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+#[allow(clippy::cast_possible_truncation)]
 impl RdmaQueue {
-    /// Build the per-connection queue on the connection's PD/CQ/QP. `qid==0` is
-    /// the admin queue (its pool is sized so leases never block).
-    pub fn new(
-        qid: u16,
-        sqsize: u16,
-        sqhd_disabled: bool,
+    /// Build the connection's verbs side on its PD/CQ/QP, over the slot engine
+    /// and send list of `q`: register the pool arena and this struct's own
+    /// buffers as MRs. The arena's io_uring fixed-buffer registration is
+    /// `q`'s, not ours.
+    fn new(
+        q: &Queue<Sqe, RdmaResp>,
         pd: Arc<ProtectionDomain>,
         channel: Arc<CompletionChannel>,
         cq: Rc<GenericCompletionQueue>,
         qp: GenericQueuePair,
-        queue_buf_bytes: usize,
     ) -> io::Result<RdmaQueue> {
-        let pool_bytes = if qid == 0 {
-            usize::from(sqsize).max(1) * ioutgt_nvme::ADMIN_DATA_MAX
-        } else {
-            queue_buf_bytes
-        };
-        let nvme = QueueCore::new(qid, sqsize, pool_bytes, sqhd_disabled, Sqe::zeroed());
-        // Register the data pool arena as one MR — the local source for RDMA
-        // WRITEs of read responses.
+        let nvme = Rc::clone(q.core());
+        let sqsize = nvme.sqsize;
+        // Register the data pool arena as one MR: the local source of the RDMA
+        // WRITEs of read data and the landing zone of the write-data READs.
         let (ptr, len) = nvme.slots.pool().arena();
-        // SAFETY: the pool arena is owned by `nvme` (kept in this struct) and
-        // outlives the MR; LocalWrite lets read handlers fill it.
+        // SAFETY: the arena belongs to `nvme`, held in this struct in a field
+        // declared after `_pool_mr`, so the memory outlives the MR whichever
+        // of this struct and the `Queue` is released first (or both leak).
+        // LocalWrite lets read handlers and RDMA READs fill it.
         let pool_mr =
             unsafe { pd.reg_mr(ptr as usize, len, AccessFlags::LocalWrite) }.map_err(oerr)?;
         let pool_lkey = pool_mr.lkey();
-        // Also register the arena as an io_uring fixed buffer (TCP parity), so
-        // disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED — the kernel
-        // reuses the pre-pinned mapping instead of get_user_pages + IOMMU-
-        // mapping the pages on every IO (measured at ~7% of the io-thread on
-        // 4k randwrite). Best-effort: None (no kernel support / table full)
-        // keeps the plain readv/writev path. Released when the queue drops.
-        // SAFETY: the arena is owned by `nvme`, which outlives the
-        // registration (field order) or is leaked together with it.
-        let fixed = unsafe { ioutgt_uring::register_fixed_buffer(ptr, len) }.map(|fixed| {
-            nvme.slots.pool().set_buf_index(fixed.index());
-            PoolRegistration {
-                fixed,
-                pool: Rc::clone(nvme.slots.pool()),
-            }
-        });
 
         let nslots = u32::from(sqsize);
         let mut recv_buf = vec![0u8; sqsize as usize * CAPSULE_LEN];
@@ -342,7 +300,6 @@ impl RdmaQueue {
             nvme,
             pool_lkey,
             _pool_mr: pool_mr,
-            _fixed: fixed,
             recv_buf,
             recv_mr,
             resp_buf,
@@ -351,7 +308,7 @@ impl RdmaQueue {
             cdata_mr,
             nslots,
             inflight: vec![0u8; sqsize as usize],
-            responses: Rc::new(SendList::new(sqsize)),
+            responses: Rc::clone(q.send()),
             pending_read: vec![Sqe::zeroed(); sqsize as usize],
             wr,
             read_batch: Vec::with_capacity(sqsize as usize),
@@ -405,9 +362,9 @@ impl RdmaQueue {
     ///
     /// This shares the `WrId::new(WrKind::Read, _)` encoding with the write-data path's
     /// per-tag READs, with `0` in the low bits — but it is bootstrap-only and is
-    /// awaited to completion in [`Self::await_read`] *before* the steady reap loop
-    /// (and thus the `WrKind::Read => submit_pending` arm) exists, so the two never
-    /// coexist and the shared low value is unambiguous.
+    /// awaited to completion in [`Self::await_bootstrap`] *before* the steady reap
+    /// loop (and thus the `WrKind::Read => submit_pending` arm) exists, so the two
+    /// never coexist and the shared low value is unambiguous.
     fn post_read_cdata(&mut self, src: &KeyedSgl, len: usize) -> io::Result<()> {
         let lkey = self.cdata_mr.lkey();
         let addr = self.cdata_buf.as_ptr() as u64;
@@ -696,8 +653,7 @@ impl RdmaQueue {
     /// Service a response-WR completion — the CQE SEND, or the read-data RDMA
     /// WRITE that precedes it — counting it and dropping the tag's in-flight
     /// response count (releasing the slot at 0). Returns `true` if `kind` was a
-    /// response WR; `false` (a no-op) for RECV/READ. Shared by the steady reap
-    /// loop and [`Self::await_bootstrap`], which service responses identically.
+    /// response WR; `false` (a no-op) for RECV/READ.
     fn service_response(&mut self, kind: WrKind, low: u32) -> bool {
         match kind {
             WrKind::Send => self.wr.send.complete(),
@@ -709,10 +665,11 @@ impl RdmaQueue {
     }
 
     /// Bootstrap-only: park on the completion channel until a completion of
-    /// `kind` (`WrKind::Recv` for the Connect capsule, `WrKind::Read` for its keyed-SGL
-    /// connect data) arrives, returning its low bits (the recv buffer index /
-    /// tag). Response completions are serviced (slots released) meanwhile; the
-    /// steady reap loop takes over once [`Self::bootstrap`] returns.
+    /// `kind` (`WrKind::Recv` for the Connect capsule, `WrKind::Read` for its
+    /// keyed-SGL connect data) arrives, returning its low bits (the recv buffer
+    /// index). The queue has not started yet, so no response WR is in flight;
+    /// any other completion is skipped. The reap loop takes over once
+    /// [`Self::bootstrap`] returns.
     async fn await_bootstrap(&mut self, kind: WrKind) -> io::Result<u32> {
         // One Connect per queue, so this one-time buffer is fine.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(8);
@@ -736,10 +693,6 @@ impl RdmaQueue {
                     .complete();
                     return Ok(low);
                 }
-                // Not the awaited kind: service any response WR (SEND/WRITE) so
-                // slots still release during bootstrap; a non-awaited RECV/READ
-                // is ignored (`service_response` returns false).
-                self.service_response(k, low);
             }
         }
     }
@@ -1050,22 +1003,17 @@ impl RdmaQueue {
         Ok(())
     }
 
-    /// Bootstrap the controller from the first capsule (the fabrics Connect),
-    /// dispatch it, and return the dispatch context.
+    /// Receive the first capsule, the fabrics Connect, and its connect data,
+    /// then re-arm the capsule's RECV. Verbs only: nothing is dispatched. The
+    /// queue starts afterwards, and the Connect runs through the slot pipeline
+    /// as its first command.
     ///
     /// The connect data lands two ways depending on the queue: the **admin**
     /// queue's host sends it via a keyed SGL (host-resident), so we RDMA READ it
-    /// into `cdata_buf`; an **IO** queue's host sends it inline (in-capsule). We
-    /// branch on the SGL descriptor type byte.
-    async fn bootstrap(
-        &mut self,
-        port: &Arc<PortConfig<AnyBackend>>,
-        registry: &Arc<Registry>,
-        peer: &str,
-    ) -> io::Result<Rc<ConnCtx<AnyBackend>>> {
+    /// into `cdata_buf`; an **IO** queue's host sends it inline (in-capsule).
+    /// [`parse_connect`] branches on the SGL descriptor type byte.
+    async fn bootstrap(&mut self) -> io::Result<(Sqe, Box<ConnectData>)> {
         let idx = self.await_bootstrap(WrKind::Recv).await?;
-        // Inline for an in-capsule (IO-queue) connect; Keyed for an admin-queue
-        // connect whose data we must RDMA READ below.
         let (sqe, source) = parse_connect(self.recv_slice(idx))?;
         self.post_recv(idx)?;
 
@@ -1082,44 +1030,37 @@ impl RdmaQueue {
                 )
             }
         };
-
-        // qid 0 bootstraps a new controller (new_admin); qid n attaches to the
-        // controller the admin Connect created, by cntlid (new_io).
-        let ctx = if self.nvme.qid == 0 {
-            ConnCtx::new_admin(
-                Rc::clone(&self.nvme),
-                Arc::clone(port),
-                Arc::clone(registry),
-                connect_data,
-                peer.to_string(),
-            )
-        } else {
-            ConnCtx::new_io(
-                Rc::clone(&self.nvme),
-                Arc::clone(port),
-                Arc::clone(registry),
-                connect_data,
-                peer.to_string(),
-            )
-        };
-
-        let nvme = Rc::clone(&self.nvme);
-        let tag = nvme
-            .claim_tag()
-            .ok_or_else(|| io::Error::other("no tag for connect"))?;
-        nvme.submit(tag, sqe);
-        let cmd = nvme.await_command(tag).await;
-        let outcome = dispatch::execute(&ctx, tag, &cmd).await;
-        if !nvme.begin_respond(tag) {
-            return Err(io::Error::other("slot lifecycle violation at bootstrap"));
-        }
-        self.post_responses_batch(&[RdmaResp { tag, cmd, outcome }])?;
-        Ok(ctx)
+        Ok((sqe, connect_data))
     }
 
     /// The QP number to hand back to the host in the CM accept reply.
     pub fn qp_number(&self) -> u32 {
         self.qp.qp_number()
+    }
+
+    /// Move the QP to the error state. This only signals; nothing is freed.
+    /// The NIC flushes every posted WR and stops touching this queue's
+    /// buffers, and the host's next send is never acknowledged, so the host
+    /// sees the queue fail, as it does when the QP is destroyed. Idempotent; a
+    /// failure is only logged, since the QP is being torn down either way.
+    fn halt(&mut self) {
+        // SAFETY: an all-zero `ibv_qp_attr` is a valid value (plain C data);
+        // only `qp_state` is read, per the mask below.
+        let mut attr: ibv_qp_attr = unsafe { std::mem::zeroed() };
+        attr.qp_state = ibv_qp_state::IBV_QPS_ERR;
+        let mask = i32::try_from(ibv_qp_attr_mask::IBV_QP_STATE.0).unwrap_or(1);
+        // SAFETY: the QP is live (owned by `self`); `ibv_modify_qp` reads
+        // `attr` during the call only. Raw rather than sideway's `modify`,
+        // whose error path can panic, since this also runs from a `Drop`
+        // during unwinding.
+        let rc = unsafe { ibv_modify_qp(self.qp.qp().as_ptr(), &mut attr, mask) };
+        if rc != 0 {
+            tracing::debug!(
+                qid = self.nvme.qid,
+                rc,
+                "nvme-rdma: moving the QP to the error state failed"
+            );
+        }
     }
 
     /// Post all RECV WRs and arm the CQ. Must be called once, after the QP is at
@@ -1133,32 +1074,6 @@ impl RdmaQueue {
         crate::cq::arm(&self.cq)
     }
 
-    /// One persistent task per slot (preallocated at queue install — zero
-    /// per-command allocation): each loops await_command → dispatch →
-    /// begin_respond → push the response for the reap loop to post. Dispatch
-    /// off the reap loop means a parked Async Event Request (held until an
-    /// async event) cannot stall the queue. The JoinSet aborts every task when
-    /// it drops at `run` exit, so a parked AER task is torn down cleanly.
-    fn spawn_slot_tasks(&self, ctx: &Rc<ConnCtx<AnyBackend>>) -> JoinSet<()> {
-        let mut slot_tasks: JoinSet<()> = JoinSet::new();
-        for tag in 0..u16::try_from(self.nslots).unwrap_or(u16::MAX) {
-            let nvme = Rc::clone(&self.nvme);
-            let ctx = Rc::clone(ctx);
-            let responses = Rc::clone(&self.responses);
-            slot_tasks.spawn_local(async move {
-                loop {
-                    let cmd = nvme.await_command(tag).await;
-                    let outcome = dispatch::execute(&ctx, tag, &cmd).await;
-                    if !nvme.begin_respond(tag) {
-                        continue;
-                    }
-                    responses.push(RdmaResp { tag, cmd, outcome });
-                }
-            });
-        }
-        slot_tasks
-    }
-
     /// Reactor park-probe: drain this queue's CQ at the reactor's sleep
     /// point — under load completions are reaped with no comp-channel
     /// event, no read(2) and no poll round-trip per batch (measured ~16%
@@ -1168,9 +1083,9 @@ impl RdmaQueue {
     /// The probe only stages + wakes; processing stays in this loop.
     ///
     /// `poll` selects poll mode (see the caller): with it set, the probe spins
-    /// while IO is in flight instead of sleeping. Returns the probe handle for
-    /// [`ioutgt_uring::remove_park_probe`].
-    fn install_park_probe(&self, poll: bool) -> io::Result<u64> {
+    /// while IO is in flight instead of sleeping. The returned guard removes
+    /// the probe when dropped.
+    fn install_park_probe(&self, poll: bool) -> io::Result<ParkProbe> {
         let shared = Rc::clone(&self.probe);
         let cq = Rc::clone(&self.cq);
         let last_active = Rc::new(std::cell::Cell::new(std::time::Instant::now()));
@@ -1226,76 +1141,18 @@ impl RdmaQueue {
             }),
             spin,
         )
-    }
-
-    /// Teardown: resolve parked AERs, then drain in-flight dispatches before
-    /// returning (returning drops `self` → the QP and the pool arena). A slot
-    /// task mid-dispatch may have a backend op in flight into the arena; the
-    /// in-flight RDMA WRs are handled by the QP destroy + Drop's CQ drain.
-    /// `ctx.close()` lets executing() reach 0. Bounded; the memory backend
-    /// dispatches synchronously, so this is ~instant there.
-    async fn teardown(
-        self,
-        ctx: Rc<ConnCtx<AnyBackend>>,
-        slot_tasks: JoinSet<()>,
-        result: io::Result<()>,
-    ) -> io::Result<()> {
-        tracing::debug!(qid = self.nvme.qid, "nvme-rdma: queue teardown");
-        ctx.close();
-        // Tear down the controller when its admin queue dies (TCP parity).
-        // Removed before the drain so the IO queues' watchdogs see it gone and
-        // follow promptly — an abruptly-vanished host sends no per-queue DREQs.
-        if let Role::Admin(admin) = &ctx.role {
-            let cntlid = admin.cntlid.get();
-            if cntlid != 0 && ctx.registry.remove(cntlid).is_some() {
-                tracing::info!(cntlid, "nvme-rdma: controller removed");
-            }
-        }
-        let mut waited = 0u32;
-        while self.nvme.slots.executing() > 0 && waited < 10_000 {
-            match ioutgt_uring::ops::sleep(std::time::Duration::from_millis(2)) {
-                Ok(s) => {
-                    let _ = s.await;
-                }
-                Err(_) => break,
-            }
-            waited += 2;
-        }
-        if self.nvme.slots.executing() > 0 {
-            // A wedged backend op (file backend) still references the pool arena.
-            // Returning would drop `self` (dereg the MRs, free the arena) and the
-            // slot tasks while the kernel may still write into the arena — a UAF.
-            // Leak both instead, keeping the arena + the op's buffer alive for the
-            // process's remaining lifetime (mirrors the TCP teardown). v1's memory
-            // backend dispatches synchronously, so this is never reached.
-            tracing::warn!(
-                qid = self.nvme.qid,
-                executing = self.nvme.slots.executing(),
-                "nvme-rdma: teardown drain timed out; leaking queue + tasks"
-            );
-            std::mem::forget(slot_tasks);
-            let mut this = self;
-            if let Some(reg) = this._fixed.take() {
-                reg.leak();
-            }
-            std::mem::forget(this);
-            return result;
-        }
-        // All ops have drained: dropping `self` releases the fixed-buffer
-        // registration (see `RdmaQueue::_fixed`). The leak branch above
-        // intentionally keeps it pinned.
-        result
+        .map(ParkProbe)
     }
 
     /// One backstop-timer tick: re-arm the CQ, drain any completion whose
     /// comp-channel event was lost, re-arm the timer, and — on a healthy poll —
     /// run the keep-alive watchdog. Returns the reap-loop step (`Ok(true)` =
-    /// tear down). Split out of the `run` select arm so the fallible steps can
-    /// use `?` here: the arm itself must stay `?`-free (a `?` there returns from
-    /// `run`, skipping `remove_park_probe`), so it forwards to this helper and
-    /// lets the result flow through `step`. See the backstop arm for the
+    /// tear down). Split out of the `reap` select arm so the fallible steps can
+    /// use `?` here: the arm itself stays `?`-free, so every exit leaves through
+    /// the loop's `break` and its violation check, and forwards to this helper,
+    /// letting the result flow through `step`. See the backstop arm for the
     /// missed-events rationale. On the `?` error paths the timer is left unreset,
-    /// which is harmless — an error breaks the reap loop and teardown drops it.
+    /// which is harmless — an error breaks the reap loop, which drops it.
     fn backstop_tick(
         &mut self,
         ctx: &Rc<ConnCtx<AnyBackend>>,
@@ -1316,24 +1173,20 @@ impl RdmaQueue {
         }
     }
 
-    /// Drive this connection: bootstrap the controller from the Connect capsule,
-    /// then process commands until the QP errors (peer disconnect) or a fatal
-    /// error. Requires [`prime`](Self::prime) to have been called first. `on_ctx`
-    /// is invoked once with the dispatch context after bootstrap — the harness
-    /// uses it to register the controller (AER nudges) and its per-queue stats.
-    pub async fn run(
-        mut self,
-        port: Arc<PortConfig<AnyBackend>>,
-        registry: Arc<Registry>,
-        peer: String,
-        stop: Arc<Notify>,
-        on_ctx: impl FnOnce(&Rc<ConnCtx<AnyBackend>>),
+    /// The reap loop: process capsules, completions and finished responses
+    /// until the QP errors (peer disconnect), `stop` fires (CM Disconnected),
+    /// the watchdog trips, the queue is poisoned, or a fatal error. It frees
+    /// nothing: the caller tears down whatever ended it. The park probe it
+    /// installs is removed on every exit, a dropped future's included.
+    ///
+    /// `poll` selects poll mode (`--poll`, IO queues only; see
+    /// [`Self::install_park_probe`]).
+    async fn reap(
+        &mut self,
+        ctx: &Rc<ConnCtx<AnyBackend>>,
+        stop: &Notify,
+        poll: bool,
     ) -> io::Result<()> {
-        let ctx = self.bootstrap(&port, &registry, &peer).await?;
-        on_ctx(&ctx);
-
-        let slot_tasks = self.spawn_slot_tasks(&ctx);
-
         let responses = Rc::clone(&self.responses);
         // Reused across iterations: the steady IO path allocates nothing.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(64);
@@ -1354,22 +1207,13 @@ impl RdmaQueue {
         // `sleep` rebuilt its timer op every wake and never survived to elapse
         // under load, which is exactly how a stranded completion wedged the queue.
         let mut backstop = std::pin::pin!(ioutgt_uring::ops::sleep(BACKSTOP)?);
-        // Poll mode (`--poll`): while commands are in flight (any tag
-        // claimed), the spin predicate keeps the reactor from sleeping —
-        // the CQ is busy-polled at park cadence and completions never
-        // wait for an event. The moment the queue drains idle (all tags
-        // free — the admin queue between keep-alives, an idle
-        // connection), the probe arms the CQ and the thread sleeps
-        // event-driven; the next capsule's comp event resumes the spin.
-        // One core per IO thread only while it is doing IO. The admin
-        // queue (qid 0) never spins: its parked Async Event Request holds
-        // a slot for the controller lifetime (so `idle()` is never true
-        // there), and keep-alive latency does not merit a core.
-        let poll = port.poll && self.nvme.qid != 0;
-        let probe_id = self.install_park_probe(poll)?;
+        // The probe polls the CQ from the reactor; the guard removes it when
+        // this function returns or its future is dropped, before the caller can
+        // tear down anything it touches.
+        let _probe = self.install_park_probe(poll)?;
         // Reap until peer-gone (a flushed completion), a CM Disconnected (`stop`),
-        // or a fatal error; then drain and tear down. Each select arm yields
-        // Ok(false) to keep going, Ok(true) to stop, or Err for a fatal error.
+        // or a fatal error. Each select arm yields Ok(false) to keep going,
+        // Ok(true) to stop, or Err for a fatal error.
         let result: io::Result<()> = loop {
             let step: io::Result<bool> = tokio::select! {
                 ev = comp_poll.next() => match ev {
@@ -1382,12 +1226,12 @@ impl RdmaQueue {
                     // transition instead of once per completion batch.
                     Some(Ok(revents)) => match crate::cq::acknowledge(revents, &self.channel, &self.cq) {
                         Err(e) => Err(e),
-                        Ok(()) => self.process_cqes(&ctx, &mut comps),
+                        Ok(()) => self.process_cqes(ctx, &mut comps),
                     },
                 },
                 // The park-probe staged completions while we were between
                 // wakes: process them (drain_into consumes `staged` first).
-                () = self.probe.staged_ready() => self.process_cqes(&ctx, &mut comps),
+                () = self.probe.staged_ready() => self.process_cqes(ctx, &mut comps),
                 Some(resp) = responses.next() => {
                     // Collect this wake's response and any siblings, then post
                     // them all on one doorbell. The first push wakes this task
@@ -1416,12 +1260,10 @@ impl RdmaQueue {
                 // so a busy select! cannot starve it) and re-arms + re-drains, so a
                 // stranded completion is recovered within one interval (the
                 // userspace analog of nvmet-rdma's missed-events re-poll).
-                // NB: no `?` in this arm — it would return from run() and skip
-                // the remove_park_probe below, leaving a stale probe arming a
-                // dead CQ on this (shared, long-lived) queue thread. Errors
-                // must flow through `step` so every exit passes the removal.
+                // NB: no `?` in this arm — errors flow through `step`, so every
+                // exit passes the violation check below.
                 res = backstop.as_mut() => match res {
-                    Ok(()) => self.backstop_tick(&ctx, &mut comps, backstop.as_mut()),
+                    Ok(()) => self.backstop_tick(ctx, &mut comps, backstop.as_mut()),
                     Err(e) => Err(e),
                 }
             };
@@ -1445,13 +1287,16 @@ impl RdmaQueue {
                 "slot lifecycle violation; closing connection"
             );
         }
+        result
+    }
+}
 
-        // The probe polls the CQ from the reactor; remove it before any
-        // teardown of the resources it touches (both the normal drop and the
-        // wedged-backend leak path below).
-        ioutgt_uring::remove_park_probe(probe_id);
+/// A registered reactor park probe, removed when dropped.
+struct ParkProbe(u64);
 
-        self.teardown(ctx, slot_tasks, result).await
+impl Drop for ParkProbe {
+    fn drop(&mut self) {
+        ioutgt_uring::remove_park_probe(self.0);
     }
 }
 
@@ -1631,48 +1476,60 @@ pub struct RdmaConn {
     pub port: Arc<PortConfig<AnyBackend>>,
     /// The controller registry (shared across this port's queues).
     pub registry: Arc<Registry>,
-    /// Live-connection accounting permit; held for the connection's lifetime
-    /// and dropped when its queue ends, so the harness's active count +
-    /// idle-teardown track it.
-    pub permit: ioutgt_core::permit::ConnPermit,
+    /// Live-connection accounting permit, so the harness's active count and
+    /// idle teardown track the connection: returned when the queue is torn
+    /// down cleanly (or fails before it starts), leaked with the queue when it
+    /// is not.
+    pub permit: ConnPermit,
     /// Fired by the CM listener on this connection's `Disconnected` event; the
-    /// reap loop ([`RdmaQueue::run`]) selects on it and ends the queue (our
+    /// reap loop (`RdmaQueue::reap`) selects on it and ends the queue (our
     /// manually-built QP isn't cm_id-associated, so `rdma_disconnect` doesn't
     /// flush it — this is how a graceful host disconnect tears the queue down).
     pub stop: Arc<Notify>,
 }
 
-/// Build the queue for an accepted [`RdmaConn`] and drive it to completion: build
-/// the QP on the cm_id's own device context, drive it to RTS via the CM-derived
-/// attributes, prime the RECVs, `accept` with a [`CmRep`], then run
-/// [`RdmaQueue::run`]. This is the reactor-bound half of accepting — it must run
-/// on the thread whose io_uring reaps this queue's completions (the same reactor
-/// thread today; a queue thread once wired into the harness). `on_ctx` is invoked
-/// with the dispatch context after bootstrap (see [`RdmaQueue::run`]).
+/// Build the queue for an accepted [`RdmaConn`] and drive it to completion:
+/// build the QP on the cm_id's own device context and drive it to RTS via the
+/// CM-derived attributes, install the [`Queue`] and its verbs side, prime the
+/// RECVs, `accept` with a [`CmRep`], receive the Connect, then start the slot
+/// tasks and run the reap loop. This is the reactor-bound half of accepting: it
+/// must run on the queue thread whose io_uring reaps this queue's completions.
+/// `on_ctx` is invoked with the dispatch context before the Connect executes.
+///
+/// Until the queue starts, an error return releases everything: the verbs
+/// resources, then the queue and its arena, then the permit. From then on
+/// there is one exit, whatever ends the reap loop: `close_queue` closes the
+/// context, removes an admin queue's controller, and drains the queue or leaks
+/// it.
 pub async fn run_conn(
     conn: RdmaConn,
     on_ctx: impl FnOnce(&Rc<ConnCtx<AnyBackend>>),
 ) -> io::Result<()> {
-    let dev = conn
-        .id
+    let RdmaConn {
+        id,
+        qid,
+        hsqsize,
+        port,
+        registry,
+        permit,
+        stop,
+    } = conn;
+    let dev = id
         .get_device_context()
         .ok_or_else(|| io::Error::other("connect request without device context"))?;
 
     // hsqsize is 0-based; clamp the queue depth to what we advertise (admin to the
     // fabrics AQ depth) so a buggy/hostile host can't over-size the QP/recv_buf.
-    let sqsize = clamp_sqsize(conn.qid, conn.hsqsize, conn.port.io_queue_size);
-    let (pd, channel, cq, qp) =
-        build_conn_resources(&dev, sqsize, conn.qid, conn.port.queue_buf_bytes)?;
-    conn.id.get_qp_attr(QueuePairState::Init)?.apply(&qp)?;
-    conn.id
-        .get_qp_attr(QueuePairState::ReadyToReceive)?
-        .apply(&qp)?;
+    let sqsize = clamp_sqsize(qid, hsqsize, port.io_queue_size);
+    let (pd, channel, cq, qp) = build_conn_resources(&dev, sqsize, qid, port.queue_buf_bytes)?;
+    id.get_qp_attr(QueuePairState::Init)?.apply(&qp)?;
+    id.get_qp_attr(QueuePairState::ReadyToReceive)?.apply(&qp)?;
     // librdmacm has already computed this QP's `max_rd_atomic` (the max
     // write-data RDMA READs we can have outstanding) into the RTS attr as
     // min(the request's initiator_depth, device `max_qp_init_rd_atom`). Capture
     // it so the CM accept reply advertises the *same* value as the QP holds —
     // see the `accept` call below.
-    let mut rts_attr = conn.id.get_qp_attr(QueuePairState::ReadyToSend)?;
+    let mut rts_attr = id.get_qp_attr(QueuePairState::ReadyToSend)?;
     let initiator_depth = rts_attr.max_read_atomic();
     // Widen the IO queues' RC ACK timeout to 4.096us * 2^20 (~4.3s).
     // librdmacm derives a short timeout from the CM path; under sustained large
@@ -1683,29 +1540,41 @@ pub async fn run_conn(
     // does not bump) and wedge QID 0 — the very stall we are avoiding. Admin keeps
     // the CM-default (short) timeout so keep-alive recovers fast. Diagnostic
     // mitigation, not a final design choice.
-    if conn.qid != 0 {
+    if qid != 0 {
         rts_attr.setup_timeout(20);
-        tracing::debug!(
-            qid = conn.qid,
-            ack_timeout = 20,
-            "widened IO-queue RC ACK timeout"
-        );
+        tracing::debug!(qid, ack_timeout = 20, "widened IO-queue RC ACK timeout");
     }
     rts_attr.apply(&qp)?;
 
-    let mut queue = RdmaQueue::new(
-        conn.qid,
+    // Admin: a pool sized so its (synchronous) data leases never block. IO:
+    // the port's shared pool, deliberately smaller than depth × MDTS; a write
+    // that cannot lease waits on `pool_wait`.
+    let pool_bytes = if qid == 0 {
+        usize::from(sqsize).max(1) * ioutgt_nvme::ADMIN_DATA_MAX
+    } else {
+        port.queue_buf_bytes
+    };
+    // `install` also registers the pool arena as an io_uring fixed buffer (best
+    // effort), so disk IO from pooled slots uses READV_FIXED/WRITEV_FIXED: the
+    // kernel reuses the pre-pinned mapping instead of get_user_pages + IOMMU-
+    // mapping the pages on every IO (measured at ~7% of the io-thread on 4k
+    // randwrite). RDMA reserves no send arena: its responses are verbs WRs.
+    let mut q: Queue<Sqe, RdmaResp> = Queue::install(QueueConfig {
+        qid,
         sqsize,
-        false,
-        pd,
-        channel,
-        Rc::new(cq),
-        qp,
-        conn.port.queue_buf_bytes,
-    )?;
-    let qp_num = queue.qp_number();
+        pool_bytes,
+        sqhd_disabled: false,
+        init: Sqe::zeroed(),
+        send_arena_bytes: 0,
+        teardown_budget: TEARDOWN_BUDGET,
+    });
+    // Declared after `q`, so an early return drops the verbs side (QP first,
+    // then the MRs) before the unstarted queue releases its arena; `RdmaQueue`
+    // also holds its own reference to the arena.
+    let mut rdma = RdmaQueue::new(&q, pd, channel, Rc::new(cq), qp)?;
+    let qp_num = rdma.qp_number();
     // Post RECVs + arm before accepting, so the host's first capsule is caught.
-    queue.prime()?;
+    rdma.prime()?;
     // crqsize is 0-based: report the (possibly clamped) queue size we built so
     // the host sizes its queue to match.
     let rep = CmRep {
@@ -1721,25 +1590,166 @@ pub async fn run_conn(
     // (qd > 1) the host NAK'd the 2nd+ read → transport retry exhaustion → QP
     // error → connection reset (reconnect storm). responder_resources is 0: an
     // nvme-rdma host never issues RDMA reads against the target.
-    conn.id.accept(qp_num, &rep, 0, initiator_depth)?;
+    id.accept(qp_num, &rep, 0, initiator_depth)?;
     // qid ↔ QPN map: lets a kernel-side `rxe0: qp#N ...` error line be
     // attributed to (or ruled out as) one of our queues.
-    tracing::info!(
-        qid = conn.qid,
-        qpn = qp_num,
-        initiator_depth,
-        "rdma queue accepted"
-    );
+    tracing::info!(qid, qpn = qp_num, initiator_depth, "rdma queue accepted");
 
-    let peer = format!("rdma:qid{}", conn.qid);
-    queue
-        .run(conn.port, conn.registry, peer, conn.stop, on_ctx)
-        .await
+    let (connect, connect_data) = rdma.bootstrap().await?;
+
+    // Poll mode (`--poll`): while commands are in flight (any tag claimed),
+    // the spin predicate keeps the reactor from sleeping — the CQ is
+    // busy-polled at park cadence and completions never wait for an event.
+    // The moment the queue drains idle (all tags free — an idle connection),
+    // the probe arms the CQ and the thread sleeps event-driven; the next
+    // capsule's comp event resumes the spin. One core per IO thread only while
+    // it is doing IO. The admin queue (qid 0) never spins: its parked Async
+    // Event Request holds a slot for the controller lifetime (so `idle()` is
+    // never true there), and keep-alive latency does not merit a core.
+    let poll = port.poll && qid != 0;
+    // qid 0 creates a controller when its Connect runs (new_admin); qid n
+    // attaches to the controller the admin Connect created, by cntlid
+    // (new_io).
+    let peer = format!("rdma:qid{qid}");
+    let ctx = if qid == 0 {
+        ConnCtx::new_admin(Rc::clone(q.core()), port, registry, connect_data, peer)
+    } else {
+        ConnCtx::new_io(Rc::clone(q.core()), port, registry, connect_data, peer)
+    };
+    on_ctx(&ctx);
+
+    // From here on the verbs resources and the permit are freed only by
+    // `Queue::shutdown`; see `ConnResources`.
+    let mut resources = ConnResources(Some((rdma, permit)));
+    start_queue(&mut q, &ctx);
+    // The Connect runs through the slot pipeline as this queue's first
+    // command, and the reap loop posts its response like any other.
+    let tag = q.core().claim_tag().expect("fresh queue has free tags");
+    q.core().submit(tag, connect);
+
+    let result = resources.rdma().reap(&ctx, &stop, poll).await;
+    // The reap loop was the QP's only user. Stop it now, so the NIC stops
+    // using the queue's buffers and the host sees the queue end, whether the
+    // drain below frees them or leaks them.
+    resources.rdma().halt();
+    if let Teardown::Leaked { executing, .. } =
+        close_queue(q, &ctx, move || resources.into_inner()).await
+    {
+        // A wedged backend op still references the pool arena: the queue, its
+        // tasks, the verbs resources and the permit are leaked rather than
+        // freed under it.
+        tracing::warn!(
+            qid,
+            executing,
+            "nvme-rdma: teardown incomplete; leaking queue and tasks"
+        );
+    }
+    result
+}
+
+/// Spawn the queue's slot tasks: each executes its slot's commands against
+/// `ctx` and hands the response to the reap loop, which posts it. Dispatch
+/// off the reap loop means a parked Async Event Request (held until an async
+/// event) idles only its own task.
+fn start_queue(q: &mut Queue<Sqe, RdmaResp>, ctx: &Rc<ConnCtx<AnyBackend>>) {
+    let ctx = Rc::clone(ctx);
+    q.start(async move |tag, cmd: Sqe| RdmaResp {
+        tag,
+        cmd,
+        outcome: dispatch::execute(&ctx, tag, &cmd).await,
+    });
+}
+
+/// The one exit of a connection whose queue has started, whatever ended its
+/// reap loop, an error included (a failed response post or a fatal capsule
+/// must not leave a ghost controller behind): stop intake, take the
+/// controller down with its admin queue, then drain the queue or leak it.
+///
+/// The controller leaves the registry before the drain, so the IO queues'
+/// watchdogs see it gone and follow promptly; an abruptly vanished host sends
+/// no per-queue DREQs. Generic over the resources so the path can be tested
+/// without verbs; `run_conn` passes `(RdmaQueue, ConnPermit)`.
+///
+/// The resources come as a closure called only as `Queue::shutdown`'s
+/// argument: until then they stay in `run_conn`'s `ConnResources` guard, so
+/// a panic in the steps before the drain leaks them rather than frees them.
+async fn close_queue<R>(
+    q: Queue<Sqe, RdmaResp>,
+    ctx: &ConnCtx<AnyBackend>,
+    resources: impl FnOnce() -> R,
+) -> Teardown {
+    tracing::debug!(qid = ctx.queue.qid, "nvme-rdma: queue teardown");
+    // Stop intake: resolve parked AERs (their slots count as executing), so
+    // the drain terminates promptly.
+    ctx.close();
+    if let Role::Admin(admin) = &ctx.role {
+        let cntlid = admin.cntlid.get();
+        if cntlid != 0 && ctx.registry.remove(cntlid).is_some() {
+            tracing::info!(cntlid, "nvme-rdma: controller removed");
+        }
+    }
+    // Nothing to unwedge: RDMA has no send task, and the reap loop, which
+    // posted the responses, has returned.
+    q.shutdown(|| {}, resources()).await
+}
+
+/// The connection's verbs resources and permit, from `Queue::start` until
+/// `run_conn` hands them to `Queue::shutdown`, the one place that may free
+/// them.
+///
+/// Once the queue has started, a slot task may have a backend op in flight
+/// into the pool arena, and the NIC may still DMA into it (and into the
+/// capsule and response buffers) through the QP and its MRs. A started
+/// [`Queue`] dropped without `shutdown` (the `run_conn` future dropped
+/// mid-flight, or a panic) leaks the arena and its tasks. Dropping this guard
+/// leaks the QP, CQ, MRs and their buffers with them, and the permit, never
+/// returned, keeps the queue-thread pool (and so the tasks' `LocalSet`) alive.
+/// It does move the QP to the error state first ([`RdmaQueue::halt`]), which
+/// only signals: the NIC stops using the leaked buffers, and the host sees the
+/// queue end as it does on a normal teardown. It sends no CM disconnect, as
+/// the normal teardown does not either. `run_conn` halts the QP before
+/// `into_inner`, so resources leaked later, inside `Queue::shutdown`, are
+/// halted too.
+struct ConnResources(Option<(RdmaQueue, ConnPermit)>);
+
+impl ConnResources {
+    /// The verbs side, for the reap loop.
+    fn rdma(&mut self) -> &mut RdmaQueue {
+        &mut self.0.as_mut().expect("held until into_inner").0
+    }
+
+    /// Hand the resources over (to `Queue::shutdown`).
+    fn into_inner(mut self) -> (RdmaQueue, ConnPermit) {
+        self.0.take().expect("held until into_inner")
+    }
+}
+
+impl Drop for ConnResources {
+    fn drop(&mut self) {
+        if let Some(mut resources) = self.0.take() {
+            resources.0.halt();
+            std::mem::forget(resources);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ioutgt_core::subsystem::TransportType;
+    use ioutgt_nvme::fabrics::{
+        ConnectCommand, DISCOVERY_NQN, PropertyCommand, cc as fabrics_cc, fctype, prop,
+    };
+    use ioutgt_nvme::spec::{Cqe, admin_opcode};
+    use ioutgt_uring::{QueueRuntime, RingConfig};
+    use zerocopy::FromZeros;
+
     use super::*;
+    use crate::cm::{CmChannel, EventType};
+    use crate::cmproto::CmReq;
 
     fn capsule(len: usize, sgl_type: u8, rkey: u32, sgl_len: u32, addr: u64) -> Vec<u8> {
         let mut c = vec![0u8; len];
@@ -1841,5 +1851,431 @@ mod tests {
         // SQE present but inline connect data truncated.
         let c = capsule(SQE_LEN + 100, INLINE_SGL_TYPE, 0, 0, 0);
         assert_eq!(parse_connect(&c).err(), Some(FlowError::ShortCapsule));
+    }
+
+    /// A port with no NVM subsystems: only the discovery controller.
+    fn discovery_port() -> Arc<PortConfig<AnyBackend>> {
+        Arc::new(PortConfig {
+            traddr: String::new(),
+            trsvcid: String::new(),
+            trtype: TransportType::Rdma,
+            max_qid: 1,
+            io_queue_size: 4,
+            queue_buf_bytes: 16 * ioutgt_core::pool::PAGE,
+            recv_buf_bytes: 0,
+            poll: false,
+            subsystems: BTreeMap::new(),
+        })
+    }
+
+    /// An admin Connect to the discovery controller, with its connect data.
+    fn discovery_connect(cid: u16) -> (Sqe, Box<ConnectData>) {
+        let mut cmd: ConnectCommand = FromZeros::new_zeroed();
+        cmd.opcode = admin_opcode::FABRICS;
+        cmd.fctype = fctype::CONNECT;
+        cmd.cid.set(cid);
+        cmd.sqsize.set(3);
+        let mut data = ConnectData::zeroed();
+        data.cntlid.set(0xFFFF);
+        data.subsysnqn[..DISCOVERY_NQN.len()].copy_from_slice(DISCOVERY_NQN.as_bytes());
+        let host = b"nqn.2014-08.org.nvmexpress:uuid:test-host";
+        data.hostnqn[..host.len()].copy_from_slice(host);
+        let sqe = Sqe::read_from_bytes(cmd.as_bytes()).expect("64-byte command");
+        (sqe, Box::new(data))
+    }
+
+    /// Run `step` every millisecond on the ring until it returns `Some`,
+    /// failing after 5 s instead of hanging the suite.
+    async fn poll_until<T>(what: &str, mut step: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(v) = step() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            ioutgt_uring::ops::sleep(Duration::from_millis(1))
+                .expect("sleep op")
+                .await
+                .expect("sleep");
+        }
+    }
+
+    /// Run one command through the slot pipeline the way the reap loop does:
+    /// claim, submit, take the slot task's response off the send list, and
+    /// release the tag (as the SEND completion would).
+    async fn run_cmd(q: &Queue<Sqe, RdmaResp>, sqe: Sqe) -> RdmaResp {
+        let tag = q.core().claim_tag().expect("free tag");
+        q.core().submit(tag, sqe);
+        let resp = poll_until("a response", || q.send().try_next()).await;
+        assert_eq!(resp.tag, tag);
+        q.core().release_tag(tag);
+        resp
+    }
+
+    /// The ghost-controller fix, below the verbs: a Connect run through the
+    /// slot pipeline (as `run_conn` runs it) creates a controller; when the
+    /// reap loop then ends in an error before anything else happens (a failed
+    /// response post, a fatal capsule), `run_conn`'s single exit,
+    /// `close_queue`, still removes the controller, resolves the parked AER
+    /// so the drain is clean, and returns the permit. `run_conn` reaches
+    /// `close_queue` on every reap result by construction (no early return
+    /// after `start`); the rxe gate covers the verbs side.
+    #[test]
+    fn reap_error_after_connect_leaves_no_controller() {
+        let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+        rt.block_on(async {
+            let registry = Registry::new(1, 0xffef);
+            let active = Arc::new(AtomicUsize::new(1));
+            let mut q: Queue<Sqe, RdmaResp> = Queue::install(QueueConfig {
+                qid: 0,
+                sqsize: 4,
+                pool_bytes: 4 * ioutgt_nvme::ADMIN_DATA_MAX,
+                sqhd_disabled: false,
+                init: Sqe::zeroed(),
+                send_arena_bytes: 0,
+                teardown_budget: Duration::from_secs(2),
+            });
+            let (connect, data) = discovery_connect(1);
+            let ctx = ConnCtx::new_admin(
+                Rc::clone(q.core()),
+                discovery_port(),
+                Arc::clone(&registry),
+                data,
+                "rdma:qid0".into(),
+            );
+            start_queue(&mut q, &ctx);
+
+            // The Connect runs on its slot task and queues its response for
+            // the reap loop: the controller now exists.
+            let resp = run_cmd(&q, connect).await;
+            assert_eq!(resp.outcome.cqe.status.get() >> 1, 0, "Connect succeeded");
+            assert_eq!(registry.len(), 1, "Connect created the controller");
+
+            // Enable it (Property Set CC.EN), then an AER parks on its slot,
+            // counting as executing.
+            let mut cc: PropertyCommand = FromZeros::new_zeroed();
+            cc.opcode = admin_opcode::FABRICS;
+            cc.fctype = fctype::PROPERTY_SET;
+            cc.cid.set(2);
+            cc.offset.set(prop::CC);
+            cc.value.set(u64::from(
+                fabrics_cc::EN | (6 << fabrics_cc::IOSQES_SHIFT) | (4 << fabrics_cc::IOCQES_SHIFT),
+            ));
+            let resp = run_cmd(&q, Sqe::read_from_bytes(cc.as_bytes()).expect("64 B")).await;
+            assert_eq!(resp.outcome.cqe.status.get() >> 1, 0, "CC.EN set");
+            let mut aer = Sqe::zeroed();
+            aer.opcode = admin_opcode::ASYNC_EVENT;
+            aer.cid.set(3);
+            let aer_tag = q.core().claim_tag().expect("free tag");
+            q.core().submit(aer_tag, aer);
+            poll_until("the AER to park", || {
+                (q.core().executing() == 1).then_some(())
+            })
+            .await;
+
+            // The reap loop failed right after Connect: the exit path.
+            let permit = ConnPermit::new(Arc::clone(&active));
+            let teardown = close_queue(q, &ctx, || permit).await;
+            assert_eq!(
+                teardown,
+                Teardown::Clean,
+                "the AER resolved; the drain is clean"
+            );
+            assert!(registry.is_empty(), "no ghost controller is left");
+            assert_eq!(
+                active.load(Ordering::Relaxed),
+                0,
+                "a clean teardown returns the permit"
+            );
+        });
+    }
+
+    /// Bytes per host send slot: an SQE plus inline Connect data.
+    const HOST_SLOT: usize = SQE_LEN + size_of::<ConnectData>();
+    /// Host send slots (one per capsule in flight) and response RECVs.
+    const HOST_SLOTS: usize = 8;
+    /// wr_id of the host's first response RECV (`+ i` for the i-th).
+    const HOST_RECV_ID: u64 = 100;
+    /// [`CQE_LEN`] as an SGE length.
+    const CQE_LEN_U32: u32 = 16;
+    const _: () = assert!(CQE_LEN_U32 as usize == CQE_LEN);
+
+    /// The host half of the rxe end-to-end test: one RC connection driven by
+    /// hand (CM connect, then raw capsules). Every completion it reaps is
+    /// kept, so waiting for one never loses another. Fields drop in order:
+    /// the QP first, each MR before its buffer.
+    struct RxeHost {
+        qp: GenericQueuePair,
+        cq: GenericCompletionQueue,
+        send_mr: Arc<MemoryRegion>,
+        send_buf: Vec<u8>,
+        _recv_mr: Arc<MemoryRegion>,
+        recv_buf: Vec<u8>,
+        _pd: Arc<ProtectionDomain>,
+        _id: Identifier,
+        _ch: CmChannel,
+        seen: Vec<(u64, u32)>,
+    }
+
+    impl RxeHost {
+        /// Connect to `dst` as queue `qid` with the given 0-based `hsqsize`,
+        /// with a response RECV posted on each of the host's slots.
+        async fn connect(dst: std::net::SocketAddr, qid: u16, hsqsize: u16) -> io::Result<Self> {
+            let ch = CmChannel::new()?;
+            let id = ch.create_id()?;
+            // Bind the source to the rxe IP so resolution picks that device;
+            // a fresh rxe GID can lag, so retry the synchronous failure.
+            let src = std::net::SocketAddr::new(dst.ip(), 0);
+            let mut tries = 0;
+            while let Err(e) = id.resolve_addr(Some(src), dst, Duration::from_secs(5)) {
+                tries += 1;
+                if tries > 20 {
+                    return Err(e);
+                }
+                ioutgt_uring::ops::sleep(Duration::from_millis(250))?.await?;
+            }
+            let mut built: Option<(Arc<ProtectionDomain>, GenericCompletionQueue, _)> = None;
+            loop {
+                let event = ch.next_event().await?;
+                match event.event_type() {
+                    EventType::AddressResolved => {
+                        id.resolve_route(Duration::from_secs(5))?;
+                        event.ack()?;
+                    }
+                    EventType::RouteResolved => {
+                        let dev = id
+                            .get_device_context()
+                            .ok_or_else(|| io::Error::other("no device context"))?;
+                        let mut cqb = dev.create_cq_builder();
+                        cqb.setup_cqe(64);
+                        let cq = GenericCompletionQueue::from(cqb.build_ex().map_err(oerr)?);
+                        let pd = dev.alloc_pd().map_err(oerr)?;
+                        let mut b = pd.create_qp_builder();
+                        b.setup_max_send_wr(16)
+                            .setup_max_recv_wr(16)
+                            .setup_max_send_sge(1)
+                            .setup_max_recv_sge(1)
+                            .setup_send_cq(cq.clone())
+                            .setup_recv_cq(cq.clone())
+                            .setup_send_ops_flags(SendOperationFlags::Send);
+                        let qp: GenericQueuePair = b.build_ex().map_err(oerr)?.into();
+                        id.get_qp_attr(QueuePairState::Init)?.apply(&qp)?;
+                        let req = CmReq {
+                            recfmt: CM_FMT_1_0,
+                            qid,
+                            hrqsize: hsqsize + 1,
+                            hsqsize,
+                            cntlid: 0xFFFF,
+                        };
+                        id.connect(qp.qp_number(), &req.to_bytes(), 1, 1)?;
+                        built = Some((pd, cq, qp));
+                        event.ack()?;
+                    }
+                    EventType::ConnectResponse => {
+                        let (pd, cq, mut qp) = built.take().expect("QP built before the reply");
+                        id.get_qp_attr(QueuePairState::ReadyToReceive)?.apply(&qp)?;
+                        id.get_qp_attr(QueuePairState::ReadyToSend)?.apply(&qp)?;
+                        id.establish()?;
+                        event.ack()?;
+                        let mut send_buf = vec![0u8; HOST_SLOTS * HOST_SLOT];
+                        let mut recv_buf = vec![0u8; HOST_SLOTS * CQE_LEN];
+                        // SAFETY: both buffers live in the returned struct,
+                        // declared after their MRs, and are never resized.
+                        let send_mr = unsafe {
+                            pd.reg_mr(
+                                send_buf.as_mut_ptr() as usize,
+                                send_buf.len(),
+                                AccessFlags::none(),
+                            )
+                        }
+                        .map_err(oerr)?;
+                        // SAFETY: as above.
+                        let recv_mr = unsafe {
+                            pd.reg_mr(
+                                recv_buf.as_mut_ptr() as usize,
+                                recv_buf.len(),
+                                AccessFlags::LocalWrite,
+                            )
+                        }
+                        .map_err(oerr)?;
+                        for i in 0..HOST_SLOTS {
+                            let mut g = qp.start_post_recv();
+                            let h = g.construct_wr(HOST_RECV_ID + i as u64);
+                            let addr = recv_buf.as_ptr() as u64 + (i * CQE_LEN) as u64;
+                            // SAFETY: the region is registered (recv_mr) and
+                            // outlives the QP.
+                            unsafe { h.setup_sge(recv_mr.lkey(), addr, CQE_LEN_U32) };
+                            g.post().map_err(oerr)?;
+                        }
+                        return Ok(RxeHost {
+                            qp,
+                            cq,
+                            send_mr,
+                            send_buf,
+                            _recv_mr: recv_mr,
+                            recv_buf,
+                            _pd: pd,
+                            _id: id,
+                            _ch: ch,
+                            seen: Vec::new(),
+                        });
+                    }
+                    other => {
+                        event.ack()?;
+                        return Err(io::Error::other(format!("host CM event {other:?}")));
+                    }
+                }
+            }
+        }
+
+        /// Copy `capsule` into send slot `slot` and post it as a SEND with
+        /// wr_id `slot`.
+        fn send(&mut self, slot: usize, capsule: &[u8]) -> io::Result<()> {
+            let off = slot * HOST_SLOT;
+            self.send_buf[off..off + capsule.len()].copy_from_slice(capsule);
+            let addr = self.send_buf.as_ptr() as u64 + off as u64;
+            let len = u32::try_from(capsule.len()).expect("a capsule fits a slot");
+            let mut g = self.qp.start_post_send();
+            let h = g
+                .construct_wr(slot as u64, WorkRequestFlags::Signaled)
+                .setup_send();
+            // SAFETY: the slot is registered (send_mr), outlives the QP, and
+            // is not rewritten until this SEND completes (one slot per SEND).
+            unsafe { h.setup_sge(self.send_mr.lkey(), addr, len) };
+            g.post().map_err(oerr)
+        }
+
+        /// Wait (bounded) until completion `wr_id` has been reaped.
+        async fn wait(&mut self, wr_id: u64) -> io::Result<()> {
+            for _ in 0..5000 {
+                if let Ok(poller) = self.cq.start_poll() {
+                    for wc in poller {
+                        self.seen.push((wc.wr_id(), wc.status()));
+                    }
+                }
+                if let Some(&(_, status)) = self.seen.iter().find(|(id, _)| *id == wr_id) {
+                    if status != WorkCompletionStatus::Success as u32 {
+                        return Err(io::Error::other(format!("wr {wr_id}: status {status}")));
+                    }
+                    return Ok(());
+                }
+                ioutgt_uring::ops::sleep(Duration::from_millis(1))?.await?;
+            }
+            Err(io::Error::other(format!("wr {wr_id} never completed")))
+        }
+
+        /// Send `capsule` from `slot` and return the response it gets, which
+        /// lands in the host's `nth` RECV.
+        async fn command(&mut self, slot: usize, capsule: &[u8], nth: usize) -> io::Result<Cqe> {
+            self.send(slot, capsule)?;
+            self.wait(slot as u64).await?;
+            self.wait(HOST_RECV_ID + nth as u64).await?;
+            let off = nth * CQE_LEN;
+            Ok(Cqe::read_from_bytes(&self.recv_buf[off..off + CQE_LEN]).expect("16 B"))
+        }
+    }
+
+    /// End to end over soft-RoCE, the brief's ghost-controller case: an admin
+    /// connection whose reap loop fails right after Connect leaves no
+    /// controller behind (`LIST_CONTROLLER` reads this registry) and returns
+    /// its permit. The real `run_conn` serves a hand-driven host: Connect,
+    /// enable, an AER that holds the queue's only tag, then two Keep Alives
+    /// the host has no room for. The first parks for a tag; the second
+    /// overflows the parking lot, a fatal error that ends the reap loop.
+    /// Skips without an RDMA device or `IOUTGT_RXE_IP` (the VM gate,
+    /// `testing/run_rdma_loopback.sh`, sets both).
+    #[test]
+    fn rxe_admin_reap_error_after_connect_leaves_no_controller() -> io::Result<()> {
+        if crate::rdma_devices().is_empty() {
+            eprintln!("skip rxe_admin_reap_error: no RDMA device");
+            return Ok(());
+        }
+        let Ok(ip) = std::env::var("IOUTGT_RXE_IP") else {
+            eprintln!("skip rxe_admin_reap_error: IOUTGT_RXE_IP unset");
+            return Ok(());
+        };
+        let rt = QueueRuntime::new(RingConfig::default())?;
+        rt.block_on(async move {
+            let addr: std::net::SocketAddr = format!("{ip}:18516").parse().expect("addr");
+            let mut listener = crate::listener::RdmaListener::bind(addr).await?;
+            let registry = Registry::new(1, 0xffef);
+            let active = Arc::new(AtomicUsize::new(1));
+            let target = tokio::task::spawn_local({
+                let registry = Arc::clone(&registry);
+                let active = Arc::clone(&active);
+                async move {
+                    let raw = listener.accept().await?;
+                    let conn = RdmaConn {
+                        id: raw.id,
+                        qid: raw.qid,
+                        hsqsize: raw.hsqsize,
+                        port: discovery_port(),
+                        registry,
+                        permit: ConnPermit::new(active),
+                        stop: raw.stop,
+                    };
+                    let result = run_conn(conn, |_| {}).await;
+                    // The listener holds the accepted cm_id: keep it until
+                    // the queue is done.
+                    drop(listener);
+                    io::Result::Ok(result)
+                }
+            });
+
+            // Admin queue of depth 1 (hsqsize 0): one tag, one parking spot.
+            let mut host = RxeHost::connect(addr, 0, 0).await?;
+
+            let (connect, data) = discovery_connect(1);
+            let mut capsule = connect.as_bytes().to_vec();
+            capsule[SGL_TYPE_OFFSET] = INLINE_SGL_TYPE;
+            capsule.extend_from_slice(data.as_bytes());
+            let cqe = host.command(0, &capsule, 0).await?;
+            assert_eq!(cqe.status.get() >> 1, 0, "Connect succeeded");
+            assert_eq!(registry.len(), 1, "Connect created the controller");
+
+            let mut cc: PropertyCommand = FromZeros::new_zeroed();
+            cc.opcode = admin_opcode::FABRICS;
+            cc.fctype = fctype::PROPERTY_SET;
+            cc.cid.set(2);
+            cc.offset.set(prop::CC);
+            cc.value.set(u64::from(
+                fabrics_cc::EN | (6 << fabrics_cc::IOSQES_SHIFT) | (4 << fabrics_cc::IOCQES_SHIFT),
+            ));
+            let cqe = host.command(1, cc.as_bytes(), 1).await?;
+            assert_eq!(cqe.status.get() >> 1, 0, "CC.EN set");
+
+            // No waiting from here: once the target fails, it halts its QP,
+            // and a SEND still queued would only time out.
+            let mut aer = Sqe::zeroed();
+            aer.opcode = admin_opcode::ASYNC_EVENT;
+            aer.cid.set(3);
+            host.send(2, aer.as_bytes())?;
+            for (slot, cid) in [(3, 4), (4, 5)] {
+                let mut ka = Sqe::zeroed();
+                ka.opcode = admin_opcode::KEEP_ALIVE;
+                ka.cid.set(cid);
+                host.send(slot, ka.as_bytes())?;
+            }
+
+            let result = tokio::select! {
+                r = target => r.expect("target task")?,
+                _ = ioutgt_uring::ops::sleep(Duration::from_secs(20))? => {
+                    panic!("run_conn did not end after the overflow");
+                }
+            };
+            let err = result.expect_err("the reap loop ends in an error");
+            assert!(
+                err.to_string().contains("command overflow"),
+                "unexpected error: {err}"
+            );
+            assert!(registry.is_empty(), "no ghost controller is left");
+            assert_eq!(
+                active.load(Ordering::Relaxed),
+                0,
+                "a clean teardown returns the permit"
+            );
+            drop(host);
+            Ok(())
+        })
     }
 }
