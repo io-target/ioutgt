@@ -245,6 +245,40 @@ fn list_controller_reports_queues_and_namespaces() {
     panic!("controller not reaped after disconnect");
 }
 
+/// `LIST_CONTROLLER` reports the controller's live KATO: a Set Features
+/// KATO after Connect shows up there (and in Get Features), not the
+/// value granted at Connect.
+#[test]
+fn list_controller_reports_updated_kato() {
+    let socket = std::env::temp_dir().join(format!("ioutgt-kato-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+
+    let mut config = ioutgt_nvme_tcp::TargetConfig::single_memory(NQN, 16);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    config.control_socket = Some(socket.clone());
+    let addr = ioutgt_nvme_tcp::spawn_target(config).expect("target start");
+
+    let mut admin = Client::handshake(addr, false, false);
+    let cntlid = admin.connect_with_kato(0, 32, 0xFFFF, 1, 60_000);
+    admin.enable_controller(2);
+    let resp = ctl(&socket, r#"{"op":"LIST_CONTROLLER"}"#);
+    assert_eq!(resp["data"]["controllers"][0]["kato_ms"], 60_000, "{resp}");
+
+    let cqe = admin.set_features(spec::feat::KATO, 30_000, 3);
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "set features KATO");
+    let cqe = admin.get_features(spec::feat::KATO, 4);
+    assert_eq!(cqe.status.get() >> 1, status::SUCCESS, "get features KATO");
+    assert_eq!(cqe.result.get(), 30_000, "get features reads the new KATO");
+
+    let resp = ctl(&socket, r#"{"op":"LIST_CONTROLLER"}"#);
+    let c = &resp["data"]["controllers"][0];
+    assert_eq!(c["cntlid"], u64::from(cntlid), "{resp}");
+    assert_eq!(c["kato_ms"], 30_000, "{resp}");
+
+    let _ = std::fs::remove_file(&socket);
+}
+
 /// The per-queue counters in GET_STATS track real IO exactly, and a
 /// torn-down queue's counts fold into the thread's retired totals.
 #[test]

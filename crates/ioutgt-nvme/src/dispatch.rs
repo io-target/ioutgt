@@ -18,7 +18,7 @@ use crate::controller::RegisterState;
 use ioutgt_core::CtrlEvent;
 use ioutgt_core::backend::Backend;
 use ioutgt_core::queue::QueueCore;
-use ioutgt_core::registry::{Registry, TrafficFlag};
+use ioutgt_core::registry::{Liveness, Registry};
 use ioutgt_core::subsystem::{NsCache, PortConfig, Subsystem};
 
 /// Floor on [`keepalive_tick`]: however short a KATO the host asks for,
@@ -35,12 +35,13 @@ pub const KEEPALIVE_TICK_MAX: Duration = Duration::from_secs(5);
 ///
 /// Both halves use it — the admin queue's watchdog, which decides the
 /// controller has gone silent, and the IO queues' traffic beacons, which
-/// publish liveness into [`TrafficFlag`]. Deriving it from KATO instead of
-/// fixing it means a host that asked for a short timeout gets a
-/// proportionally short one (and its controller reclaimed promptly), while
-/// the common multi-second KATO still costs one wakeup every 5 s per queue
-/// at most. KATO 0 disables keep-alive entirely, so there the tick only
-/// paces the poll that notices a KATO arriving with Connect.
+/// publish their traffic into the controller's [`Liveness`]. Deriving it
+/// from KATO instead of fixing it means a host that asked for a short
+/// timeout gets a proportionally short one (and its controller reclaimed
+/// promptly), while the common multi-second KATO still costs one wakeup
+/// every 5 s per queue at most. KATO 0 disables keep-alive, so there the
+/// tick only paces the poll that notices a KATO arriving, with Connect or
+/// a later Set Features.
 pub fn keepalive_tick(kato_ms: u32) -> Duration {
     if kato_ms == 0 {
         return KEEPALIVE_TICK_MAX;
@@ -79,17 +80,16 @@ pub struct AdminState<B> {
     pub subsys: RefCell<Option<Arc<Subsystem<B>>>>,
     /// This controller serves the well-known discovery subsystem.
     pub discovery: Cell<bool>,
-    /// Negotiated keep-alive timeout in milliseconds (0 = disabled).
-    pub kato_ms: Cell<u32>,
     /// Deadline bumped by every received command; the keep-alive watchdog
     /// closes the connection past it. Milliseconds of `Instant` elapsed.
     pub last_heard: Cell<std::time::Instant>,
-    /// Traffic-based keep-alive (`CTRATT.TBKAS`): the controller's shared
-    /// liveness flag, set once Connect has a cntlid. The watchdog takes it
-    /// so traffic on any IO queue counts as being heard from. Empty on a
-    /// transport that does not publish traffic, which simply falls back to
-    /// Keep Alive commands.
-    pub traffic: OnceCell<Arc<TrafficFlag>>,
+    /// The controller's shared [`Liveness`] (its live KATO and the
+    /// traffic-based keep-alive mark), set once Connect has a cntlid. Set
+    /// Features KATO writes the KATO here, so its IO queues see it too;
+    /// the watchdog takes the traffic mark so traffic on any IO queue
+    /// counts as being heard from (`CTRATT.TBKAS`). A transport that does
+    /// not publish IO traffic simply falls back to Keep Alive commands.
+    pub liveness: OnceCell<Arc<Liveness>>,
     /// Pending async events (result dwords) and the wakers of parked
     /// AER futures.
     pub events: RefCell<std::collections::VecDeque<u32>>,
@@ -105,6 +105,12 @@ pub struct AdminState<B> {
 }
 
 impl<B> AdminState<B> {
+    /// The controller's keep-alive timeout in milliseconds: the live value
+    /// in its [`Liveness`], 0 (disabled) before Connect.
+    pub fn kato_ms(&self) -> u32 {
+        self.liveness.get().map_or(0, |liveness| liveness.kato_ms())
+    }
+
     /// Keep-alive verdict: `Some(silent_ms)` when the host has been quiet
     /// past KATO×2 + one [`keepalive_tick`] of grace for the poll
     /// granularity. Deliberately longer than nvmet, whose timer is armed at
@@ -112,24 +118,25 @@ impl<B> AdminState<B> {
     /// controller) or still alive.
     ///
     /// Called only from this controller's keep-alive watchdog, once per
-    /// tick: it consumes the traffic flag, so two callers would race for
+    /// tick: it consumes the traffic mark, so two callers would race for
     /// it. `last_heard` is bumped by every dispatched admin command, and
     /// by traffic on any IO queue of the same controller.
     pub fn keepalive_expired(&self) -> Option<u64> {
-        let kato = u64::from(self.kato_ms.get());
-        if kato == 0 {
+        let liveness = self.liveness.get()?;
+        let kato_ms = liveness.kato_ms();
+        if kato_ms == 0 {
             return None;
         }
         // Traffic-based keep-alive: commands on an IO queue prove the host
         // is there just as well as a Keep Alive command does, and a busy
         // Linux host stops sending Keep Alives once we advertise TBKAS.
-        if self.traffic.get().is_some_and(|flag| flag.take()) {
+        if liveness.take_traffic() {
             self.last_heard.set(std::time::Instant::now());
             return None;
         }
         let silent = u64::try_from(self.last_heard.get().elapsed().as_millis()).unwrap_or(u64::MAX);
-        let grace = u64::try_from(keepalive_tick(self.kato_ms.get()).as_millis()).expect("<= 5000");
-        (silent > kato * 2 + grace).then_some(silent)
+        let grace = u64::try_from(keepalive_tick(kato_ms).as_millis()).expect("<= 5000");
+        (silent > u64::from(kato_ms) * 2 + grace).then_some(silent)
     }
 }
 
@@ -143,15 +150,12 @@ pub struct IoState<B> {
     pub subsys: OnceCell<Arc<Subsystem<B>>>,
     /// Generation-validated namespace-table cache (hot path).
     pub ns_cache: NsCache<B>,
-    /// Traffic-based keep-alive: the controller's shared liveness flag,
-    /// set at Connect only when the controller runs a keep-alive timer
-    /// (KATO ≠ 0). The transport's traffic beacon sets it when this queue
-    /// has taken commands since the last tick — once per
-    /// [`keepalive_tick`], never per command.
-    pub traffic: OnceCell<Arc<TrafficFlag>>,
-    /// KATO the controller negotiated on its admin queue (0 = no
-    /// keep-alive), which sets this queue's beacon interval.
-    pub kato_ms: Cell<u32>,
+    /// The controller's shared [`Liveness`], always set at Connect, even
+    /// with KATO 0: the KATO is read live from it (a later Set Features
+    /// KATO reaches this queue too), and the transport's traffic beacon
+    /// marks its traffic there when this queue has taken commands since
+    /// the last tick — once per [`keepalive_tick`], never per command.
+    pub liveness: OnceCell<Arc<Liveness>>,
 }
 
 impl<B: Backend> ConnCtx<B> {
@@ -174,9 +178,8 @@ impl<B: Backend> ConnCtx<B> {
                 cntlid: Cell::new(0),
                 subsys: RefCell::new(None),
                 discovery: Cell::new(false),
-                kato_ms: Cell::new(0),
                 last_heard: Cell::new(std::time::Instant::now()),
-                traffic: OnceCell::new(),
+                liveness: OnceCell::new(),
                 events: RefCell::new(std::collections::VecDeque::new()),
                 aer_wakers: RefCell::new(Vec::new()),
                 // Optional notices enabled until the host programs AEC
@@ -206,8 +209,7 @@ impl<B: Backend> ConnCtx<B> {
                 cntlid: Cell::new(0),
                 subsys: OnceCell::new(),
                 ns_cache: NsCache::default(),
-                traffic: OnceCell::new(),
-                kato_ms: Cell::new(0),
+                liveness: OnceCell::new(),
             }),
         })
     }
@@ -250,8 +252,8 @@ impl<B: Backend> ConnCtx<B> {
             // its last commands may not have been published yet. Grant one
             // more keep-alive period, as nvmet_sq_destroy() does.
             Role::Io(io) => {
-                if let Some(traffic) = io.traffic.get() {
-                    traffic.set();
+                if let Some(liveness) = io.liveness.get() {
+                    liveness.mark_traffic();
                 }
             }
         }

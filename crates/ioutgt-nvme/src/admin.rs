@@ -326,7 +326,7 @@ fn get_features<B: Backend>(ctx: &Rc<ConnCtx<B>>, admin: &AdminState<B>, sqe: &S
             let queues = u32::from(io_queue_count(ctx, admin)) - 1;
             Outcome::status(ctx.cqe(queues | (queues << 16), cid, status::SUCCESS))
         }
-        feat::KATO => Outcome::status(ctx.cqe(admin.kato_ms.get(), cid, status::SUCCESS)),
+        feat::KATO => Outcome::status(ctx.cqe(admin.kato_ms(), cid, status::SUCCESS)),
         feat::ASYNC_EVENT_CONFIG => Outcome::status(ctx.cqe(admin.aec.get(), cid, status::SUCCESS)),
         // Mirrors Identify Controller VWC (IO controllers only): the cache
         // is always reported present and enabled, as nvmet does.
@@ -350,7 +350,12 @@ fn set_features<B: Backend>(ctx: &Rc<ConnCtx<B>>, admin: &AdminState<B>, sqe: &S
             Outcome::status(ctx.cqe(granted | (granted << 16), cid, status::SUCCESS))
         }
         feat::KATO => {
-            admin.kato_ms.set(sqe.cdw11.get());
+            // Admin commands past Connect run on an enabled controller,
+            // which Connect bound, so the liveness is set. Every queue of
+            // the controller reads the new value from it.
+            if let Some(liveness) = admin.liveness.get() {
+                liveness.set_kato_ms(sqe.cdw11.get());
+            }
             Outcome::status(ctx.cqe(0, cid, status::SUCCESS))
         }
         feat::ASYNC_EVENT_CONFIG => {

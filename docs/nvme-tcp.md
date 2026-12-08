@@ -227,12 +227,16 @@ discovery controllers): IO traffic counts as "heard from".
  IO thread                                admin thread
  SlotArray::submit() marks activity
  beacon, once per tick:
-   take_activity()? ─► TrafficFlag.set() ─► watchdog: flag.take()
+   take_activity()? ─► Liveness            ─► watchdog:
+                       .mark_traffic()         .take_traffic()
                        (one relaxed store)     ─► reset last_heard
 ```
 
-A busy host then stops sending Keep Alive. An IO queue's teardown sets
-the flag once more (as nvmet's `nvmet_sq_destroy()`).
+A busy host then stops sending Keep Alive. An IO queue's teardown marks
+traffic once more (as nvmet's `nvmet_sq_destroy()`). `Liveness` is the
+controller's, shared by all its queues and holding the live KATO, so
+the beacon runs at KATO 0 too, and a KATO set later by Set Features
+arms traffic-based keep-alive on IO queues already connected.
 
 **Send-task death** shuts the socket down, so recv sees EOF at once.
 
@@ -240,8 +244,9 @@ the flag once more (as nvmet's `nvmet_sq_destroy()`).
 `ioutgt_queue::Queue::shutdown`):
 
 1. Abort the keep-alive watchdog (it holds the raw fd) or the traffic
-   beacon (nothing left to do: `ctx.close()` sets the traffic flag).
-2. `ctx.close()`: resolve parked AERs (admin) or set the traffic flag (IO).
+   beacon (nothing left to do: `ctx.close()` marks the traffic).
+2. `ctx.close()`: resolve parked AERs (admin) or mark the controller's
+   traffic (IO).
 3. `Queue::shutdown`, given the socket and the permit: wait (up to 10 s)
    until no slot is executing; close the send list, `shutdown(fd)`;
    wait (up to 10 s) for the send task and any slot that started late.

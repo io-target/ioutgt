@@ -341,6 +341,9 @@ Port ──┬── Subsystem (NQN) ──┬── Namespace (nsid → Backend
 
 Controller (cntlid), created by fabrics Connect on the admin queue
   ├── CC/CSTS state machine (enable → ready, shutdown)
+  ├── Liveness (one per controller, in the registry, held by every queue):
+  │   live KATO (Set Features KATO updates it), TBKAS traffic mark, gone
+  │   flag (set on registry removal); control/timer path only
   ├── keep-alive watchdog (KAS = 10 s units); TCP also sets CTRATT.TBKAS
   │   (IO traffic keeps the controller alive); RDMA does not yet
   ├── AER: AERL = 3 (4 outstanding); Namespace Attribute Changed

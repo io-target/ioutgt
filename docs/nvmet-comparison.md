@@ -252,7 +252,8 @@ port --exports--> subsystem --contains--> namespace --backs--> backend
   v admits(), cntlid  |
 controller -----------+
   +- Registry[cntlid]  hostnqn, queues        (all threads, mutex)
-  +- AdminState        CC/CSTS, KATO, AERs    (the qid-0 connection)
+  |    +- Liveness     KATO, traffic, gone    (Arc held by every queue)
+  +- AdminState        CC/CSTS, AERs          (the qid-0 connection)
   +- IoState x N       NsCache                (one per IO connection)
 ```
 
@@ -260,8 +261,10 @@ The `Registry` (`ioutgt-core/src/registry.rs`) is the cross-thread
 record. It runs at control-plane rate, so a mutex is fine, and it names
 the subsystem by NQN string to stay protocol-neutral. `AdminState` and
 `IoState` live in `ConnCtx` (`ioutgt-nvme/src/dispatch.rs`) as plain
-`Cell`/`RefCell` state on their own thread. No cross-thread teardown
-command exists (the mailbox rule); see §8 for how IO queues end.
+`Cell`/`RefCell` state on their own thread, plus a clone of the
+controller's `Liveness` (relaxed atomics, touched on the control and
+timer paths only, never per command). No cross-thread teardown command
+exists (the mailbox rule); see §8 for how IO queues end.
 
 **Benefits.** Connect resolves the subsystem with a lock-free read of a
 frozen map. The `Arc` graph is acyclic and its long-lived nodes are

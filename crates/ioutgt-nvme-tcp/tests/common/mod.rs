@@ -455,6 +455,18 @@ impl Client {
         self.recv_response()
     }
 
+    /// Set Features for `fid` with `cdw11` (no data phase); returns the
+    /// completion.
+    pub fn set_features(&mut self, fid: u8, cdw11: u32, cid: u16) -> spec::Cqe {
+        let mut sqe = spec::Sqe::zeroed();
+        sqe.opcode = spec::admin_opcode::SET_FEATURES;
+        sqe.cid.set(cid);
+        sqe.cdw10.set(u32::from(fid));
+        sqe.cdw11.set(cdw11);
+        self.send_capsule(&sqe, &[]);
+        self.recv_response()
+    }
+
     /// Post an Async Event Request (no response until an event fires).
     pub fn post_aer(&mut self, cid: u16) {
         let mut sqe = spec::Sqe::zeroed();

@@ -332,7 +332,7 @@ async fn handle(state: &CtlState, request: Request) -> Response {
                         "subsysnqn": entry.subsys_nqn,
                         "hostnqn": entry.hostnqn,
                         "discovery": entry.discovery,
-                        "kato_ms": entry.kato_ms,
+                        "kato_ms": entry.liveness.kato_ms(),
                         "queues": queues,
                         "namespaces": namespaces,
                     })

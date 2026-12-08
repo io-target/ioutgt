@@ -165,7 +165,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // Teardown. Stop the watchdog or beacon. The watchdog holds the raw fd,
     // so it must be gone before the fd can be closed (an aborted task is
     // never polled again); the beacon has nothing left to do, since
-    // `ctx.close()` below sets the traffic flag itself.
+    // `ctx.close()` below marks the controller's traffic itself.
     aux.abort();
     // Stop intake: resolve parked AERs (their slots count as executing but
     // reference no kernel-visible memory), so the drain terminates
@@ -296,8 +296,9 @@ fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: RawFd) -> JoinH
                 return;
             };
             // Re-read the KATO every round: it is 0 until this queue's
-            // Connect executes, and the tick follows it from then on.
-            let Ok(sleep) = ops::sleep(dispatch::keepalive_tick(admin.kato_ms.get())) else {
+            // Connect executes, and the tick follows it from then on
+            // (Set Features KATO included).
+            let Ok(sleep) = ops::sleep(dispatch::keepalive_tick(admin.kato_ms())) else {
                 return;
             };
             if sleep.await.is_err() {
@@ -328,10 +329,14 @@ fn spawn_keepalive_watchdog<B: Backend>(ctx: Rc<ConnCtx<B>>, fd: RawFd) -> JoinH
 /// every `SlotArray::submit` marks the queue's thread-local activity `Cell`,
 /// and this task forwards the mark (`take_activity`) once per keep-alive
 /// tick into the controller's shared
-/// [`TrafficFlag`](ioutgt_core::registry::TrafficFlag): one relaxed store
-/// per tick per busy queue, and the admin watchdog takes it as "the host is
+/// [`Liveness`](ioutgt_core::registry::Liveness): one relaxed store per
+/// tick per busy queue, and the admin watchdog takes it as "the host is
 /// alive". That is what lets a host with IO in flight stop sending Keep
 /// Alive commands, exactly as nvmet's `reset_tbkas` does.
+///
+/// It runs for the queue's whole life, KATO 0 included: the KATO is read
+/// live every round, so a Set Features KATO after this queue connected
+/// arms traffic-based keep-alive here too.
 fn spawn_traffic_beacon<B: Backend>(
     ctx: Rc<ConnCtx<B>>,
     queue: Rc<NvmeTcpQueue>,
@@ -341,13 +346,12 @@ fn spawn_traffic_beacon<B: Backend>(
             return;
         };
         loop {
-            // Before Connect neither the KATO nor the flag is known: poll
-            // at the floor so a short-KATO controller is covered from its
-            // very first command.
-            let tick = if io.cntlid.get() == 0 {
-                dispatch::KEEPALIVE_TICK_MIN
-            } else {
-                dispatch::keepalive_tick(io.kato_ms.get())
+            // Before Connect neither the KATO nor the liveness is known:
+            // poll at the floor so a short-KATO controller is covered from
+            // its very first command.
+            let tick = match io.liveness.get() {
+                None => dispatch::KEEPALIVE_TICK_MIN,
+                Some(liveness) => dispatch::keepalive_tick(liveness.kato_ms()),
             };
             let Ok(sleep) = ops::sleep(tick) else {
                 return;
@@ -355,15 +359,11 @@ fn spawn_traffic_beacon<B: Backend>(
             if sleep.await.is_err() {
                 return;
             }
-            let Some(traffic) = io.traffic.get() else {
-                // Connected with KATO 0: no watchdog to feed, ever.
-                if io.cntlid.get() != 0 {
-                    return;
-                }
+            let Some(liveness) = io.liveness.get() else {
                 continue;
             };
             if queue.take_activity() {
-                traffic.set();
+                liveness.mark_traffic();
             }
         }
     })
