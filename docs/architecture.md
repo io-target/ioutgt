@@ -298,7 +298,8 @@ A transport supplies six pieces (authoritative statement):
 6. **Teardown**: stop intake (`ctx.close()`; on an admin queue this also
    marks the controller gone, so its IO queues close on their next
    liveness tick) → wait for `executing` = 0
-   → `SendList::close` + socket shutdown → join the send task (drain
+   → `SendList::close` + unwedge (TCP aborts the connection, which
+   purges unacked zero-copy data) → join the send task (drain
    work and ZC notifications) → free. Each wait has a time budget; if a
    backend or send never finishes, leak rather than use-after-free. The
    transport stops intake; `Queue::shutdown(unwedge, R)` (`ioutgt-queue`)

@@ -43,8 +43,9 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
     ///
     /// 1. wait until no slot is executing;
     /// 2. close the send list;
-    /// 3. run `unwedge` (TCP shuts the socket down, so a send parked on
-    ///    a full socket buffer returns);
+    /// 3. run `unwedge` (TCP aborts the connection, so a send parked on
+    ///    a full socket buffer fails and zero-copy data the host never
+    ///    acked is freed, completing its notifications);
     /// 4. wait until the sender has finished and, again, no slot is
     ///    executing: a slot that was submitted but not yet picked up at
     ///    step 1 may start its exec during this step.
