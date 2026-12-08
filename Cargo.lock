@@ -437,6 +437,7 @@ dependencies = [
  "ioutgt-core",
  "ioutgt-harness",
  "ioutgt-nvme",
+ "ioutgt-queue",
  "ioutgt-uring",
  "libc",
  "os_socketaddr",
