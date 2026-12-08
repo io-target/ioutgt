@@ -15,6 +15,7 @@ use crate::spec::{Cqe, Sqe, admin_opcode};
 use crate::status;
 
 use crate::controller::RegisterState;
+use ioutgt_core::CtrlEvent;
 use ioutgt_core::backend::Backend;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::registry::{Registry, TrafficFlag};
@@ -257,21 +258,43 @@ impl<B: Backend> ConnCtx<B> {
     }
 
     /// Weak handles for the harness pool: a side-effect-free liveness
-    /// probe and a [`fire_ns_changed`](Self::fire_ns_changed) trigger,
+    /// probe and an event-delivery trigger ([`deliver`](Self::deliver)),
     /// both holding only a `Weak` on this context. Plain boxed closures
     /// (not a named type) so the pool needs no NVMe types.
     #[allow(clippy::type_complexity)]
-    pub fn ns_nudge(self: &Rc<Self>) -> (Box<dyn Fn() -> bool>, Box<dyn Fn()>) {
+    pub fn ctrl_link(self: &Rc<Self>) -> (Box<dyn Fn() -> bool>, Box<dyn Fn(&CtrlEvent)>) {
         let alive = Rc::downgrade(self);
         let fire = Rc::downgrade(self);
         (
             Box::new(move || alive.strong_count() > 0),
-            Box::new(move || {
+            Box::new(move |ev| {
                 if let Some(ctx) = fire.upgrade() {
-                    ctx.fire_ns_changed();
+                    ctx.deliver(ev);
                 }
             }),
         )
+    }
+
+    /// Handle a controller event. The subsystem filter runs here, at
+    /// delivery, because a TCP admin connection registers its link before
+    /// Connect has bound it to a subsystem. Discovery controllers and
+    /// not-yet-connected admin queues have no subsystem and are skipped.
+    fn deliver(&self, ev: &CtrlEvent) {
+        match ev {
+            CtrlEvent::NsChanged { subsys } => {
+                let Role::Admin(admin) = &self.role else {
+                    return;
+                };
+                let matches = admin
+                    .subsys
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.nqn.as_str() == &**subsys);
+                if matches {
+                    self.fire_ns_changed();
+                }
+            }
+        }
     }
 
     /// Namespace inventory changed: complete one parked AER with the

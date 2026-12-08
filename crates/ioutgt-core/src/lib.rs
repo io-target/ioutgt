@@ -16,6 +16,7 @@
 
 pub mod backend;
 pub mod buf;
+pub mod event;
 pub mod permit;
 pub mod pool;
 pub mod queue;
@@ -24,6 +25,7 @@ pub mod slotq;
 pub mod subsystem;
 
 pub use backend::{Backend, BackendError, LbaRange, Topology};
+pub use event::CtrlEvent;
 
 /// Largest queue we accept (for NVMe, CAP.MQES advertises this minus one).
 ///

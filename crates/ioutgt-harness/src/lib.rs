@@ -24,6 +24,7 @@ use ioutgt_backend::AnyBackend;
 use ioutgt_control::config::{BackendConfig, NamespaceConfig, SubsystemConfig};
 use ioutgt_control::nvmet::NvmetTarget;
 use ioutgt_control::server::{CtlState, build_backend};
+use ioutgt_core::CtrlEvent;
 use ioutgt_core::permit::ConnPermit;
 use ioutgt_core::queue::{QueueStats, QueueStatsSnapshot};
 use ioutgt_core::registry::Registry;
@@ -40,24 +41,26 @@ use tracing::{error, info, warn};
 pub struct ConnHandles {
     /// The queue's lifetime stats, recorded for GET_STATS aggregation.
     pub stats: Rc<QueueStats>,
-    /// Namespace-change nudge for this connection (a no-op on
+    /// Controller-event link for this connection (a no-op on
     /// connections without async events, e.g. IO queues — those never
-    /// reach the admin thread's nudge list anyway).
-    pub ns_changed: NsNudge,
+    /// reach the admin thread's link list anyway).
+    pub events: CtrlLink,
 }
 
-/// A connection's namespace-change nudge: a side-effect-free liveness
-/// probe (so the pool can prune dead entries without firing events)
-/// plus the fire itself.
-pub struct NsNudge {
+/// A connection's controller-event link: a side-effect-free liveness
+/// probe (so the pool can prune dead entries without delivering events)
+/// plus the delivery itself. The connection filters events itself (e.g.
+/// by subsystem) when they are delivered.
+pub struct CtrlLink {
     /// `true` while the connection is alive; no side effects.
     pub alive: Box<dyn Fn() -> bool>,
-    /// Fire the namespace-changed async event (a no-op once dead).
-    pub fire: Box<dyn Fn()>,
+    /// Deliver an event (a no-op once dead, or if it does not concern
+    /// this connection).
+    pub deliver: Box<dyn Fn(&CtrlEvent)>,
 }
 
 /// Install callback, run once a connection's dispatch context exists: the admin
-/// thread keeps the connection's namespace-change nudge, and every thread
+/// thread keeps the connection's controller-event link, and every thread
 /// records the queue's stats handle. Boxed so the generic pool can hand it to a
 /// transport's `run_queue` without the pool being generic over the closure.
 pub type OnCtx = Box<dyn FnOnce(ConnHandles)>;
@@ -318,8 +321,9 @@ enum IoMsg<C> {
 /// type `C`.
 enum AdminMsg<C> {
     Conn(C),
-    /// A namespace changed: nudge every live controller's AERs.
-    NsChanged,
+    /// A controller event: offered to every live admin connection, which
+    /// filters it itself.
+    Event(CtrlEvent),
     Stats {
         reply: StatsRequest,
         clear: bool,
@@ -479,7 +483,7 @@ fn make_io_thread<T: Transport>(
 
 /// Create the admin queue thread's mailbox and return its sender plus a
 /// deferred spawn closure. The admin thread additionally keeps the live
-/// connections' namespace-change nudges.
+/// connections' controller-event links.
 fn make_admin_thread<T: Transport>(
     name: String,
 ) -> io::Result<(MailboxSender<AdminMsg<T::Conn>>, PendingThread)> {
@@ -492,11 +496,11 @@ fn make_admin_thread<T: Transport>(
             move || queue_runtime(&init_name),
             move |rt| {
                 rt.block_on(async move {
-                    // Namespace-change nudges for the live admin connections;
+                    // Controller-event links for the live admin connections;
                     // pruned alongside the stats list on every handoff so the
                     // list stays bounded under connect churn even if no
                     // namespace ever changes.
-                    let live: Rc<RefCell<Vec<NsNudge>>> = Rc::new(RefCell::new(Vec::new()));
+                    let live: Rc<RefCell<Vec<CtrlLink>>> = Rc::new(RefCell::new(Vec::new()));
                     let queues: Rc<RefCell<Vec<Rc<QueueStats>>>> =
                         Rc::new(RefCell::new(Vec::new()));
                     let mut retired = QueueStatsSnapshot::default();
@@ -509,15 +513,15 @@ fn make_admin_thread<T: Transport>(
                                 let queues = Rc::clone(&queues);
                                 let on_ctx: OnCtx = Box::new(move |handles| {
                                     queues.borrow_mut().push(Rc::clone(&handles.stats));
-                                    live.borrow_mut().push(handles.ns_changed);
+                                    live.borrow_mut().push(handles.events);
                                 });
                                 tokio::task::spawn_local(T::run_queue(conn, on_ctx));
                             }
-                            Ok(AdminMsg::NsChanged) => {
-                                live.borrow_mut().retain(|n| {
-                                    let alive = (n.alive)();
+                            Ok(AdminMsg::Event(ev)) => {
+                                live.borrow_mut().retain(|l| {
+                                    let alive = (l.alive)();
                                     if alive {
-                                        (n.fire)();
+                                        (l.deliver)(&ev);
                                     }
                                     alive
                                 });
@@ -907,11 +911,11 @@ fn spawn_control_api<C: Send + 'static>(
     let state = Arc::new(CtlState {
         port: Arc::clone(port),
         registry: Arc::clone(registry),
-        notify_ns_changed: Box::new(move || {
+        notify: Box::new(move |ev| {
             // Pool down → no live controllers to AER; the namespace edit
             // still lands in the port model and shows up on the next connect.
             if let Some(pool) = nudge.lock().expect("pool senders mutex").as_ref() {
-                let _ = pool.admin.send(AdminMsg::NsChanged);
+                let _ = pool.admin.send(AdminMsg::Event(ev));
             }
         }),
         stats_sources: build_stats_sources(senders, io_threads),
