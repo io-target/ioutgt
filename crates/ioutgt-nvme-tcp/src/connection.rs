@@ -176,16 +176,13 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // its IO queues close on their next liveness tick.
     ctx.close();
     // Wait for executing slots (backend ops reference slot memory), close
-    // the send list, shut the socket down to unwedge a send parked on a
-    // full socket buffer, join the send task; then free the queue, the
-    // socket and the permit — or leak them all on timeout or a send-task
-    // panic.
-    let unwedge = move || {
-        // SAFETY: `Queue::shutdown` runs this before it can drop the
-        // resources, so `fd` is still the connection's socket; shutdown
-        // only signals.
-        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
-    };
+    // the send list, abort the connection to unwedge the send path (a send
+    // parked on a full socket buffer, and zero-copy notifications pinned
+    // by data the host never acked), join the send task; then free the
+    // queue, the socket and the permit — or leak them all on timeout or a
+    // send-task panic. `Queue::shutdown` runs `unwedge` before it can drop
+    // the resources, so `fd` is still the connection's socket.
+    let unwedge = move || abort_connection(fd);
     if let Teardown::Leaked {
         executing,
         sender_running,
@@ -276,6 +273,42 @@ fn log_registration(qid: u16, pool: &BufPool) {
             );
         }
         None => debug!(qid, "no kernel fixed-buffer support; plain readv/writev"),
+    }
+}
+
+/// Teardown's unwedge: abort the connection while keeping `fd` open, so
+/// nothing can reuse the number under the send task.
+///
+/// A TCP disconnect (`connect` to `AF_UNSPEC`, the kernel's
+/// `tcp_disconnect()`) sends a RST, purges the write and retransmit
+/// queues, and fails a send parked on a full socket buffer. Purging is
+/// what matters under `--send-zc`: a zero-copy notification fires only
+/// once the kernel frees the last skb holding the send's pages, and data
+/// a host never acked (it stopped reading, or is unreachable) stays in
+/// the write queue after `shutdown(SHUT_RDWR)`, so the send task's
+/// notification drain would wait past the teardown budget and leak the
+/// queue, the socket and the permit. Kernel nvmet gets the same abort on
+/// release from `sock_no_linger()` (`SO_LINGER` `{1, 0}`), which acts only
+/// on close, too late here: the fd must stay open until the send task
+/// has finished.
+///
+/// A socket that cannot be disconnected (not TCP: the unit tests' Unix
+/// socket pairs) is shut down instead, which still fails a parked send.
+///
+/// `fd` must be the connection's open socket.
+fn abort_connection(fd: RawFd) {
+    let unspec = libc::sockaddr {
+        sa_family: libc::sa_family_t::try_from(libc::AF_UNSPEC).expect("AF_UNSPEC is 0"),
+        sa_data: [0; 14],
+    };
+    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr>())
+        .expect("sockaddr fits socklen_t");
+    // SAFETY: `fd` is the connection's open socket (the caller's
+    // contract); `unspec`/`len` describe a valid sockaddr. A disconnect
+    // frees socket buffers inside the kernel only; the fd stays open.
+    if unsafe { libc::connect(fd, &unspec, len) } != 0 {
+        // SAFETY: as above; shutdown only signals.
+        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
     }
 }
 

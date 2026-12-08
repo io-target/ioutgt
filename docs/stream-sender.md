@@ -422,8 +422,11 @@ with the socket and the permit:
   quiesce: wait for executing slots == 0
         |
   send.close()                -> SendList::close()
-  unwedge: shutdown(fd, SHUT_RDWR)
-                              -> unblocks a send parked on a full socket
+  unwedge: connect(fd, AF_UNSPEC)  (TCP abort; the fd stays open)
+                              -> RST, write + retransmit queues purged:
+                                 a send parked on a full socket fails,
+                                 and skbs the host never acked are
+                                 freed, so their ZC notifs fire
         |
   send_batches() returns (None from next, or a send error)
         |
@@ -437,6 +440,14 @@ with the socket and the permit:
         '-- timeout:  leak the queue, tasks, socket and permit (never
                       free memory the kernel may still touch)
 ```
+
+The abort is what bounds the notification drain. A notif fires only
+once the kernel frees the last skb holding the batch's pages, and data a
+host never acked (it stopped reading, or is unreachable) stays in the
+write queue after `shutdown(SHUT_RDWR)`; the drain would then outlast
+the teardown budget and leak the connection. Kernel nvmet gets the same
+abort from `sock_no_linger()` on release; `SO_LINGER` acts only on
+close, and the fd must stay open until the send task has finished.
 
 `Drop for StreamSender` has a `debug_assert!` tripwire: `inflight`
 must be empty and no batch may hold notifs. A trip means some path
