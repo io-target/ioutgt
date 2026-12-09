@@ -6,10 +6,55 @@ const SIBLINGS: &[&str] = &[
     "engine", "uring", "cpus", "stream", "queue", "backend", "control", "harness", "rdma",
 ];
 
-/// The path roots that reach a sibling module: absolute (`crate::`), through
-/// the self dev-dependency (`ioutgt::`, usable in unit tests), and relative
-/// from a module's direct child (`super::super::`).
+/// The path roots that reach a sibling module from anywhere in a module:
+/// absolute (`crate::`), through the self dev-dependency (`ioutgt::`, usable
+/// in unit tests), and relative from a module's direct child
+/// (`super::super::`). A module's own `mod.rs` also reaches the crate root
+/// with a single `super::`; [`mod_rs_super_hits`] covers that.
 const ROOTS: &[&str] = &["crate", "ioutgt", "super::super"];
+
+/// Sibling modules outside `ok` that `mod.rs` text of `module` reaches with
+/// a single `super::` (the crate root there): `super::<sibling>` and the
+/// members of a `super::{…}` group, which may span lines. Inside a nested
+/// `mod tests`, `super::` is the module itself, so a child item named like
+/// a forbidden sibling would be reported too: rename it.
+fn mod_rs_super_hits(module: &str, ok: &[&str], lines: &[String]) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    let mut group_from = None;
+    for (i, code) in lines.iter().enumerate() {
+        for &sibling in SIBLINGS {
+            if sibling == module || ok.contains(&sibling) {
+                continue;
+            }
+            // `super::super::x` is ROOTS' business, not a single `super::`.
+            let direct = code
+                .match_indices(&format!("super::{sibling}"))
+                .any(|(at, m)| {
+                    !code[..at].ends_with("super::")
+                        && !code[..at].chars().next_back().is_some_and(is_ident)
+                        && !code[at + m.len()..].chars().next().is_some_and(is_ident)
+                });
+            let grouped = group_from.is_some() || code.contains("super::{");
+            let member = grouped && {
+                let tail = match code.find("super::{") {
+                    Some(at) if group_from.is_none() => &code[at..],
+                    _ => code.as_str(),
+                };
+                let tail = tail.split('}').next().unwrap();
+                !after_word(tail, sibling).is_empty()
+            };
+            if direct || member {
+                hits.push((i + 1, sibling));
+            }
+        }
+        if code.contains("super::{") && !code[code.find("super::{").unwrap()..].contains('}') {
+            group_from = Some(i);
+        } else if group_from.is_some() && code.contains('}') {
+            group_from = None;
+        }
+    }
+    hits
+}
 
 fn allowed(module: &str) -> &'static [&'static str] {
     match module {
@@ -237,7 +282,34 @@ fn modules_respect_the_dependency_dag() {
             }
         }
     }
+    for module in modules() {
+        let path = src().join(&module).join("mod.rs");
+        let lines = code_of(&std::fs::read_to_string(&path).unwrap());
+        for (n, sibling) in mod_rs_super_hits(&module, allowed(&module), &lines) {
+            bad.push(format!(
+                "src/{module}/mod.rs:{n}: `{module}` must not use `super::{sibling}`"
+            ));
+        }
+    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn mod_rs_single_super_is_scanned() {
+    let lines = |text: &str| code_of(text);
+    let hits = |text: &str| mod_rs_super_hits("engine", allowed("engine"), &lines(text));
+    assert_eq!(hits("use super::uring::ops;"), [(1, "uring")]);
+    assert_eq!(hits("use super::{\n    cpus,\n    Foo,\n};"), [(2, "cpus")]);
+    assert_eq!(hits("use super::{uring::ops, Foo};"), [(1, "uring")]);
+    assert!(hits("use super::{Foo, uring_like};\nlet uring = super::uringx;").is_empty());
+    // An allowed sibling, and the two-level form ROOTS already reports.
+    let stream = mod_rs_super_hits(
+        "stream",
+        allowed("stream"),
+        &lines("use super::uring::ops;"),
+    );
+    assert!(stream.is_empty());
+    assert!(hits("use super::super::uring::ops;").is_empty());
 }
 
 #[test]
@@ -246,9 +318,15 @@ fn engine_has_no_external_dependencies() {
     let mut bad = Vec::new();
     for (path, n, code) in code_lines(&src().join("engine")) {
         for name in &deps {
-            if after_word(&code, name)
+            // A path through the dependency, or the bare name brought in
+            // (`use slab as s;`, `extern crate libc;`) to be used by alias.
+            let imported = ["use", "extern crate"]
                 .iter()
-                .any(|rest| rest.starts_with("::"))
+                .any(|kw| !after_word(&code, &format!("{kw} {name}")).is_empty());
+            if imported
+                || after_word(&code, name)
+                    .iter()
+                    .any(|rest| rest.starts_with("::"))
             {
                 bad.push(format!("{path}:{n}: `engine` must not use `{name}`"));
             }
