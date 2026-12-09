@@ -36,7 +36,6 @@ fn cfg(sqsize: u16) -> QueueConfig<Req> {
         qid: 1,
         sqsize,
         pool_bytes: POOL_BYTES,
-        sqhd_disabled: true,
         init: Req::default(),
         send_arena_bytes: 0,
         teardown_budget: TEARDOWN_BUDGET,

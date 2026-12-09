@@ -31,6 +31,7 @@ use crate::dispatch::{self, ConnCtx};
 use crate::fabrics::ConnectData;
 use crate::liveness::Verdict;
 use crate::spec::Sqe;
+use crate::sqhd::SqHead;
 use ioutgt_backend::AnyBackend;
 use ioutgt_core::permit::ConnPermit;
 use ioutgt_core::pool::MAX_SEGS;
@@ -302,6 +303,7 @@ impl RdmaQueue {
         channel: Arc<CompletionChannel>,
         cq: Rc<GenericCompletionQueue>,
         qp: GenericQueuePair,
+        sqhd: Rc<SqHead>,
     ) -> io::Result<RdmaQueue> {
         let core = Rc::clone(q.core());
         let sqsize = core.sqsize;
@@ -370,7 +372,7 @@ impl RdmaQueue {
             },
             // `run_conn` gives qid 0 the admin role and every other qid the
             // IO role.
-            flow: CommandFlow::new(Rc::clone(&core), Rc::clone(q.send()), core.qid != 0),
+            flow: CommandFlow::new(Rc::clone(&core), sqhd, Rc::clone(q.send()), core.qid != 0),
             core,
             wr,
             probe: Rc::new(ProbeShared::default()),
@@ -567,7 +569,7 @@ impl RdmaQueue {
         }
         tracing::info!(
             qid = self.core.qid,
-            cntlid = self.core.stats.cntlid.get(),
+            cntlid = self.core.stats.owner.get(),
             ?verdict,
             "nvme-rdma: closing queue"
         );
@@ -1292,15 +1294,17 @@ pub async fn run_conn(
         qid,
         sqsize,
         pool_bytes,
-        sqhd_disabled: false,
         init: Sqe::zeroed(),
         send_arena_bytes: 0,
         teardown_budget: TEARDOWN_BUDGET,
     });
+    // One SQ-head counter per connection, shared by the command flow and the
+    // dispatch context. RDMA hosts never disable SQ flow control here.
+    let sqhd = SqHead::new(sqsize, false);
     // Declared after `q`, so an early return drops the verbs side (QP first,
     // then the MRs) before the unstarted queue releases its arena; `RdmaQueue`
     // also holds its own reference to the arena.
-    let mut rdma = RdmaQueue::new(&q, pd, channel, Rc::new(cq), qp)?;
+    let mut rdma = RdmaQueue::new(&q, pd, channel, Rc::new(cq), qp, Rc::clone(&sqhd))?;
     let qp_num = rdma.qp_number();
     // Post RECVs + arm before accepting, so the host's first capsule is caught.
     rdma.prime()?;
@@ -1341,9 +1345,23 @@ pub async fn run_conn(
     // (new_io).
     let peer = format!("rdma:qid{qid}");
     let ctx = if qid == 0 {
-        ConnCtx::new_admin(Rc::clone(q.core()), port, registry, connect_data, peer)
+        ConnCtx::new_admin(
+            Rc::clone(q.core()),
+            sqhd,
+            port,
+            registry,
+            connect_data,
+            peer,
+        )
     } else {
-        ConnCtx::new_io(Rc::clone(q.core()), port, registry, connect_data, peer)
+        ConnCtx::new_io(
+            Rc::clone(q.core()),
+            sqhd,
+            port,
+            registry,
+            connect_data,
+            peer,
+        )
     };
     on_ctx(&ctx);
     // Should this future be dropped before `close_queue` retires the
@@ -1731,7 +1749,6 @@ mod tests {
                 qid: 0,
                 sqsize: 4,
                 pool_bytes: 4 * crate::ADMIN_DATA_MAX,
-                sqhd_disabled: false,
                 init: Sqe::zeroed(),
                 send_arena_bytes: 0,
                 teardown_budget: Duration::from_secs(2),
@@ -1739,6 +1756,7 @@ mod tests {
             let (connect, data) = discovery_connect(1);
             let ctx = ConnCtx::new_admin(
                 Rc::clone(q.core()),
+                SqHead::new(4, false),
                 discovery_port(),
                 Arc::clone(&registry),
                 data,
@@ -1810,7 +1828,6 @@ mod tests {
                     qid: 0,
                     sqsize: 4,
                     pool_bytes: 4 * crate::ADMIN_DATA_MAX,
-                    sqhd_disabled: false,
                     init: Sqe::zeroed(),
                     send_arena_bytes: 0,
                     teardown_budget: Duration::from_secs(2),
@@ -1818,6 +1835,7 @@ mod tests {
                 let (connect, data) = discovery_connect(1);
                 let ctx = ConnCtx::new_admin(
                     Rc::clone(q.core()),
+                    SqHead::new(4, false),
                     discovery_port(),
                     Arc::clone(&registry),
                     data,

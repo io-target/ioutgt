@@ -44,8 +44,9 @@ pub(in crate::tcp) fn stage_send_work(
             gather.push_arena(n);
         }
         SendWork::Response(completion) => {
-            let success_elide =
-                completion.data_len > 0 && queue.sqhd_disabled && completion.cqe.status.get() == 0;
+            let success_elide = completion.data_len > 0
+                && queue.sqhd.disabled()
+                && completion.cqe.status.get() == 0;
             if completion.data_len > 0 {
                 let data_len = completion.data_len as usize;
                 let n = pdu::encode_c2h_data(
@@ -180,6 +181,7 @@ pub(in crate::tcp) async fn send_loop(
 #[cfg(test)]
 mod gather_tests {
     use crate::spec::{Cqe, Sqe};
+    use crate::sqhd::SqHead;
     use crate::tcp::queue::Completion;
     use ioutgt_core::queue::QueueCore;
     use ioutgt_core::slotq::SendList;
@@ -190,8 +192,9 @@ mod gather_tests {
     /// (no slot tasks, no registration): enough to stage send work.
     fn test_queue(sqsize: u16, pool_bytes: usize, sqhd_disabled: bool) -> Rc<NvmeTcpQueue> {
         NvmeTcpQueue::new(
-            QueueCore::new(1, sqsize, pool_bytes, sqhd_disabled, Sqe::zeroed()),
+            QueueCore::new(1, sqsize, pool_bytes, Sqe::zeroed()),
             Rc::new(SendList::new(sqsize)),
+            SqHead::new(sqsize, sqhd_disabled),
         )
     }
 

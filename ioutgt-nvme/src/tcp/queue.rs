@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use crate::spec::{Cqe, Sqe};
+use crate::sqhd::SqHead;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::slotq::{SendList, SlotState, Violation};
 
@@ -45,10 +46,13 @@ pub enum SendWork {
 /// `Deref` (`submit`, `claim_tag`, `take_activity`, ...); the methods
 /// here are the ones that also push this transport's send work.
 pub struct NvmeTcpQueue {
-    /// Core-side NVMe queue context (slots, sqhd, stats).
+    /// Core-side NVMe queue context (slots, stats).
     nvme: Rc<QueueCore<Sqe>>,
     /// This transport's send list, which the slot tasks also push to.
     pub send: Rc<SendList<SendWork>>,
+    /// SQ-head counter stamped into this queue's CQEs; shared with the
+    /// dispatch context.
+    pub sqhd: Rc<SqHead>,
 }
 
 impl std::ops::Deref for NvmeTcpQueue {
@@ -62,8 +66,12 @@ impl std::ops::Deref for NvmeTcpQueue {
 impl NvmeTcpQueue {
     /// Wrap a queue's slot engine and send list (`Queue::core` /
     /// `Queue::send`) for the recv and send paths.
-    pub fn new(nvme: Rc<QueueCore<Sqe>>, send: Rc<SendList<SendWork>>) -> Rc<NvmeTcpQueue> {
-        Rc::new(NvmeTcpQueue { nvme, send })
+    pub fn new(
+        nvme: Rc<QueueCore<Sqe>>,
+        send: Rc<SendList<SendWork>>,
+        sqhd: Rc<SqHead>,
+    ) -> Rc<NvmeTcpQueue> {
+        Rc::new(NvmeTcpQueue { nvme, send, sqhd })
     }
 
     /// Fail a command still in the receive phase (payload/digest)

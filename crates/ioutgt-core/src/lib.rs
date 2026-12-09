@@ -27,17 +27,11 @@ pub mod subsystem;
 pub use backend::{Backend, BackendError, LbaRange, Topology};
 pub use event::CtrlEvent;
 
-/// Largest queue we accept (for NVMe, CAP.MQES advertises this minus one).
+/// Largest queue we accept.
 ///
 /// Slots no longer pin a per-slot data buffer (they lease on demand from
 /// a shared per-queue [`pool::BufPool`]), so per-queue memory is bounded
-/// by the pool size, not by `entries × MDTS`. The host sizes its queues
-/// to `min(desired, MQES + 1)`; Connect requests beyond this are rejected
-/// (a hostile host ignores the advertised MQES, so the limit is enforced,
-/// not just advertised).
+/// by the pool size, not by `entries × max transfer`. The limit is
+/// enforced at queue setup, not just advertised: a hostile peer may
+/// ignore what we advertise.
 pub const MAX_QUEUE_ENTRIES: u16 = 256;
-
-/// Maximum single-command transfer (for NVMe: MDTS, 2^5 × 4 KiB pages =
-/// 128 KiB, matching the `mdts = 5` we advertise). Read/write transfers
-/// are validated against this; a slot leases exactly the transfer size.
-pub const MDTS_BYTES: u32 = 128 * 1024;

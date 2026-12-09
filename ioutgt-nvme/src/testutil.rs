@@ -14,6 +14,7 @@ use zerocopy::FromZeros;
 use crate::dispatch::ConnCtx;
 use crate::fabrics::{ConnectCommand, ConnectData, DISCOVERY_NQN, fctype};
 use crate::spec::Sqe;
+use crate::sqhd::SqHead;
 use zerocopy::{FromBytes, IntoBytes};
 
 /// A backend with no storage; the contexts below never reach it.
@@ -63,7 +64,8 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
 /// An admin-queue context on `trtype`, not yet connected.
 pub fn admin_ctx(registry: &Arc<Registry>, trtype: TransportType) -> Rc<ConnCtx<NoBackend>> {
     ConnCtx::new_admin(
-        QueueCore::new(0, 4, 4 * crate::ADMIN_DATA_MAX, false, Sqe::zeroed()),
+        QueueCore::new(0, 4, 4 * crate::ADMIN_DATA_MAX, Sqe::zeroed()),
+        SqHead::new(4, false),
         port(trtype),
         Arc::clone(registry),
         Box::new(ConnectData::new_zeroed()),
@@ -80,7 +82,8 @@ pub fn discovery_admin(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
     let host = b"nqn.2014-08.org.nvmexpress:uuid:test-host";
     data.hostnqn[..host.len()].copy_from_slice(host);
     ConnCtx::new_admin(
-        QueueCore::new(0, 4, 4 * crate::ADMIN_DATA_MAX, false, Sqe::zeroed()),
+        QueueCore::new(0, 4, 4 * crate::ADMIN_DATA_MAX, Sqe::zeroed()),
+        SqHead::new(4, false),
         port(TransportType::Tcp),
         Arc::clone(registry),
         Box::new(data),
@@ -103,7 +106,8 @@ pub fn connect_sqe(kato_ms: u32) -> Sqe {
 /// An IO-queue (qid 1) context, not yet connected.
 pub fn io_ctx(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
     ConnCtx::new_io(
-        QueueCore::new(1, 4, 16 * ioutgt_core::pool::PAGE, false, Sqe::zeroed()),
+        QueueCore::new(1, 4, 16 * ioutgt_core::pool::PAGE, Sqe::zeroed()),
+        SqHead::new(4, false),
         port(TransportType::Tcp),
         Arc::clone(registry),
         Box::new(ConnectData::new_zeroed()),

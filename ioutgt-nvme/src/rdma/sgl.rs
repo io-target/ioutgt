@@ -73,7 +73,7 @@ pub(in crate::rdma) fn parse_keyed_sgl(sqe: &Sqe) -> KeyedSgl {
 /// The staged transfer length of a validated host-data-in SQE: its keyed-SGL
 /// length clamped to MDTS. Recomputed when a pool-deferred command retries.
 pub(in crate::rdma) fn staged_len(sqe: &Sqe) -> usize {
-    (parse_keyed_sgl(sqe).len as usize).min(ioutgt_core::MDTS_BYTES as usize)
+    (parse_keyed_sgl(sqe).len as usize).min(crate::MDTS_BYTES as usize)
 }
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn staged_len_clamps_to_mdts() {
-        let mdts = ioutgt_core::MDTS_BYTES as usize;
+        let mdts = crate::MDTS_BYTES as usize;
         let mk = |len: u32| {
             let mut d = [0u8; 16];
             d[8..11].copy_from_slice(&len.to_le_bytes()[..3]);
@@ -141,7 +141,7 @@ mod tests {
         };
         assert_eq!(staged_len(&mk(0)), 0);
         assert_eq!(staged_len(&mk(4096)), 4096);
-        assert_eq!(staged_len(&mk(ioutgt_core::MDTS_BYTES + 1)), mdts);
+        assert_eq!(staged_len(&mk(crate::MDTS_BYTES + 1)), mdts);
         assert_eq!(staged_len(&mk(0xFF_FFFF)), mdts);
     }
 

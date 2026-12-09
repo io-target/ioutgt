@@ -26,9 +26,15 @@ pub const PAGE: usize = 4096;
 /// in-process `TargetConfig` default.
 pub const DEFAULT_POOL_MB: usize = 8;
 
-/// Max physical segments a single command buffer can span: MDTS
-/// (128 KiB) divided by the 4 KiB page granule.
+/// Maximum single-command transfer: 128 KiB. Transfers are validated
+/// against this; a slot leases exactly the transfer size.
+pub const MAX_TRANSFER_BYTES: u32 = 128 * 1024;
+
+/// Max physical segments a single command buffer can span:
+/// [`MAX_TRANSFER_BYTES`] divided by the 4 KiB page granule.
 pub const MAX_SEGS: usize = 32;
+
+const _: () = assert!(MAX_SEGS * 4096 == MAX_TRANSFER_BYTES as usize);
 
 /// One physically-contiguous run of a command's data buffer.
 ///

@@ -96,9 +96,6 @@ pub struct QueueConfig<C> {
     pub sqsize: u16,
     /// Size of the shared data-buffer pool the slots lease from.
     pub pool_bytes: usize,
-    /// SQ-head flow control disabled (always true for protocols without
-    /// it).
-    pub sqhd_disabled: bool,
     /// Initial value of every slot's command stash.
     pub init: C,
     /// Bytes to reserve from the registered pool arena for the send
@@ -153,13 +150,7 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
     /// arena is reserved only when the registration succeeded; check
     /// `core().pool().send_arena()`.
     pub fn install(cfg: QueueConfig<C>) -> Self {
-        let core = QueueCore::new(
-            cfg.qid,
-            cfg.sqsize,
-            cfg.pool_bytes,
-            cfg.sqhd_disabled,
-            cfg.init,
-        );
+        let core = QueueCore::new(cfg.qid, cfg.sqsize, cfg.pool_bytes, cfg.init);
         let send = Rc::new(SendList::new(cfg.sqsize));
         let arena = ArenaRegistration::register(core.slots.pool());
         if arena.is_some() && cfg.send_arena_bytes > 0 {

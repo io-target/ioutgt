@@ -146,7 +146,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
                 return Outcome::status(ctx.cqe(0, cid, status::CONNECT_CTRL_BUSY | status::DNR));
             };
             admin.cntlid.set(cntlid);
-            ctx.queue.stats.cntlid.set(cntlid);
+            ctx.queue.stats.owner.set(u32::from(cntlid));
             // The controller's shared liveness: its KATO (seeded with the
             // value granted here) and the traffic mark its IO queues
             // publish into.
@@ -172,7 +172,7 @@ fn connect<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe) -> Outcome {
             {
                 Ok(entry) => {
                     io.cntlid.set(cntlid);
-                    ctx.queue.stats.cntlid.set(cntlid);
+                    ctx.queue.stats.owner.set(u32::from(cntlid));
                     // Always hold the controller's liveness, even at KATO
                     // 0: a later Set Features KATO arms traffic-based
                     // keep-alive on this queue too, and the KATO is read

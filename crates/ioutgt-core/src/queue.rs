@@ -1,5 +1,4 @@
-//! Per-queue context: the slot array plus SQ-head flow control and
-//! per-queue lifetime stats. Generic over the per-slot command type
+//! Per-queue context: the slot array plus per-queue lifetime stats. Generic over the per-slot command type
 //! `C` (the SQE for NVMe, the request header for NBD) so the same
 //! [`QueueCore`] serves every protocol; the send list is deliberately
 //! absent — its work type belongs to the transport
@@ -35,10 +34,11 @@ pub trait TransportStats: std::fmt::Debug {
 /// pinning slot memory.
 #[derive(Debug)]
 pub struct QueueStats {
-    /// Queue id (immutable; reporting identity together with `cntlid`).
+    /// Protocol-assigned queue id (immutable; reporting identity together
+    /// with `owner`).
     pub qid: u16,
-    /// Owning controller, set when Connect executes (0 until then).
-    pub cntlid: Cell<u16>,
+    /// Protocol-assigned owner id (NVMe: cntlid); 0 until set.
+    pub owner: Cell<u32>,
     /// NVM Read commands dispatched.
     pub read_cmds: Cell<u64>,
     /// NVM Write commands dispatched.
@@ -68,7 +68,7 @@ pub struct QueueStats {
 #[allow(missing_docs)]
 pub struct QueueStatsSnapshot {
     pub qid: u16,
-    pub cntlid: u16,
+    pub owner: u32,
     pub read_cmds: u64,
     pub write_cmds: u64,
     pub flush_cmds: u64,
@@ -90,7 +90,7 @@ impl QueueStats {
     pub fn new(qid: u16) -> QueueStats {
         QueueStats {
             qid,
-            cntlid: Cell::new(0),
+            owner: Cell::new(0),
             read_cmds: Cell::new(0),
             write_cmds: Cell::new(0),
             flush_cmds: Cell::new(0),
@@ -117,7 +117,7 @@ impl QueueStats {
     pub fn snapshot(&self) -> QueueStatsSnapshot {
         QueueStatsSnapshot {
             qid: self.qid,
-            cntlid: self.cntlid.get(),
+            owner: self.owner.get(),
             read_cmds: self.read_cmds.get(),
             write_cmds: self.write_cmds.get(),
             flush_cmds: self.flush_cmds.get(),
@@ -129,7 +129,7 @@ impl QueueStats {
     }
 
     /// Zero the counters (owning thread only). Identity (`qid`,
-    /// `cntlid`) is preserved — the queue is still the same queue.
+    /// `owner`) is preserved — the queue is still the same queue.
     pub fn reset(&self) {
         self.read_cmds.set(0);
         self.write_cmds.set(0);
@@ -158,25 +158,18 @@ impl QueueStatsSnapshot {
     }
 }
 
-/// Transport-neutral per-queue context: the slot array plus SQ-head
-/// flow control and stats, generic over the per-slot command type `C`
-/// (the SQE for NVMe, the request header for NBD). The send list is
-/// deliberately absent — its work type belongs to the transport
-/// ([`crate::slotq::SendList`] instantiated next to this in the
-/// transport's composite). `sqhd`/`sqhd_disabled` are NVMe SQ-head
-/// flow control; protocols without it (NBD) construct with
-/// `sqhd_disabled` and never advance.
+/// Transport-neutral per-queue context: the slot array plus stats,
+/// generic over the per-slot command type `C` (the SQE for NVMe, the
+/// request header for NBD). The send list is deliberately absent — its
+/// work type belongs to the transport ([`crate::slotq::SendList`]
+/// instantiated next to this in the transport's composite).
 pub struct QueueCore<C: Copy> {
     /// The command slots (also reachable through `Deref`).
     pub slots: SlotArray<C>,
     /// Queue depth in entries; slot count.
     pub sqsize: u16,
-    /// Queue id (0 = admin).
+    /// Protocol-assigned queue id, reporting identity only.
     pub qid: u16,
-    sqhd: Cell<u16>,
-    /// Host requested SQ flow control disabled (Connect cattr bit;
-    /// always true for protocols without SQ-head flow control).
-    pub sqhd_disabled: bool,
     /// Lifetime IO counters, shared with the owning thread's stats
     /// list.
     pub stats: Rc<QueueStats>,
@@ -193,32 +186,13 @@ impl<C: Copy> std::ops::Deref for QueueCore<C> {
 impl<C: Copy> QueueCore<C> {
     /// Allocate a queue: `sqsize` slots sharing a `pool_bytes` data-buffer
     /// pool, every slot's command stash initialized to `init`.
-    pub fn new(
-        qid: u16,
-        sqsize: u16,
-        pool_bytes: usize,
-        sqhd_disabled: bool,
-        init: C,
-    ) -> Rc<QueueCore<C>> {
+    pub fn new(qid: u16, sqsize: u16, pool_bytes: usize, init: C) -> Rc<QueueCore<C>> {
         Rc::new(QueueCore {
             slots: SlotArray::new(sqsize, pool_bytes, init),
             sqsize,
             qid,
-            sqhd: Cell::new(0),
-            sqhd_disabled,
             stats: Rc::new(QueueStats::new(qid)),
         })
-    }
-
-    /// Current sqhd, advancing it (call once per completion). 16-bit
-    /// circular per the negotiated queue size, as in nvmet.
-    pub fn advance_sqhd(&self) -> u16 {
-        if self.sqhd_disabled {
-            return 0;
-        }
-        let next = (self.sqhd.get() + 1) % self.sqsize;
-        self.sqhd.set(next);
-        next
     }
 }
 
@@ -228,15 +202,8 @@ mod tests {
     use std::task::Poll;
 
     #[test]
-    fn tag_lifecycle_and_sqhd_wrap() {
-        let q = QueueCore::new(1, 4, 4096, false, 0u64);
-        // sqhd wraps modulo sqsize.
-        assert_eq!(q.advance_sqhd(), 1);
-        assert_eq!(q.advance_sqhd(), 2);
-        assert_eq!(q.advance_sqhd(), 3);
-        assert_eq!(q.advance_sqhd(), 0);
-        assert_eq!(q.advance_sqhd(), 1);
-
+    fn tag_lifecycle() {
+        let q = QueueCore::new(1, 4, 4096, 0u64);
         // Claim all four tags (deref to SlotArray); the fifth fails.
         let tags: Vec<u16> = (0..4).map(|_| q.claim_tag().unwrap()).collect();
         assert!(q.claim_tag().is_none());
@@ -266,21 +233,14 @@ mod tests {
     }
 
     #[test]
-    fn sqhd_disabled_reports_zero() {
-        let q = QueueCore::new(1, 8, 64, true, 0u64);
-        assert_eq!(q.advance_sqhd(), 0);
-        assert_eq!(q.advance_sqhd(), 0);
-    }
-
-    #[test]
     fn queue_stats_snapshot_and_absorb() {
         let stats = QueueStats::new(3);
-        stats.cntlid.set(7);
+        stats.owner.set(7);
         stat_add(&stats.read_cmds, 2);
         stat_add(&stats.read_bytes, 8192);
         stat_add(&stats.errors, 1);
         let snap = stats.snapshot();
-        assert_eq!((snap.qid, snap.cntlid), (3, 7));
+        assert_eq!((snap.qid, snap.owner), (3, 7));
         assert_eq!((snap.read_cmds, snap.read_bytes, snap.errors), (2, 8192, 1));
 
         let mut retired = QueueStatsSnapshot::default();
@@ -291,17 +251,17 @@ mod tests {
         assert_eq!(retired.errors, 2);
         // Identity does not aggregate: the accumulator is "all retired
         // queues", not any one of them.
-        assert_eq!((retired.qid, retired.cntlid), (0, 0));
+        assert_eq!((retired.qid, retired.owner), (0, 0));
 
         // Reset zeros the counters but keeps the identity.
         stats.reset();
         let snap = stats.snapshot();
-        assert_eq!((snap.qid, snap.cntlid), (3, 7));
+        assert_eq!((snap.qid, snap.owner), (3, 7));
         assert_eq!(
             snap,
             QueueStatsSnapshot {
                 qid: 3,
-                cntlid: 7,
+                owner: 7,
                 ..QueueStatsSnapshot::default()
             }
         );
@@ -309,7 +269,7 @@ mod tests {
 
     #[test]
     fn queue_core_owns_zeroed_stats() {
-        let queue = QueueCore::new(1, 4, 4096, false, 0u64);
+        let queue = QueueCore::new(1, 4, 4096, 0u64);
         assert_eq!(
             queue.stats.snapshot(),
             QueueStatsSnapshot {

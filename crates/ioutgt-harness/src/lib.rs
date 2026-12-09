@@ -385,7 +385,7 @@ fn thread_stats_json(
             let snap = stats.snapshot();
             let mut value = counters_json(&snap);
             value["qid"] = snap.qid.into();
-            value["cntlid"] = snap.cntlid.into();
+            value["cntlid"] = snap.owner.into();
             // Transport-specific per-queue counters (RDMA WR classes), if any.
             if let Some(wr) = stats.transport_snapshot() {
                 value["wr"] = wr

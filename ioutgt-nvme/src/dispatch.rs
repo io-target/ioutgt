@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::fabrics::ConnectData;
 use crate::spec::{Cqe, Sqe, admin_opcode};
+use crate::sqhd::SqHead;
 use crate::status;
 
 use crate::controller::RegisterState;
@@ -26,6 +27,9 @@ use ioutgt_core::subsystem::{NsCache, PortConfig, Subsystem};
 #[allow(missing_docs)]
 pub struct ConnCtx<B> {
     pub queue: Rc<QueueCore<Sqe>>,
+    /// SQ-head counter for this connection's CQEs (shared with the
+    /// transport's send path).
+    pub sqhd: Rc<SqHead>,
     pub port: Arc<PortConfig<B>>,
     pub registry: Arc<Registry>,
     /// Connect data of this queue's Connect command.
@@ -111,6 +115,7 @@ impl<B: Backend> ConnCtx<B> {
     /// Context for an admin queue: owns the controller registers.
     pub fn new_admin(
         queue: Rc<QueueCore<Sqe>>,
+        sqhd: Rc<SqHead>,
         port: Arc<PortConfig<B>>,
         registry: Arc<Registry>,
         connect_data: Box<ConnectData>,
@@ -118,6 +123,7 @@ impl<B: Backend> ConnCtx<B> {
     ) -> Rc<Self> {
         Rc::new(ConnCtx {
             queue,
+            sqhd,
             port,
             registry,
             connect_data,
@@ -146,6 +152,7 @@ impl<B: Backend> ConnCtx<B> {
     /// Context for an IO queue.
     pub fn new_io(
         queue: Rc<QueueCore<Sqe>>,
+        sqhd: Rc<SqHead>,
         port: Arc<PortConfig<B>>,
         registry: Arc<Registry>,
         connect_data: Box<ConnectData>,
@@ -153,6 +160,7 @@ impl<B: Backend> ConnCtx<B> {
     ) -> Rc<Self> {
         Rc::new(ConnCtx {
             queue,
+            sqhd,
             port,
             registry,
             connect_data,
@@ -178,7 +186,7 @@ impl<B: Backend> ConnCtx<B> {
     pub fn cqe(&self, result: u32, cid: u16, status_code: u16) -> Cqe {
         Cqe::new(
             result,
-            self.queue.advance_sqhd(),
+            self.sqhd.advance(),
             self.queue.qid,
             cid,
             status_code,

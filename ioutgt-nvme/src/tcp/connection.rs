@@ -18,6 +18,7 @@ use crate::dispatch::{self, ConnCtx};
 use crate::fabrics::ConnectData;
 use crate::liveness::Verdict;
 use crate::spec::Sqe;
+use crate::sqhd::SqHead;
 use crate::tcp::queue::{Completion, NvmeTcpQueue, SendWork};
 use crate::tcp::recv::recv_loop;
 use crate::tcp::send::{self, ARENA_PER_ITEM};
@@ -84,18 +85,21 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         qid: conn.qid,
         sqsize: conn.sqsize,
         pool_bytes,
-        sqhd_disabled: conn.sqhd_disabled,
         init: Sqe::zeroed(),
         send_arena_bytes: 2 * usize::from(conn.sqsize) * ARENA_PER_ITEM,
         teardown_budget: TEARDOWN_BUDGET,
     });
     log_registration(conn.qid, q.core().pool());
     close_on_poison(q.core(), fd);
-    let queue = NvmeTcpQueue::new(Rc::clone(q.core()), Rc::clone(q.send()));
+    // One SQ-head counter per connection, shared by the send/recv paths and
+    // the dispatch context.
+    let sqhd = SqHead::new(conn.sqsize, conn.sqhd_disabled);
+    let queue = NvmeTcpQueue::new(Rc::clone(q.core()), Rc::clone(q.send()), Rc::clone(&sqhd));
     let peer = peer_of(fd);
     let ctx = if conn.qid == 0 {
         ConnCtx::new_admin(
             Rc::clone(q.core()),
+            Rc::clone(&sqhd),
             Arc::clone(&conn.port),
             Arc::clone(&conn.registry),
             conn.connect_data,
@@ -104,6 +108,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     } else {
         ConnCtx::new_io(
             Rc::clone(q.core()),
+            Rc::clone(&sqhd),
             Arc::clone(&conn.port),
             Arc::clone(&conn.registry),
             conn.connect_data,
@@ -471,7 +476,7 @@ fn spawn_liveness_task<B: Backend>(
             if verdict != Verdict::Alive {
                 info!(
                     qid = queue.qid,
-                    cntlid = queue.stats.cntlid.get(),
+                    cntlid = queue.stats.owner.get(),
                     ?verdict,
                     "closing connection"
                 );
@@ -570,7 +575,7 @@ mod tests {
     fn poison_shuts_down_socket() {
         let (a, mut b) = UnixStream::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let core = QueueCore::new(1, 4, 4096, false, Sqe::zeroed());
+        let core = QueueCore::new(1, 4, 4096, Sqe::zeroed());
         close_on_poison(&core, a.as_raw_fd());
         core.poison(violation());
         let mut buf = [0u8; 1];

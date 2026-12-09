@@ -26,6 +26,7 @@ use std::vec;
 
 use crate::dispatch::Outcome;
 use crate::spec::{Cqe, Sqe};
+use crate::sqhd::SqHead;
 use crate::status;
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::slotq::{SendList, Violation};
@@ -210,6 +211,9 @@ impl From<FlowError> for io::Error {
 pub(in crate::rdma) struct CommandFlow {
     /// The queue's slot engine.
     core: Rc<QueueCore<Sqe>>,
+    /// SQ-head counter stamped into this queue's CQEs; shared with the
+    /// dispatch context.
+    sqhd: Rc<SqHead>,
     /// The queue's send list: finished responses, pushed by the slot tasks
     /// (and by the flow's validation failures), drained by the reap loop.
     responses: Rc<SendList<RdmaResp>>,
@@ -258,12 +262,14 @@ impl CommandFlow {
     /// Allocates every buffer it will use, sized to `core`'s depth.
     pub(in crate::rdma) fn new(
         core: Rc<QueueCore<Sqe>>,
+        sqhd: Rc<SqHead>,
         responses: Rc<SendList<RdmaResp>>,
         io_queue: bool,
     ) -> Self {
         let nslots = usize::from(core.sqsize);
         CommandFlow {
             core,
+            sqhd,
             responses,
             io_queue,
             inflight: vec![0; nslots].into_boxed_slice(),
@@ -625,13 +631,7 @@ impl CommandFlow {
         if !self.core.slots.respond_receiving(tag) {
             return;
         }
-        let cqe = Cqe::new(
-            0,
-            self.core.advance_sqhd(),
-            self.core.qid,
-            sqe.cid.get(),
-            status,
-        );
+        let cqe = Cqe::new(0, self.sqhd.advance(), self.core.qid, sqe.cid.get(), status);
         self.responses.push(RdmaResp {
             tag,
             cmd: *sqe,
@@ -645,8 +645,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::task::{Context, Poll, Waker};
 
+    use crate::MDTS_BYTES;
     use crate::spec::io_opcode;
-    use ioutgt_core::MDTS_BYTES;
     use ioutgt_core::pool::PAGE;
     use ioutgt_core::slotq::SlotState;
 
@@ -668,8 +668,13 @@ mod tests {
     /// the admin queue (qid 0), with a `pool_bytes` pool.
     fn flow_with(io_queue: bool, pool_bytes: usize) -> CommandFlow {
         let qid = u16::from(io_queue);
-        let core = QueueCore::new(qid, NSLOTS, pool_bytes, false, Sqe::zeroed());
-        CommandFlow::new(core, Rc::new(SendList::new(NSLOTS)), io_queue)
+        let core = QueueCore::new(qid, NSLOTS, pool_bytes, Sqe::zeroed());
+        CommandFlow::new(
+            core,
+            SqHead::new(NSLOTS, false),
+            Rc::new(SendList::new(NSLOTS)),
+            io_queue,
+        )
     }
 
     /// `n` as a `u32` length.
@@ -1514,8 +1519,13 @@ mod tests {
 
     #[test]
     fn fail_cqe_carries_cid_qid_and_advances_sqhd() {
-        let core = QueueCore::new(5, NSLOTS, 16 * PAGE, false, Sqe::zeroed());
-        let mut flow = CommandFlow::new(core, Rc::new(SendList::new(NSLOTS)), true);
+        let core = QueueCore::new(5, NSLOTS, 16 * PAGE, Sqe::zeroed());
+        let mut flow = CommandFlow::new(
+            core,
+            SqHead::new(NSLOTS, false),
+            Rc::new(SendList::new(NSLOTS)),
+            true,
+        );
         let mut caps = capsules();
         let cmds = [
             keyed_write(0x1234, 1, 0x1000, 0),
