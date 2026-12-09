@@ -10,8 +10,10 @@ flamegraph*.svg
 # Local scratch configs (nvmetcli, spdk, ...) stay out of the tree.
 *.conf
 *~
-# vmtest VM images + host<->guest markers (see testing/common/vmtest.sh)
-/testing/vmtest/data/
+# vmtest VM images + host<->guest markers (see ioutgt-nvme/testing/common/vmtest.sh)
+/ioutgt-nvme/testing/vmtest/data/
+# The library's copy of the runner keeps its VM data beside itself if run.
+/ioutgt/testing/common/data/
 
 # Harness-managed git worktrees (EnterWorktree) live inside the checkout.
 /.claude/worktrees/

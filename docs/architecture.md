@@ -591,8 +591,8 @@ On by default (`pin_threads`); `--no-pin` turns it off.
 | Layering | module DAG of `ioutgt` and an external-crate-free `engine` (`ioutgt/tests/layering.rs`); sans-IO NVMe codec (`ioutgt-nvme/tests/layering.rs`); every `ioutgt` feature combination builds warning-free (CI) |
 | Reactor | `ioutgt/tests/uring_*.rs`, incl. `uring_drop_stress.rs` |
 | Integration | `ioutgt-nvme/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
-| VM interop (primary) | `testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See `testing/README.md` |
-| Performance | real-wire A/B vs nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
+| VM interop (primary) | `ioutgt-nvme/testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See `ioutgt-nvme/testing/README.md` |
+| Performance | real-wire A/B vs nvmet: `ioutgt-nvme/testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 
 ## 12. Milestones
 

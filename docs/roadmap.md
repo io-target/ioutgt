@@ -22,8 +22,8 @@ notes: [`perf-notes.md`](perf-notes.md)).
 
 ## 2. Benchmark vs kernel nvmet
 
-Done as real-wire A/B runs (README tables): `testing/run_fio_perf.sh`
-drives `testing/two_nic/realwire_{tcp,rdma,spdk}.sh`. Still open from
+Done as real-wire A/B runs (README tables): `ioutgt-nvme/testing/run_fio_perf.sh`
+drives `ioutgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`. Still open from
 the original plan: CPU-per-IOP, p99 latency and flamegraphs for both
 targets, and the 128 KiB / 70/30 mix workloads (see
 [`benchmark-plan.md`](benchmark-plan.md)).
@@ -54,11 +54,11 @@ Done:
   enforced at Connect; f4793da).
 - Several ports from one config file: one process per port (453b4e2).
 - bdev discard / Write Zeroes via `IORING_OP_URING_CMD` and fallocate
-  (`testing/vmtest/ioutgt_bdev_discard.sh`).
+  (`ioutgt-nvme/testing/vmtest/ioutgt_bdev_discard.sh`).
 - bdev LBA size from the device (`BLKSSZGET` / `STATX_DIOALIGN` /
   `st_blksize`, floor 512 B).
 - `npwg`/`nows` and other topology hints from the device
-  (`Backend::topology`; `testing/vmtest/ioutgt_bdev_topology.sh`).
+  (`Backend::topology`; `ioutgt-nvme/testing/vmtest/ioutgt_bdev_topology.sh`).
 - IO-queue teardown on controller removal: keep-alive expiry or the
   admin queue closing marks the controller's shared `Liveness` gone, and
   every IO queue, TCP and RDMA, closes on its next liveness tick

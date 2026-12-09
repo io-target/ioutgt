@@ -93,7 +93,7 @@ use plain `SEND`.
 
 Digests: loadgen does not negotiate them. The interop fio matrix covers
 digests functionally. For an ioutgt-vs-nvmet digest A/B, the two-target
-drivers take `HDGST=1` / `DDGST=1` (`testing/common/common.sh`).
+drivers take `HDGST=1` / `DDGST=1` (`ioutgt-nvme/testing/common/common.sh`).
 
 ## 3. Direct-to-slot H2C recv (06-11)
 
@@ -117,7 +117,7 @@ u32::MAX`. CPU from `perf stat -p <target>`, middle 8 s. Shared dev box
   path re-arms the 64 KiB recv 2–3 times per 128 KiB payload; direct
   parks once.
 - Gates: workspace + ASAN, the 9-test `io_direct_recv` matrix, and
-  `IOUTGT_BACKEND=file testing/run_interop.sh ioutgt_fio` (128 KiB R2T
+  `IOUTGT_BACKEND=file ioutgt-nvme/testing/run_interop.sh ioutgt_fio` (128 KiB R2T
   writes through the kernel host).
 
 **Verdict:** keep, threshold 16 KiB.

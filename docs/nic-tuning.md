@@ -2,8 +2,8 @@
 
 This note explains the kernel networking knobs that decide which CPU
 handles an NVMe/TCP target's packets, and how the repo's tuning helpers
-use them. The helpers live in `testing/common/nic.sh` and run from the
-two-NIC drivers (`testing/two_nic/realwire_{tcp,rdma,spdk}.sh`).
+use them. The helpers live in `ioutgt-nvme/testing/common/nic.sh` and run from the
+two-NIC drivers (`ioutgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`).
 Measurements are in `docs/perf-notes.md`.
 
 ## The goal
@@ -180,7 +180,7 @@ separation is what matters.
 
 ## 6. What the repo's helpers do
 
-All helpers are in `testing/common/nic.sh`. The `tune_*` helpers run
+All helpers are in `ioutgt-nvme/testing/common/nic.sh`. The `tune_*` helpers run
 after `connect`, when the queues exist. All of them except
 `tune_initiator_rdma` read placement from ioutgt's control socket
 (`LIST_CONTROLLER`, the data behind `ioutgt list`), so they skip nvmet

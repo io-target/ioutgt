@@ -138,7 +138,7 @@ does not repeat that.
 | Host ACL only a flag check | `nvmet_host_allowed` | `f4793da`: `Subsystem::admits`, deny unless listed |
 | Queue-depth overrun terminated the connection | nvmet *also* drops the connection when `nvmet_tcp_get_cmd` runs dry | `4a652e5`: TCP parks recv until a tag frees. RDMA parks up to the slot count, then drops |
 
-The guest tests are in `testing/vmtest/`. Details of each fix are in its
+The guest tests are in `ioutgt-nvme/testing/vmtest/`. Details of each fix are in its
 commit message.
 
 ## 3. Where ioutgt is ahead

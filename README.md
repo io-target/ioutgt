@@ -69,7 +69,7 @@ locally, and raw RDMA reaches 98 Gb/s (`ibperf`) — the single-job
 ceiling through one QP.
 
 Both tables come from the in-repo realwire drivers,
-`testing/two_nic/realwire_tcp.sh` and `testing/two_nic/realwire_rdma.sh`:
+`ioutgt-nvme/testing/two_nic/realwire_tcp.sh` and `ioutgt-nvme/testing/two_nic/realwire_rdma.sh`:
 target and initiator run on one host, each NIC port in its own network
 namespace, with the kernel host driver on the initiator side and the
 in-kernel nvmet target measured back to back on the same path. TCP
@@ -87,11 +87,11 @@ default RSS. To reproduce:
 export NIC_T=<port0> NIC_I=<port1>       # two cabled ports, NOT your mgmt NIC
 export IOUTGT_BACKEND=/dev/nvmeXn1 NVMET_BACKEND=/dev/nvmeYn1
 export NR_QUEUES=16 QUEUE_SIZE=128 FIO_JOBS=1 FIO_QD=128 FIO_SECS=15
-testing/two_nic/realwire_tcp.sh up       # or two_nic/realwire_rdma.sh
-testing/two_nic/realwire_tcp.sh start && testing/two_nic/realwire_tcp.sh connect
-taskset -c <cpu> testing/two_nic/realwire_tcp.sh fio_perf
-testing/two_nic/realwire_tcp.sh disconnect && testing/two_nic/realwire_tcp.sh stop
-testing/two_nic/realwire_tcp.sh down
+ioutgt-nvme/testing/two_nic/realwire_tcp.sh up       # or two_nic/realwire_rdma.sh
+ioutgt-nvme/testing/two_nic/realwire_tcp.sh start && ioutgt-nvme/testing/two_nic/realwire_tcp.sh connect
+taskset -c <cpu> ioutgt-nvme/testing/two_nic/realwire_tcp.sh fio_perf
+ioutgt-nvme/testing/two_nic/realwire_tcp.sh disconnect && ioutgt-nvme/testing/two_nic/realwire_tcp.sh stop
+ioutgt-nvme/testing/two_nic/realwire_tcp.sh down
 ```
 
 ## Roadmap
@@ -152,13 +152,13 @@ need only `vng` on `PATH` — no disk image, no kernel build: the guest
 boots the kernel the host is running and sees the checkout over 9p.
 
 ```sh
-testing/run_interop.sh                  # the M4-M8 interop matrix
-testing/run_vmtest.sh testing/vmtest/   # every guest test, with a pass/fail summary
-VMTEST_KERNEL=~/git/linux-next testing/run_interop.sh   # a kernel under development
+ioutgt-nvme/testing/run_interop.sh                  # the M4-M8 interop matrix
+ioutgt-nvme/testing/run_vmtest.sh ioutgt-nvme/testing/vmtest/   # every guest test, with a pass/fail summary
+VMTEST_KERNEL=~/git/linux-next ioutgt-nvme/testing/run_interop.sh   # a kernel under development
 ```
 
 The harness, its knobs, and how to reuse it in another project are
-described in [`testing/README.md`](testing/README.md).
+described in [`ioutgt-nvme/testing/README.md`](ioutgt-nvme/testing/README.md).
 
 ## Requirements
 

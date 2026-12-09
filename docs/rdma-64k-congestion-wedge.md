@@ -1,7 +1,7 @@
 # The "RDMA 64k congestion wedge": postmortem
 
 Status: **resolved** 2026-07-01 (`50420f6`). Rig:
-`testing/two_nic/realwire_rdma.sh` on the mlx5 dev box. The old
+`ioutgt-nvme/testing/two_nic/realwire_rdma.sh` on the mlx5 dev box. The old
 congestion-theory writeup is in git history (`f433dc3`).
 
 ## 1. Symptom
@@ -51,7 +51,7 @@ It was not congestion, flow control, or a target bug.
 
 - On the box: `/etc/NetworkManager/conf.d/99-rdma-test-unmanaged.conf`
   with `[keyfile] unmanaged-devices=interface-name:<NIC_T>;interface-name:<NIC_I>`.
-- `realwire_rdma_up` (`testing/common/rdma_wire.sh`) also runs
+- `realwire_rdma_up` (`ioutgt-nvme/testing/common/rdma_wire.sh`) also runs
   `nmcli device set <NIC> managed no` and
   `ip rule add to <IP_T>/<PREFIX> lookup main pref 5000`. `down`
   removes the rule.

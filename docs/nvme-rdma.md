@@ -344,12 +344,12 @@ Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 
 | Gate | Script | Proves |
 |------|--------|--------|
-| verbs loopback | `testing/run_rdma_loopback.sh` | the `rxe_` tests of both lib harnesses, rxe in the VM: `ioutgt`'s (verbs loopback, CQ reaping) and `ioutgt-nvme`'s (CM loopback, admin reap-error teardown) |
-| bring-up | `testing/run_rdma_connect.sh` | rxe + kernel host: discover, connect, write/read-back `cmp`, fio verify, disconnect |
-| A/B | `testing/run_rdma_compare.sh` | same driver vs ioutgt **and** nvmet-rdma (loop bdevs; guest tmpfs cannot back either file backend) |
-| box perf | `testing/two_nic/realwire_rdma.sh` | mlx5, fio / fio_perf vs nvmet-rdma; `ibperf` = raw link baseline |
+| verbs loopback | `ioutgt-nvme/testing/run_rdma_loopback.sh` | the `rxe_` tests of both lib harnesses, rxe in the VM: `ioutgt`'s (verbs loopback, CQ reaping) and `ioutgt-nvme`'s (CM loopback, admin reap-error teardown) |
+| bring-up | `ioutgt-nvme/testing/run_rdma_connect.sh` | rxe + kernel host: discover, connect, write/read-back `cmp`, fio verify, disconnect |
+| A/B | `ioutgt-nvme/testing/run_rdma_compare.sh` | same driver vs ioutgt **and** nvmet-rdma (loop bdevs; guest tmpfs cannot back either file backend) |
+| box perf | `ioutgt-nvme/testing/two_nic/realwire_rdma.sh` | mlx5, fio / fio_perf vs nvmet-rdma; `ibperf` = raw link baseline |
 
-`testing/common/common.sh` picks the fabric with `TRANSPORT=tcp|rdma`;
+`ioutgt-nvme/testing/common/common.sh` picks the fabric with `TRANSPORT=tcp|rdma`;
 for rdma it ignores the digest and send-zc knobs. The `fio_verify` verb
 is the data-integrity gate.
 

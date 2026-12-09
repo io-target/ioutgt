@@ -36,15 +36,15 @@ profile keeps `debug = true` for perf/flamegraph work.
 ### VM interop (primary acceptance test)
 
 ```sh
-testing/run_interop.sh            # full matrix: discover/connect, fio --verify, fs stage
-testing/run_interop.sh ioutgt_fio # only the fio data-integrity stage
-testing/run_affinity.sh           # multi-NUMA guest: spread_cpus placement (default-on)
+ioutgt-nvme/testing/run_interop.sh            # full matrix: discover/connect, fio --verify, fs stage
+ioutgt-nvme/testing/run_interop.sh ioutgt_fio # only the fio data-integrity stage
+ioutgt-nvme/testing/run_affinity.sh           # multi-NUMA guest: spread_cpus placement (default-on)
 ```
 
 Requires only [virtme-ng](https://github.com/arighi/virtme-ng) (`vng`) on
-`PATH`. `testing/common/runner.sh` boots the VM, `testing/common/vt.sh` is
+`PATH`. `ioutgt-nvme/testing/common/runner.sh` boots the VM, `ioutgt-nvme/testing/common/vt.sh` is
 the in-guest helper library every guest test sources, and
-`testing/common/vmtest.sh` is this project's config (`VMTEST_KERNEL`,
+`ioutgt-nvme/testing/common/vmtest.sh` is this project's config (`VMTEST_KERNEL`,
 `VMTEST_NUMA_NODES`, `VMTEST_RWDIR` to share an extra directory into the
 guest).
 Knobs: `IOUTGT_BACKEND=memory|null|file`, `IOUTGT_ENABLE_KILL=1`
