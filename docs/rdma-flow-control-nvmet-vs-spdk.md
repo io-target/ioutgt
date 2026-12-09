@@ -2,7 +2,7 @@
 
 Read from source: Linux `drivers/nvme/target/rdma.c` (tree
 `v7.4-rc2-717`) and SPDK `lib/nvmf/rdma.c` (tree `v23.05-pre-636`).
-Line numbers are for those trees. ioutgt: `crates/ioutgt-nvme-rdma/src/flow.rs`
+Line numbers are for those trees. ioutgt: `ioutgt-nvme/src/rdma/flow.rs`
 (`CommandFlow`, the decisions) and `target.rs` (the verbs shell).
 See also `docs/rdma-64k-congestion-wedge.md`.
 
@@ -74,7 +74,7 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
 - The iobuf FIFO is shared by all qpairs in a poll group; the WR FIFOs
   are per qpair.
 
-## ioutgt-nvme-rdma
+## ioutgt-nvme::rdma
 
 ```text
  RECV ─► claim_tag()

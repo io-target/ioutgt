@@ -3,7 +3,7 @@
 #
 # Picks the crate's lib test harness and publishes its path through the
 # marker dir. The guest cannot do this itself: cargo drops several
-# ioutgt_nvme_rdma-<hash> executables into target/debug/deps and they all
+# ioutgt_nvme-<hash> executables into target/debug/deps and they all
 # answer --list, so only cargo's metadata tells them apart.
 #
 # IOUTGT_RDMA_TEST_BIN pins a specific harness (a bisect, a build from
@@ -15,11 +15,11 @@ cd "$TOP"
 
 BIN="${IOUTGT_RDMA_TEST_BIN:-}"
 if [ -z "$BIN" ]; then
-    BIN=$(cargo test -p ioutgt-nvme-rdma --no-run --message-format=json |
+    BIN=$(cargo test -p ioutgt-nvme --no-run --message-format=json |
         jq -r 'select(.executable != null and .target.kind == ["lib"]) | .executable' | tail -1)
 fi
 [ -n "$BIN" ] && [ -x "$BIN" ] || {
-    echo "FAIL: no ioutgt-nvme-rdma lib test binary built" >&2
+    echo "FAIL: no ioutgt-nvme lib test binary built" >&2
     exit 1
 }
 mkdir -p "$VMTEST_DATA_DIR/tmp"

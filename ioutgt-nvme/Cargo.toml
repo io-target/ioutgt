@@ -1,0 +1,67 @@
+[package]
+name = "ioutgt-nvme"
+description = "NVMe target: sans-IO codec, command execution, and the NVMe/TCP and NVMe/RDMA transports with a single binary"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["rdma"]
+# NVMe/RDMA transport (RoCE / InfiniBand via ibverbs); needs the system rdma-core.
+rdma = ["dep:sideway", "dep:rdma-mummy-sys", "dep:os_socketaddr"]
+
+[lib]
+name = "ioutgt_nvme"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ioutgt-nvme"
+path = "src/main.rs"
+
+[dependencies]
+ioutgt-backend = { workspace = true }
+# Shared backend builder + JSON config (memory/null/file), the transport-neutral
+# queue-thread pool / control-loop / control API: both transports plug into the
+# harness as `Transport` impls, and the CLI is shared.
+ioutgt-control = { workspace = true }
+ioutgt-core = { workspace = true }
+ioutgt-cpus = { workspace = true }
+ioutgt-harness = { workspace = true }
+# The queue lifetime shared by both transports.
+ioutgt-queue = { workspace = true }
+ioutgt-stream = { workspace = true }
+ioutgt-uring = { workspace = true }
+clap = { workspace = true }
+crc32c = { workspace = true }
+libc = { workspace = true }
+# `rt`/`macros`/`sync` serve both transports (the RDMA reap loop's `select!`,
+# stop `Notify`, and the CM-thread mpsc/oneshot bridge); `net`/`io-util`/`time`
+# are the TCP control-thread handshake.
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros", "sync"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zerocopy = { workspace = true }
+# Safe, maintained ibverbs + RDMA-CM bindings that link the system rdma-core
+# (no vendored build, no libnl-devel) and expose the completion-channel fd we
+# register in io_uring. (ibverbs-sys vendors rdma-core via cmake/libnl;
+# rdma-sys pins a bindgen too old for modern rdma-core headers — both unusable
+# here, see docs/nvme-rdma.md.)
+sideway = { workspace = true, optional = true }
+# Raw FFI for the CQ-event calls sideway does not wrap (req_notify/get/ack).
+rdma-mummy-sys = { workspace = true, optional = true }
+os_socketaddr = { version = "0.2", optional = true }
+
+[dev-dependencies]
+# The control-socket integration test parses JSON responses.
+serde_json = { workspace = true }
+# The nvmetcli-config test spawns a target from a written config file.
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

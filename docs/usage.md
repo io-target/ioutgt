@@ -1,22 +1,29 @@
 # ioutgt command-line usage
 
-Two binaries, same shape. Build with `cargo build --release -p <name>`;
-they land in `target/release/`. Examples use the TCP one.
+One binary, `ioutgt-nvme`. Build with `cargo build --release -p ioutgt-nvme`
+(`--no-default-features` drops the RDMA transport); it lands in
+`target/release/`. `--transport` picks the fabric; examples use the default,
+TCP.
 
-| Binary | Fabric | Default control socket |
-|--------|--------|------------------------|
-| `ioutgt-nvme-tcp` | NVMe/TCP | `$XDG_RUNTIME_DIR/ioutgt.sock`, else `/tmp/ioutgt.sock` |
-| `ioutgt-nvme-rdma` | NVMe/RDMA | `$XDG_RUNTIME_DIR/ioutgt-rdma.sock`, else `/tmp/ioutgt-rdma.sock` |
+| `--transport` | Fabric | Default control socket |
+|---------------|--------|------------------------|
+| `tcp` (default) | NVMe/TCP | `$XDG_RUNTIME_DIR/ioutgt.sock`, else `/tmp/ioutgt.sock` |
+| `rdma` | NVMe/RDMA | `$XDG_RUNTIME_DIR/ioutgt-rdma.sock`, else `/tmp/ioutgt-rdma.sock` |
+
+The client subcommands (`ctl`/`list`/`stat`) default to the socket of the
+`--transport` given (or pass `--socket`). With `--transport rdma`, the
+TCP-only flags `--send-zc`, `--no-hdgst`, `--no-ddgst` and a non-zero
+`--recv-buf-mb` are rejected (exit 2).
 
 ## Running the target
 
 ```sh
 # Flags only: one subsystem, one namespace.
-ioutgt-nvme-tcp --listen 0.0.0.0:4420 --io-threads 4 \
+ioutgt-nvme --listen 0.0.0.0:4420 --io-threads 4 \
     --backend memory --mem-size-mb 1024
 
 # Target model from a kernel-nvmet JSON save; engine flags still apply.
-ioutgt-nvme-tcp --config /etc/nvmet/config.json --io-threads 4
+ioutgt-nvme --config /etc/nvmet/config.json --io-threads 4
 ```
 
 | Flag | Default | Meaning |
@@ -38,7 +45,7 @@ ioutgt-nvme-tcp --config /etc/nvmet/config.json --io-threads 4
 | `--poll` | off | RDMA only: busy-poll while IO is in flight ([`nvme-rdma.md`](nvme-rdma.md)) |
 
 Environment: `RUST_LOG` (tracing env-filter, default `info`; e.g.
-`RUST_LOG=ioutgt_nvme_tcp=debug,info`) and `IOUTGT_ZC_MIN_BYTES`
+`RUST_LOG=ioutgt_nvme=debug,info`) and `IOUTGT_ZC_MIN_BYTES`
 (`--send-zc` size gate, default 12288).
 
 The discovery subsystem is always served: `nvme discover -t tcp -a <ip>
@@ -116,10 +123,10 @@ Sends one JSON request and prints the reply. Exit code 0 only if
 unknown fields are rejected.
 
 ```sh
-ioutgt-nvme-tcp ctl \
+ioutgt-nvme ctl \
     '{"op":"ADD_NAMESPACE","nsid":4,"backend":{"type":"memory","size_mb":32}}'
-ioutgt-nvme-tcp ctl '{"op":"REMOVE_NAMESPACE","nsid":4}'
-ioutgt-nvme-tcp ctl '{"op":"LIST_NAMESPACE"}'
+ioutgt-nvme ctl '{"op":"REMOVE_NAMESPACE","nsid":4}'
+ioutgt-nvme ctl '{"op":"LIST_NAMESPACE"}'
 ```
 
 | Op | Fields (`?` = optional) |
@@ -151,9 +158,9 @@ Prints `LIST_CONTROLLER` for humans. Queues show as
 ### `stat`
 
 ```sh
-ioutgt-nvme-tcp stat           # lifetime totals
-ioutgt-nvme-tcp stat -i 2      # per-second rates every 2 s
-ioutgt-nvme-tcp stat --clear   # print final totals, then zero all counters
+ioutgt-nvme stat           # lifetime totals
+ioutgt-nvme stat -i 2      # per-second rates every 2 s
+ioutgt-nvme stat --clear   # print final totals, then zero all counters
 ```
 
 ```text

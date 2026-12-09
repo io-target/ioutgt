@@ -17,10 +17,10 @@ refactoring and public-API changes are fine when they improve the design
 ## Commands
 
 ```sh
-cargo build --release -p ioutgt-nvme-tcp   # the target binary
+cargo build --release -p ioutgt-nvme   # the target binary (--transport tcp|rdma)
 cargo test --workspace            # unit + in-process integration suites
 cargo test -p ioutgt-uring --test echo        # one integration test file
-cargo test -p ioutgt-nvme-tcp io_verify       # filter by test name
+cargo test -p ioutgt-nvme io_verify           # filter by test name
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
@@ -63,7 +63,7 @@ cargo run --release --example loadgen -- \
 
 ## Architecture
 
-Eleven crates in a strict dependency DAG (full diagrams: architecture.md
+Nine crates (all but `ioutgt-nvme` under `crates/`) in a strict dependency DAG (full diagrams: architecture.md
 §3). The two foundation leaves are `ioutgt-core` (the protocol-neutral
 queue engine — slot array, buffer pool, permits, `Backend` trait, the
 generic per-connection context `QueueCore<C>` (`QueueCore<Sqe>` for
@@ -84,15 +84,16 @@ lifetime `Queue<C, W>`: `install` allocates the slot engine and send list
 and registers the pool arena as an io_uring fixed buffer, `start` spawns
 one task per command slot, and `shutdown` drains the queue, or leaks it
 together with the transport's resources when a backend op or send never
-finishes. The frontends compose these:
-`ioutgt-nvme-tcp` (NVMe/TCP transport — reaches its `Queue<Sqe,
-SendWork>` through `NvmeTcpQueue` and drives `StreamSender`) and
-`ioutgt-nvme-rdma` (NVMe/RDMA transport — a `Queue<Sqe, RdmaResp>` plus
-the verbs side `RdmaQueue` and its reap loop), plus `ioutgt-backend` and
-`ioutgt-control`. Each transport crate is self-contained: it ships its
-own binary and assembles the target in `spawn_target()` / `main()`
-(`crates/ioutgt-nvme-tcp/src/lib.rs`, mirrored by `ioutgt-nvme-rdma`),
-running on the shared `ioutgt-harness` queue-thread pool. The last leaf,
+finishes. The frontends compose these, inside the `ioutgt-nvme` package
+(`ioutgt-nvme/`): its `tcp` module (NVMe/TCP transport — reaches its
+`Queue<Sqe, SendWork>` through `NvmeTcpQueue` and drives `StreamSender`)
+and its `rdma` module (NVMe/RDMA transport, behind the default `rdma`
+feature — a `Queue<Sqe, RdmaResp>` plus the verbs side `RdmaQueue` and its
+reap loop), plus `ioutgt-backend` and `ioutgt-control`. The one
+`ioutgt-nvme` binary (`--transport tcp|rdma`) assembles the target through
+`tcp::spawn_target()` / `rdma::spawn_target()` (`ioutgt-nvme/src/tcp/mod.rs`,
+`ioutgt-nvme/src/rdma/mod.rs`), running on the shared `ioutgt-harness`
+queue-thread pool. The last leaf,
 `ioutgt-cpus`, provides locality-aware even CPU grouping (`spread_cpus`)
 for topology-aware IO-thread pinning (used only by the binaries).
 
@@ -103,15 +104,15 @@ thread runs its own io_uring (`SINGLE_ISSUER | DEFER_TASKRUN`) under a
 Tokio current-thread runtime with no Tokio IO driver; the reactor hooks
 `on_thread_park` so idle waits become one `submit_and_wait` syscall.
 
-Per connection, `run_queue()` (ioutgt-nvme-tcp) installs an
+Per connection, `run_queue()` (`ioutgt-nvme::tcp`) installs an
 `ioutgt_queue::Queue`, which spawns one persistent task per command slot
 ("task per tag") and owns the drain-or-leak teardown; the recv loop, slot
 tasks, and send loop never call each other — their only rendezvous is the
 queue's slot engine and send list, which the recv and send paths reach
-through `NvmeTcpQueue` (ioutgt-nvme-tcp): `claim_tag`/`submit` →
+through `NvmeTcpQueue` (`ioutgt-nvme::tcp`): `claim_tag`/`submit` →
 `await_command` → `dispatch::execute` → `begin_respond` + push a
 `SendWork` → the `StreamSender` send loop drains `queue.send` →
-`release_tag`. RDMA's `run_conn()` (ioutgt-nvme-rdma) installs the same
+`release_tag`. RDMA's `run_conn()` (`ioutgt-nvme::rdma`) installs the same
 `Queue`, with one reap loop in place of the recv and send loops.
 
 ### Invariants — do not break
@@ -124,7 +125,9 @@ through `NvmeTcpQueue` (ioutgt-nvme-tcp): `claim_tag`/`submit` →
 - **The codec modules of `ioutgt-nvme` stay sans-IO**: no sockets, no
   async, no allocation-driven APIs in `spec`/`pdu`/`identify`/
   `fabrics`/`status`/`digest` — the decoder fuzz test and the
-  control-thread handshake depend on it. `ioutgt-core` stays
+  control-thread handshake depend on it (`ioutgt-nvme/tests/layering.rs`
+  scans those modules for IO/transport imports, since they share a package
+  with the transports). `ioutgt-core` stays
   dependency-free and in particular must not depend on `ioutgt-uring`.
   (The transport-shared pieces that need both live in their own crates:
   the send harness `StreamSender` in `ioutgt-stream`, the queue lifetime

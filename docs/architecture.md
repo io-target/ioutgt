@@ -51,22 +51,22 @@ do). Its accepted queues go to the same admin/IO threads.
 
 ## 3. Crate map and cross-crate call flow
 
-Eleven crates form a strict DAG; each depends only on rows below it
+Nine crates form a strict DAG; each depends only on rows below it
 (exact edges in the table).
 
 **Crate map — the dependency DAG**
 
 ```text
 transports ┌──────────────────────────────┐  ┌───────────────────────────────┐
-           │ ioutgt-nvme-tcp              │  │ ioutgt-nvme-rdma              │
-           │ ICReq, PDU recv and          │  │ CM, verbs QP/CQ,              │
-           │ send loops                   │  │ reap loop, --poll             │
-           │ bin: ioutgt-nvme-tcp         │  │ bin: ioutgt-nvme-rdma         │
-           └──────────────────────────────┘  └───────────────────────────────┘
+(modules   │ ioutgt-nvme::tcp             │  │ ioutgt-nvme::rdma             │
+of the     │ ICReq, PDU recv and          │  │ CM, verbs QP/CQ,              │
+ioutgt-    │ send loops                   │  │ reap loop, --poll             │
+nvme       │ --transport tcp              │  │ --transport rdma (feature)    │
+package)   └──────────────────────────────┘  └───────────────────────────────┘
 harness    ┌─────────────────────────────────────────────────────────────────┐
            │ ioutgt-harness — config, spawn(), queue-thread pool,            │
            │ control loop + ctl/list/stat client (Transport-                 │
-           │ generic; both binaries are thin wrappers)                       │
+           │ generic; the one binary is a thin wrapper)                      │
            └─────────────────────────────────────────────────────────────────┘
 config     ┌─────────────────────────────────────────────────────────────────┐
            │ ioutgt-control — nvmetcli config schema, UDS JSON               │
@@ -99,11 +99,9 @@ leaves     ┌───────────────────┐  ┌�
 
 | Crate | Role | Depends on |
 |-------|------|------------|
-| [`ioutgt-nvme-tcp`](../crates/ioutgt-nvme-tcp) | NVMe/TCP transport + binary | core, nvme, uring, queue, stream, backend, control, harness |
-| [`ioutgt-nvme-rdma`](../crates/ioutgt-nvme-rdma) | NVMe/RDMA transport + binary | core, nvme, uring, queue, backend, control, harness |
 | [`ioutgt-harness`](../crates/ioutgt-harness) | `spawn()`, queue-thread pool, control loop, `ctl`/`list`/`stat` client | core, backend, control, cpus, uring |
 | [`ioutgt-control`](../crates/ioutgt-control) | config (`config`, `nvmet`) + UDS control server | core, backend, cpus |
-| [`ioutgt-nvme`](../crates/ioutgt-nvme) | sans-IO codec + NVMe command execution | core, cpus |
+| [`ioutgt-nvme`](../ioutgt-nvme) | the NVMe package: sans-IO codec + NVMe command execution, the `tcp` and `rdma` (default feature) transport modules, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) | core, cpus, uring, queue, stream, backend, control, harness |
 | [`ioutgt-backend`](../crates/ioutgt-backend) | storage backends (`AnyBackend`) | core, uring |
 | [`ioutgt-queue`](../crates/ioutgt-queue) | queue lifetime `Queue<C, W>`: install + pool-arena registration, one task per slot, drain-or-leak teardown | core, uring |
 | [`ioutgt-stream`](../crates/ioutgt-stream) | gather/ZC send `StreamSender`, buffered recv `StreamReader` | core, uring |
@@ -119,7 +117,9 @@ leaves     ┌───────────────────┐  ┌�
   send-work types, and `StreamSender` is driven by transport closures.
 - `ioutgt-nvme` codec modules (`spec`, `pdu`, `identify`, `fabrics`,
   `status`, `digest`) are **sans-IO**: bytes ↔ structs, no sockets, no
-  async. `dispatch`, `admin`, `io`, `fabrics_exec`, `controller` run
+  async. They share a package with the transports, so the crate boundary
+  no longer enforces this; `ioutgt-nvme/tests/layering.rs` scans them for
+  IO and transport imports instead. `dispatch`, `admin`, `io`, `fabrics_exec`, `controller` run
   commands; `liveness` decides keep-alive, TBKAS and when an IO queue
   follows its controller down (it returns a verdict; the transport
   closes the queue).
@@ -129,9 +129,10 @@ leaves     ┌───────────────────┐  ┌�
 ### 3.1 Assembly: what the harness `spawn()` wires up
 
 `main()` parses flags (and optional `--config`), then calls
-`spawn_target()` ([`lib.rs`](../crates/ioutgt-nvme-tcp/src/lib.rs)): a
+`spawn_target()` ([`tcp/mod.rs`](../ioutgt-nvme/src/tcp/mod.rs)): a
 `--send-zc` kernel probe plus `ioutgt_harness::spawn::<TcpTransport>()`.
-RDMA passes `RdmaTransport` through the same `Transport` trait.
+`rdma::spawn_target()` ([`rdma/mod.rs`](../ioutgt-nvme/src/rdma/mod.rs))
+passes `RdmaTransport` through the same `Transport` trait.
 
 ```text
 spawn::<T>() → thread "ioutgt-control" → control_loop::<T>():
@@ -343,7 +344,7 @@ control thread.
 
 ### 5.1.2 NVMe/RDMA on the refactored base
 
-`ioutgt-nvme-rdma` reuses `C = Sqe`, `QueueCore<Sqe>`, dispatch, the
+The `ioutgt-nvme::rdma` module reuses `C = Sqe`, `QueueCore<Sqe>`, dispatch, the
 controller model and discovery; `PortConfig.trtype =
 TransportType::Rdma` sets the discovery TRTYPE. Details:
 [`nvme-rdma.md`](nvme-rdma.md).
@@ -512,7 +513,7 @@ On by default (`pin_threads`); `--no-pin` turns it off.
 | Unit | per crate; PDU codec round-trips, digest vectors, re-feed at every fragment size down to 1 byte (`ioutgt-nvme/tests/codec.rs`) |
 | Fuzz | seeded decoder torture (`ioutgt-nvme/tests/decoder_fuzz.rs`) |
 | Reactor | `ioutgt-uring/tests/`, incl. `drop_stress.rs` |
-| Integration | `ioutgt-nvme-tcp/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
+| Integration | `ioutgt-nvme/tests/`: Rust client on the same codec, localhost; malformed frames, mid-R2T disconnect, ZC, recv ring, ACLs, multi-port, idle teardown |
 | VM interop (primary) | `testing/run_interop.sh`: virtme-ng guest runs nvme discover/connect/id-*, fio `--verify=crc32c`, disconnect against `10.0.2.2:14420` (not 4420, often taken), digest × queue-count. See `testing/README.md` |
 | Performance | real-wire A/B vs nvmet: `testing/run_fio_perf.sh` (see [`benchmark-plan.md`](benchmark-plan.md)) |
 

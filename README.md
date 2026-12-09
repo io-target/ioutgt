@@ -109,11 +109,9 @@ testing/two_nic/realwire_tcp.sh down
 | Crate | Role |
 |-------|------|
 | `ioutgt-uring` | per-thread io_uring reactor + op futures, Tokio park integration |
-| `ioutgt-nvme` | sans-io NVMe spec types + PDU codec, plus NVMe command execution: dispatch, admin/IO handlers, fabrics |
+| `ioutgt-nvme` | the NVMe package: sans-io spec types + PDU codec, NVMe command execution (dispatch, admin/IO handlers, fabrics), the NVMe/TCP (`tcp`) and NVMe/RDMA (`rdma`, default feature) transports, and the `ioutgt-nvme` binary (`--transport tcp\|rdma`) |
 | `ioutgt-core` | protocol-neutral queue engine (slots, buffer pool, permits, `Backend`) + the structural target model (subsystems, namespaces, controller registry) |
 | `ioutgt-stream` | protocol-neutral stream send/recv harness (`StreamSender`/`StreamReader`) |
-| `ioutgt-nvme-tcp` | NVMe/TCP transport + binary |
-| `ioutgt-nvme-rdma` | NVMe/RDMA transport + binary (verbs, CM, adaptive `--poll`) |
 | `ioutgt-backend` | null / memory / file backends (`file` also serves block devices) |
 | `ioutgt-control` | UDS JSON control plane + config schema |
 | `ioutgt-harness` | shared binary harness: spawn, queue-thread pool, control server, `stat` client |
@@ -158,7 +156,7 @@ described in [`testing/README.md`](testing/README.md).
 
 - Linux ≥ 6.11 (`DEFER_TASKRUN` + multishot era; developed on 7.1)
 - Rust ≥ 1.88 stable
-- clang libs ≤ 19 for building `ioutgt-nvme-rdma`: its `rdma-mummy-sys`
+- clang libs ≤ 19 for building the `rdma` feature of `ioutgt-nvme`: its `rdma-mummy-sys`
   dependency runs bindgen at build time, which fails against
   clang-libs-22 (see
   [rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24));
@@ -170,25 +168,25 @@ described in [`testing/README.md`](testing/README.md).
 ioutgt is not published to crates.io — build it from this repository:
 
 ```sh
-# the NVMe/TCP target
-cargo install --git https://github.com/io-target/ioutgt ioutgt-nvme-tcp
-
-# the NVMe/RDMA target (needs rdma-core headers; see Requirements)
-cargo install --git https://github.com/io-target/ioutgt ioutgt-nvme-rdma
+# NVMe/TCP + NVMe/RDMA (the RDMA transport needs rdma-core headers; see
+# Requirements; add --no-default-features for a TCP-only build)
+cargo install --git https://github.com/io-target/ioutgt ioutgt-nvme
 ```
 
 or from a checkout, which is what you want while developing:
 
 ```sh
-cargo build --release -p ioutgt-nvme-tcp   # ./target/release/ioutgt-nvme-tcp
+cargo build --release -p ioutgt-nvme   # ./target/release/ioutgt-nvme
 ```
 
-The workspace ships two binaries; the eight library crates behind them
+The workspace ships one binary, `ioutgt-nvme`, whose `--transport` flag
+selects NVMe/TCP or NVMe/RDMA; the eight library crates behind it
 (`ioutgt-core`, `ioutgt-uring`, …) are internal structure, not a public
 API, and are marked `publish = false`. Their boundaries exist to enforce
 the dependency rules in [`docs/architecture.md`](docs/architecture.md) —
-`ioutgt-core` must not reach for `ioutgt-uring`, the NVMe codec must stay
-sans-IO — which the compiler checks and a convention would not.
+`ioutgt-core` must not reach for `ioutgt-uring` — which the compiler
+checks. The NVMe codec modules share a package with the transports, so
+their sans-IO rule is checked by a test (`ioutgt-nvme/tests/layering.rs`).
 
 ## Status
 

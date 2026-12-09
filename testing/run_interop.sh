@@ -35,7 +35,7 @@ fi
 PORT="${IOUTGT_PORT:-14420}"
 LOG="$TOP/target/ioutgt-interop.log"
 
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme-tcp
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme
 
 # IOUTGT_BACKEND=memory (default) | null | file
 BACKEND_ARGS=()
@@ -121,7 +121,7 @@ echo "$T_IO_URING" > "$MARKER_DIR/ioutgt_tiou"
 [ -n "${IOUTGT_SOAK_ONLY:-}" ] && echo "$IOUTGT_SOAK_ONLY" > "$MARKER_DIR/ioutgt_soak_only"
 
 start_target() {
-    "$TOP/target/release/ioutgt-nvme-tcp" --listen "0.0.0.0:$PORT" --io-threads "${IOUTGT_IO_THREADS:-2}" \
+    "$TOP/target/release/ioutgt-nvme" --listen "0.0.0.0:$PORT" --io-threads "${IOUTGT_IO_THREADS:-2}" \
         --control-socket "$CTL_SOCK" "${BACKEND_ARGS[@]}" "${ZC_ARGS[@]}" "${IOQS_ARGS[@]}" "${RECV_BUF_ARGS[@]}" >>"$LOG" 2>&1 &
     echo $! >"$PID_FILE"
 }
@@ -143,7 +143,7 @@ TARGET_PID=$(cat "$PID_FILE")
         sleep 0.5
         if [ -f "$MARKER_DIR/ioutgt_want_ns2" ]; then
             rm -f "$MARKER_DIR/ioutgt_want_ns2"
-            "$TOP/target/release/ioutgt-nvme-tcp" ctl --socket "$CTL_SOCK" \
+            "$TOP/target/release/ioutgt-nvme" ctl --socket "$CTL_SOCK" \
                 '{"op":"ADD_NAMESPACE","nsid":2,"backend":{"type":"memory","size_mb":32}}' ||
                 echo "ctl hot-add failed" >>"$LOG"
         fi
@@ -193,7 +193,7 @@ fi
 # process). FUA writes flush inside the write path and are not counted.
 # The hard VWC gate is the guest-side write_cache/fua sysfs check.
 echo "--- target stats after run ---"
-"$TOP/target/release/ioutgt-nvme-tcp" stat --socket "$CTL_SOCK" 2>&1 || true
+"$TOP/target/release/ioutgt-nvme" stat --socket "$CTL_SOCK" 2>&1 || true
 echo "--- target log ---"
 tail -50 "$LOG"
 exit $RC

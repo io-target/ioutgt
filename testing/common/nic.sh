@@ -252,7 +252,7 @@ iothread_cpu() {
 # The RDMA sibling of tune_target_nic: converge the mlx5 completion-vector
 # IRQs with the pinned io-threads. RoCE traffic never touches the netdev RX
 # queues, so the TCP tuner's ntuple/XPS/RPS/channel steps are no-ops here;
-# what decides locality is the CQ's completion vector — ioutgt-nvme-rdma
+# what decides locality is the CQ's completion vector — ioutgt-nvme (rdma)
 # creates each queue's CQ on vector = qid, whose EQ fires the IRQ labeled
 # "mlx5_comp<qid>@pci:<bdf>" (nic_queue_irqs' mlx5 fallback). Per connected IO
 # queue: push the io-thread's CPU group onto that IRQ, then place the

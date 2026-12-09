@@ -36,7 +36,7 @@ HOSTID="${HOSTID:-2e3b0c44-1c2e-4f3a-9b6d-000000000001}"
 # Fabric: tcp (NVMe/TCP) or rdma (NVMe/RDMA over RoCEv2). One knob selects the
 # ioutgt binary, the nvmet kernel modules + port addr_trtype, the `nvme -t`
 # type, and — for rdma — forces digests and zero-copy-send OFF (neither exists
-# on the RDMA fabric, and the ioutgt-nvme-rdma binary has no such flags).
+# on the RDMA fabric, and the ioutgt-nvme binary rejects them with --transport rdma).
 TRANSPORT="${TRANSPORT:-tcp}"
 case "$TRANSPORT" in
     tcp|rdma) ;;
@@ -60,8 +60,8 @@ HDGST="${HDGST:-0}"   # header digest (TCP only)
 DDGST="${DDGST:-0}"   # data digest (TCP only)
 # Host-side request flags (used by connect/discover) and the matching ioutgt
 # target refuse flags (used by each driver's ioutgt start). RDMA has no PDU
-# digests — leave both arrays empty (the ioutgt-nvme-rdma binary has no
-# --no-hdgst/--no-ddgst either) and note any ignored request.
+# digests — leave both arrays empty (ioutgt-nvme rejects --no-hdgst/--no-ddgst
+# with --transport rdma) and note any ignored request.
 CONNECT_DGST=()
 IOUTGT_DGST=()
 if [ "$TRANSPORT" = tcp ]; then

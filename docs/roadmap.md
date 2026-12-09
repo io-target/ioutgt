@@ -32,12 +32,12 @@ targets, and the 128 KiB / 70/30 mix workloads (see
 
 The transport contract (architecture.md §5.1) and the shared
 `ioutgt-harness` make a transport a set of six pieces on its own
-`SlotArray<C>` + `SendList<W>`. `ioutgt-nvme-tcp` and
-`ioutgt-nvme-rdma` are the templates.
+`SlotArray<C>` + `SendList<W>`. `ioutgt-nvme::tcp` and
+`ioutgt-nvme::rdma` are the templates.
 
 | Transport | Status |
 |-----------|--------|
-| NVMe/RDMA (`ioutgt-nvme-rdma`) | done (M15–M17) |
+| NVMe/RDMA (`ioutgt-nvme::rdma`) | done (M15–M17) |
 | NBD (`ioutgt-nbd`) | next. Simple wire protocol; the 64-bit cookie lives in the slot like the CID. A good test of the abstraction because it is not NVMe-shaped (mapping: architecture.md §5.1.1) |
 | iSCSI (`ioutgt-iscsi`) | last. Largest surface (login, task management, R2T-like Data-Out); slots map via ITT |
 

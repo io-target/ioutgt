@@ -2,7 +2,7 @@
 # io-thread CPU sampling. Sourced by common.sh (not a standalone
 # script); shares its knobs and helpers.
 
-IOUTGT_BIN="${IOUTGT_BIN:-./target/release/ioutgt-nvme-$TRANSPORT}"
+IOUTGT_BIN="${IOUTGT_BIN:-./target/release/ioutgt-nvme}"
 IOUTGT_SENDZC="${IOUTGT_SENDZC:-0}"  # 1 = ioutgt --send-zc (zero-copy send)
 # Extra ioutgt flags appended verbatim, e.g.
 #   IOUTGT_EXTRA="--queue-buf-mb 1"
@@ -31,6 +31,7 @@ ioutgt_start() {
     [ -n "$IOUTGT_EXTRA" ] && read -ra extra <<<"$IOUTGT_EXTRA"
     echo ">> starting ioutgt on $ip:$port (backend $backend, ${NR_QUEUES}q x $QUEUE_SIZE$zclabel${IOUTGT_EXTRA:+, $IOUTGT_EXTRA})"
     "${IOUTGT_NETNS[@]}" "$IOUTGT_BIN" \
+        --transport "$TRANSPORT" \
         --listen "$ip:$port" \
         --backend "$backend" \
         --io-threads "$NR_QUEUES" \

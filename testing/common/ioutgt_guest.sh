@@ -31,7 +31,7 @@ ioutgt_guest_top() {
 
 ioutgt_guest_bin() {
     local bin
-    bin="$(ioutgt_guest_top)/target/release/ioutgt-nvme-tcp"
+    bin="$(ioutgt_guest_top)/target/release/ioutgt-nvme"
     [ -x "$bin" ] || vt_die "no ioutgt binary at $bin (build on the host first)"
     echo "$bin"
 }

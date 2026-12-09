@@ -1,4 +1,4 @@
-# NVMe/RDMA transport (`ioutgt-nvme-rdma`)
+# NVMe/RDMA transport (`ioutgt-nvme::rdma`)
 
 A standalone binary on the shared `ioutgt-harness` queue-thread pool.
 Kernel-host interop works on soft-RoCE (rxe, VM tests) and mlx5.

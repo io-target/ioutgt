@@ -9,7 +9,7 @@ set -eu
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 . "$TOP/testing/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme-tcp
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme
 
 # Tell the guest which checkout (and thus which binary) to use; env
 # does not cross into the VM, the 9p marker directory does. Honour a

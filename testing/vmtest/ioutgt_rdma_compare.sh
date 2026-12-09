@@ -1,5 +1,5 @@
 #!/bin/bash
-# vmtest-desc: NVMe/RDMA A/B — ioutgt-nvme-rdma vs in-kernel nvmet-rdma over
+# vmtest-desc: NVMe/RDMA A/B — ioutgt-nvme (rdma) vs in-kernel nvmet-rdma over
 #              soft-RoCE, both driven through testing/ (common.sh TRANSPORT=rdma)
 # vmtest-requires: root nvme-cli fio
 # vmtest-prepare: testing/common/prepare_rdma_compare.sh
@@ -7,7 +7,7 @@
 # Exercises the TRANSPORT=rdma parametrization of common.sh end to end in the
 # guest: brings up a soft-RoCE (rxe) device, then runs the SAME local_tgt.sh
 # verbs (start -> connect -> fio --verify -> disconnect -> stop) against both
-# the ioutgt-nvme-rdma target and the in-kernel nvmet-rdma target, asserting a
+# the ioutgt-nvme (rdma) target and the in-kernel nvmet-rdma target, asserting a
 # clean crc32c verify on each. This is the loopback sibling of the box perf
 # comparison (two_nic/realwire_tcp.sh, TRANSPORT=rdma); here we gate correctness +
 # the harness wiring, not throughput.
@@ -21,8 +21,8 @@ set -euo pipefail
 
 REPO="${IOUTGT_REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cd "$REPO"
-BIN=./target/release/ioutgt-nvme-rdma
-[ -x "$BIN" ] || { echo "FAIL: $BIN missing (build on host: cargo build --release -p ioutgt-nvme-rdma)"; exit 1; }
+BIN=./target/release/ioutgt-nvme
+[ -x "$BIN" ] || { echo "FAIL: $BIN missing (build on host: cargo build --release -p ioutgt-nvme)"; exit 1; }
 
 RESULT="${VMTEST_DATA_DIR:-/tmp}/rdma_compare_result.txt"
 : > "$RESULT"
@@ -111,5 +111,5 @@ verify_one() {
 verify_one ioutgt
 verify_one nvmet
 
-log "[compare] RESULT: PASS (ioutgt-nvme-rdma + nvmet-rdma both crc32c-clean over rxe)"
+log "[compare] RESULT: PASS (ioutgt-nvme (rdma) + nvmet-rdma both crc32c-clean over rxe)"
 exit 0

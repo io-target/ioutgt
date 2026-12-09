@@ -73,7 +73,7 @@ rdma_gid_ready() {
 # a real link down/up (an IP re-add alone is not enough), so flap the carrier,
 # then add the IP while the link is up and wait for the GID to land. $3 = netns
 # ("" for root). Verified on a two-card mlx5 box: without this, both
-# ioutgt-nvme-rdma and nvmet-rdma (and even rping) fail to bind the target IP.
+# ioutgt-nvme (rdma) and nvmet-rdma (and even rping) fail to bind the target IP.
 rdma_address_nic() {
     local nic="$1" ip="$2" ns="$3"; local -a x=(); [ -n "$ns" ] && x=(ip netns exec "$ns")
     "${x[@]}" ip addr flush dev "$nic" 2>/dev/null || true

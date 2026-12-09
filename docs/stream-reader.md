@@ -24,7 +24,7 @@ therefore a byte source that the transport pulls from.
 
 ```text
   socket --> StreamReader --> window (&[u8]) --> RecvPhase machine
-             . fill/consume                      [ioutgt-nvme-tcp]
+             . fill/consume                      [ioutgt-nvme::tcp]
              . read_direct_vectored <-- iovecs --  PduDecoder, digests,
                (large tail into slot segments)     R2T, dispatch
 ```
@@ -209,7 +209,7 @@ The borrow is released when the slot's data drops at `release_tag`
 
 ---
 
-## 5. NVMe/TCP wiring (`crates/ioutgt-nvme-tcp/src/recv.rs`)
+## 5. NVMe/TCP wiring (`ioutgt-nvme/src/tcp/recv.rs`)
 
 `drive_recv` builds one reader per connection:
 

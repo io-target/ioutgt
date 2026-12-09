@@ -3,7 +3,7 @@
 # vmtest-requires: root
 # vmtest-prepare: testing/common/prepare_rdma_connect.sh
 #
-# Brings up a soft-RoCE device on the guest NIC, starts the ioutgt-nvme-rdma
+# Brings up a soft-RoCE device on the guest NIC, starts the ioutgt-nvme (rdma)
 # target binary on it, and drives the in-kernel nvme-rdma host through
 # discover -> connect -> identify -> a namespace read -> disconnect. The
 # write-data path is not implemented yet (RD4), so IO here is read-only.
@@ -13,7 +13,7 @@ set -u
 # binary is built on the host by testing/run_rdma_connect.sh and reached
 # over 9p at its host path.
 REPO_TOP="$(cd "$(dirname "$0")/../.." && pwd)"
-BIN="$REPO_TOP/target/debug/ioutgt-nvme-rdma"
+BIN="$REPO_TOP/target/debug/ioutgt-nvme"
 [ -x "$BIN" ] || {
     echo "[rdma] RESULT: FAIL (no target binary at $BIN)"
     echo "       run testing/run_rdma_connect.sh, which builds it"
@@ -46,8 +46,8 @@ ibv_devinfo 2>&1 | grep -E "hca_id|state:|link_layer" | head -6
 
 # Start the target on the rxe IP. Stream its log live (so a hang/panic is
 # visible in the vmtest console, not hidden until cleanup).
-echo "[rdma] starting target: $BIN --listen $IP:$PORT --subsys-nqn $NQN"
-RUST_LOG=debug RUST_BACKTRACE=1 "$BIN" --listen "$IP:$PORT" --subsys-nqn "$NQN" --mem-size-mb 256 >"$LOG" 2>&1 &
+echo "[rdma] starting target: $BIN --transport rdma --listen $IP:$PORT --subsys-nqn $NQN"
+RUST_LOG=debug RUST_BACKTRACE=1 "$BIN" --transport rdma --listen "$IP:$PORT" --subsys-nqn "$NQN" --mem-size-mb 256 >"$LOG" 2>&1 &
 TGT=$!
 tail -f "$LOG" | sed 's/^/[tgt] /' &
 TAILER=$!

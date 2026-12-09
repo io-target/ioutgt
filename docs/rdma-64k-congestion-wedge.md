@@ -56,7 +56,7 @@ It was not congestion, flow control, or a target bug.
   `ip rule add to <IP_T>/<PREFIX> lookup main pref 5000`. `down`
   removes the rule.
 
-**ioutgt bugs found on the way** (`ioutgt-nvme-rdma`, all landed):
+**ioutgt bugs found on the way** (`ioutgt-nvme::rdma`, all landed):
 
 | Bug | Fix | Commit |
 |---|---|---|

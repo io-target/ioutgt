@@ -1,4 +1,4 @@
-# NVMe/TCP transport (`ioutgt-nvme-tcp`)
+# NVMe/TCP transport (`ioutgt-nvme::tcp`)
 
 This doc covers only the TCP layer. Shared parts:
 [`architecture.md`](architecture.md) §2, §4, §5.1 (threads, reactor,

@@ -77,7 +77,7 @@ CTL_SOCK="$TOP/target/ioutgt-vmtest.sock"
 PID_FILE="$TOP/target/ioutgt-vmtest.pid"
 MARKER_DIR="$VMTEST_DATA_DIR/tmp"
 
-cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme-tcp
+cargo build --release --manifest-path "$TOP/Cargo.toml" -p ioutgt-nvme
 
 BACKEND_ARGS=()
 case "${IOUTGT_BACKEND:-memory}" in
@@ -139,7 +139,7 @@ echo "$TOP" > "$MARKER_DIR/ioutgt_top"
 : > "$LOG"
 
 start_target() {
-    "$TOP/target/release/ioutgt-nvme-tcp" --listen "0.0.0.0:$PORT" \
+    "$TOP/target/release/ioutgt-nvme" --listen "0.0.0.0:$PORT" \
         --io-threads "${IOUTGT_IO_THREADS:-2}" --control-socket "$CTL_SOCK" \
         "${BACKEND_ARGS[@]}" "${ZC_ARGS[@]}" "${IOQS_ARGS[@]}" "${RECV_BUF_ARGS[@]}" \
         >>"$LOG" 2>&1 &
@@ -160,7 +160,7 @@ TARGET_PID=$(cat "$PID_FILE")
         sleep 0.5
         if [ -f "$MARKER_DIR/ioutgt_want_ns2" ]; then
             rm -f "$MARKER_DIR/ioutgt_want_ns2"
-            "$TOP/target/release/ioutgt-nvme-tcp" ctl --socket "$CTL_SOCK" \
+            "$TOP/target/release/ioutgt-nvme" ctl --socket "$CTL_SOCK" \
                 '{"op":"ADD_NAMESPACE","nsid":2,"backend":{"type":"memory","size_mb":32}}' ||
                 echo "ctl hot-add failed" >>"$LOG"
         fi

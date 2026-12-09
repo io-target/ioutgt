@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build the ioutgt-nvme-rdma target (release) on the host, then run the
-# NVMe/RDMA A/B comparison inside the vmtest guest: ioutgt-nvme-rdma vs the
+# Build the ioutgt-nvme (rdma) target (release) on the host, then run the
+# NVMe/RDMA A/B comparison inside the vmtest guest: ioutgt-nvme (rdma) vs the
 # in-kernel nvmet-rdma target, both driven through testing/local_tgt.sh with
 # TRANSPORT=rdma over soft-RoCE, gated by a crc32c fio --verify on each.
 #
@@ -13,7 +13,7 @@ TOP="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$TOP"
 . "$TOP/testing/common/vmtest.sh"     # RUN_VM + VMTEST_DATA_DIR + VM config
 
-cargo build --release -p ioutgt-nvme-rdma
-[ -x "$TOP/target/release/ioutgt-nvme-rdma" ] || { echo "FAIL: ioutgt-nvme-rdma release binary not built"; exit 1; }
+cargo build --release -p ioutgt-nvme
+[ -x "$TOP/target/release/ioutgt-nvme" ] || { echo "FAIL: ioutgt-nvme (rdma) release binary not built"; exit 1; }
 
 exec "$RUN_VM" "$TOP/testing/vmtest/ioutgt_rdma_compare.sh"

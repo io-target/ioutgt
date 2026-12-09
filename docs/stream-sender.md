@@ -31,7 +31,7 @@ are not NVMe-specific, so they live in their own crate.
 ## 2. Layering
 
 ```text
-        ioutgt-nvme-tcp      transport: PDU encode + staging closure
+        ioutgt-nvme::tcp  transport: PDU encode + staging closure
               |
               v
         ioutgt-stream        StreamSender: batching, ordering, ZC policy
@@ -413,7 +413,7 @@ work arriving.**
 ## 8. Teardown
 
 Driven by `Queue::shutdown` (`crates/ioutgt-queue/src/teardown.rs`),
-which `run_queue` in `crates/ioutgt-nvme-tcp/src/connection.rs` calls
+which `run_queue` in `ioutgt-nvme/src/tcp/connection.rs` calls
 with the socket and the permit:
 
 ```text
@@ -481,7 +481,7 @@ shipped ZC ops without draining, which is a use-after-free risk.
 
 ---
 
-## 10. NVMe/TCP wiring (`crates/ioutgt-nvme-tcp/src/send.rs`)
+## 10. NVMe/TCP wiring (`ioutgt-nvme/src/tcp/send.rs`)
 
 | Constant | Value | Covers |
 |---|---|---|

@@ -98,7 +98,7 @@ drivers take `HDGST=1` / `DDGST=1` (`testing/common/common.sh`).
 ## 3. Direct-to-slot H2C recv (06-11)
 
 An H2C payload tail with `remaining >= H2C_DIRECT_MIN` (16 KiB,
-`ioutgt-nvme-tcp/src/recv.rs`) is received straight into the slot with
+`ioutgt-nvme/src/tcp/recv.rs`) is received straight into the slot with
 `MSG_WAITALL`. In-capsule data and buffered prefixes keep the copy path.
 
 Null backend, 4 IO threads, digests off, loadgen `--rw randwrite --bs

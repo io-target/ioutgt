@@ -420,50 +420,21 @@ dependencies = [
 name = "ioutgt-nvme"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "crc32c",
+ "ioutgt-backend",
+ "ioutgt-control",
  "ioutgt-core",
  "ioutgt-cpus",
- "tracing",
- "zerocopy",
-]
-
-[[package]]
-name = "ioutgt-nvme-rdma"
-version = "0.1.0"
-dependencies = [
- "clap",
- "ioutgt-backend",
- "ioutgt-control",
- "ioutgt-core",
  "ioutgt-harness",
- "ioutgt-nvme",
- "ioutgt-queue",
- "ioutgt-uring",
- "libc",
- "os_socketaddr",
- "rdma-mummy-sys",
- "sideway",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zerocopy",
-]
-
-[[package]]
-name = "ioutgt-nvme-tcp"
-version = "0.1.0"
-dependencies = [
- "clap",
- "ioutgt-backend",
- "ioutgt-control",
- "ioutgt-core",
- "ioutgt-harness",
- "ioutgt-nvme",
  "ioutgt-queue",
  "ioutgt-stream",
  "ioutgt-uring",
  "libc",
+ "os_socketaddr",
+ "rdma-mummy-sys",
  "serde_json",
+ "sideway",
  "tempfile",
  "tokio",
  "tracing",

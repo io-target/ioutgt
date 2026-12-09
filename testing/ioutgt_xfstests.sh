@@ -12,8 +12,8 @@
 # (the vmtest --rwdir 9p mount, $VMTEST_DATA_DIR).
 #
 # Modes:
-#   HOST  (run directly): builds the ioutgt-nvme-tcp + ioutgt-nvme-rdma
-#         binaries (ioutgt mode) and launches the guest, which re-invokes
+#   HOST  (run directly): builds the ioutgt-nvme
+#         binary (ioutgt mode) and launches the guest, which re-invokes
 #         this same file (9p-visible at its host path) as:
 #             ioutgt_xfstests --guest <ioutgt|nvmet> <tcp-bin> <rdma-bin> [check args...]
 #   GUEST (--guest ...): does the real work.
@@ -77,10 +77,9 @@ if [ "${1:-}" != "--guest" ]; then
 	RDMA_BIN=-
 	if [ "$MODE" = ioutgt ]; then
 		echo "[host] building targets ($PROFILE)"
-		cargo build $PROFILE_FLAG -p ioutgt-nvme-tcp
-		cargo build $PROFILE_FLAG -p ioutgt-nvme-rdma
-		TCP_BIN="$TOP/target/$PROFILE/ioutgt-nvme-tcp"
-		RDMA_BIN="$TOP/target/$PROFILE/ioutgt-nvme-rdma"
+		cargo build $PROFILE_FLAG -p ioutgt-nvme
+		TCP_BIN="$TOP/target/$PROFILE/ioutgt-nvme"
+		RDMA_BIN="$TOP/target/$PROFILE/ioutgt-nvme"
 		for b in "$TCP_BIN" "$RDMA_BIN"; do
 			[ -x "$b" ] || { echo "[host] FAIL: missing binary $b"; exit 1; }
 		done
@@ -284,7 +283,7 @@ else
 		--backend "$TCP_IMG" >"$TCP_LOG" 2>&1 &
 	TCP_PID=$!
 	log "starting NVMe/RDMA target -> $RXE_IP:$RDMA_PORT (backend $RDMA_IMG)"
-	RUST_LOG="$RUST_LOG" RUST_BACKTRACE=1 "$RDMA_BIN" \
+	RUST_LOG="$RUST_LOG" RUST_BACKTRACE=1 "$RDMA_BIN" --transport rdma \
 		--listen "$RXE_IP:$RDMA_PORT" --subsys-nqn "$RDMA_NQN" \
 		--backend "$RDMA_IMG" >"$RDMA_LOG" 2>&1 &
 	RDMA_PID=$!

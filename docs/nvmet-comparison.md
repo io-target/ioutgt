@@ -40,7 +40,7 @@ stuck commands from slot-state counters.
 
 ## 2. Transport: receive and send
 
-| Aspect | nvmet (`tcp.c`) | ioutgt (`ioutgt-nvme-tcp`) |
+| Aspect | nvmet (`tcp.c`) | ioutgt (`ioutgt-nvme::tcp`) |
 |---|---|---|
 | Driver | socket callbacks queue `io_work` on `queue_cpu()` = `sk->sk_incoming_cpu` (`nvmet_tcp_wq`) | io_uring completions on a pinned queue thread |
 | Batching | budget loop in `nvmet_tcp_io_work`: recv 8, send 8, total 64 per wakeup | drain *all* pending responses/R2Ts into one gather `sendmsg`; park once per batch |

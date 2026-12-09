@@ -3,7 +3,7 @@
 # two_nic/realwire_rdma.sh — the NVMe/RDMA (RoCEv2) sibling of
 # two_nic/realwire_tcp.sh: run an NVMe/RDMA target and initiator on ONE host but
 # force the traffic across two real RoCE NICs (real hardware offload), for both
-# the in-kernel nvmet-rdma target and ioutgt-nvme-rdma, so the two can be
+# the in-kernel nvmet-rdma target and ioutgt-nvme (rdma), so the two can be
 # compared back to back on the same wire.
 #
 # TOPOLOGY — asymmetric, unlike the TCP sibling
@@ -19,7 +19,7 @@
 #   ┌───────────────────────────┐    ┌────────────────────────────┐
 #   │ NIC_T  IP_T  + ibdev_T     │    │ NIC_I  IP_I  + ibdev_I      │
 #   │ nvmet-rdma :24420          │    │ nvme connect -t rdma        │
-#   │ ioutgt-nvme-rdma :14420    │    │                             │
+#   │ ioutgt-nvme (rdma) :14420    │    │                             │
 #   └─────────────┬─────────────┘    └─────────────┬──────────────┘
 #                 │      physical cable/switch       │
 #                 └──────────────────────────────────┘
@@ -42,7 +42,7 @@
 #   cannot be split across netns).
 #
 # Two targets, distinct port/NQN/backend, both reachable on the same target IP:
-#   ioutgt : 14420  nqn...:ioutgt   IOUTGT_BACKEND   (ioutgt-nvme-rdma)
+#   ioutgt : 14420  nqn...:ioutgt   IOUTGT_BACKEND   (ioutgt-nvme (rdma))
 #   nvmet  : 24420  nqn...:nvmet    NVMET_BACKEND    (in-kernel nvmet-rdma)
 #
 # USAGE (one env block, then subcommands; selector verbs take nvmet|ioutgt)
@@ -66,7 +66,7 @@
 #   FIO_RW/BS/QD/JOBS/SECS           fio / fio_perf parameters
 set -euo pipefail
 
-# RDMA fabric: selects ioutgt-nvme-rdma, nvmet-rdma, `nvme -t rdma`, and (in
+# RDMA fabric: selects ioutgt-nvme (rdma), nvmet-rdma, `nvme -t rdma`, and (in
 # common.sh) forces digests + send-zc off. Must be set before common.sh.
 export TRANSPORT=rdma
 
@@ -118,7 +118,7 @@ two_nic/realwire_rdma.sh — NVMe/RDMA target + initiator across two real RoCE
 NICs on one host. The target (NIC_T + its rdma device) stays in the ROOT netns
 (nvmet-rdma can only listen there); only the initiator (NIC_I) is isolated in
 its own netns, which still forces hardware-offloaded RoCE over the wire.
-Compares ioutgt-nvme-rdma vs the in-kernel nvmet-rdma target.
+Compares ioutgt-nvme (rdma) vs the in-kernel nvmet-rdma target.
 
 Targets (same target IP $IP_T, distinct port/NQN/backend):
   ioutgt   :$IOUTGT_PORT   $IOUTGT_NQN   (IOUTGT_BACKEND)
@@ -171,7 +171,7 @@ case "${1:-}" in help|usage|-h|--help) usage; exit 0 ;; esac
 command -v rdma >/dev/null 2>&1 || { echo "the 'rdma' tool is required (install iproute2/rdma-core)"; exit 1; }
 
 # Target context for common.sh's nvmet_setup/ioutgt_start: BOTH targets run in
-# the ROOT netns (nvmet-rdma's listener is pinned to init_net; ioutgt-nvme-rdma
+# the ROOT netns (nvmet-rdma's listener is pinned to init_net; ioutgt-nvme (rdma)
 # binds IP_T on NIC_T's rdma device, which also stays in root). So no netns
 # wrapper for either — a plain subshell and an empty ioutgt launch prefix.
 nvmet_exec() { bash -c "$1"; }

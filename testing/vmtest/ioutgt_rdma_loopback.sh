@@ -7,7 +7,7 @@ set -u
 # the repo root is two levels up.
 REPO_TOP="$(cd "$(dirname "$0")/../.." && pwd)"
 # The lib test harness cannot be picked out in here: cargo drops several
-# ioutgt_nvme_rdma-<hash> executables into target/debug/deps and they all
+# ioutgt_nvme-<hash> executables into target/debug/deps and they all
 # answer --list, so only cargo's own metadata distinguishes them. The
 # host side selects it and publishes the path through the marker dir,
 # the same channel run_interop.sh uses for the t/io_uring probe.

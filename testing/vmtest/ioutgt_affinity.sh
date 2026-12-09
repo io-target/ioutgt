@@ -44,7 +44,7 @@ ioutgt_run_affinity() {
     [ -n "$top" ] && [ -d "$top/testing/vmtest" ] ||
         top=$(cat "${VMTEST_DATA_DIR:-/nonexistent}/tmp/ioutgt_top" 2>/dev/null || true)
     [ -n "$top" ] || vt_die "no ioutgt checkout (missing ioutgt_top marker)"
-    local bin="$top/target/release/ioutgt-nvme-tcp"
+    local bin="$top/target/release/ioutgt-nvme"
     [ -x "$bin" ] || vt_die "no ioutgt binary at $bin (run testing/run_affinity.sh)"
 
     # NUMA layout of this guest.
