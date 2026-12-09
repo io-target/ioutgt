@@ -11,7 +11,7 @@
 pub mod client;
 pub mod nvme;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -67,6 +67,17 @@ pub struct CtrlLink {
 /// records the queue's stats handle. Boxed so the generic pool can hand it to a
 /// transport's `run_queue` without the pool being generic over the closure.
 pub type OnCtx = Box<dyn FnOnce(ConnHandles)>;
+
+/// Which queue thread serves a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// The admin thread.
+    Admin,
+    /// IO thread `n % io_threads`.
+    Io(usize),
+    /// Any IO thread; the harness round-robins.
+    Any,
+}
 
 /// A fabric transport. All methods are associated (the implementing type is a
 /// ZST marker); the harness threads `Self::Conn` through the queue-thread pool
@@ -308,7 +319,9 @@ type StatsRequest = tokio::sync::oneshot::Sender<serde_json::Value>;
 /// receiver moved onto the queue thread), parameterized by the transport's
 /// connection type `C`.
 type IoMailbox<C> = (MailboxSender<IoMsg<C>>, Mailbox<IoMsg<C>>);
-type AdminMailbox<C> = (MailboxSender<AdminMsg<C>>, Mailbox<AdminMsg<C>>);
+type AdminMailbox<C, E> = (AdminSender<C, E>, Mailbox<AdminMsg<C, E>>);
+/// The admin queue thread's mailbox sender.
+type AdminSender<C, E> = MailboxSender<AdminMsg<C, E>>;
 
 /// Messages to an IO queue thread. Generic over the transport's connection
 /// type `C`; only `Conn` carries it.
@@ -324,12 +337,12 @@ enum IoMsg<C> {
 }
 
 /// Messages to the admin queue thread. Generic over the transport's connection
-/// type `C`.
-enum AdminMsg<C> {
+/// type `C` and its control-thread → admin-thread event type `E`.
+enum AdminMsg<C, E> {
     Conn(C),
     /// A controller event: offered to every live admin connection, which
     /// filters it itself.
-    Event(CtrlEvent),
+    Event(E),
     Stats {
         reply: StatsRequest,
         clear: bool,
@@ -492,8 +505,8 @@ fn make_io_thread<T: Transport>(
 /// connections' controller-event links.
 fn make_admin_thread<T: Transport>(
     name: String,
-) -> io::Result<(MailboxSender<AdminMsg<T::Conn>>, PendingThread)> {
-    let (tx, mut rx): AdminMailbox<T::Conn> = mailbox()?;
+) -> io::Result<(AdminSender<T::Conn, CtrlEvent>, PendingThread)> {
+    let (tx, mut rx): AdminMailbox<T::Conn, CtrlEvent> = mailbox()?;
     let spawn: PendingThread = Box::new(move || {
         let init_name = name.clone();
         spawn_queue_thread(
@@ -650,23 +663,35 @@ fn start_all(pending: Vec<PendingThread>) -> io::Result<()> {
     Ok(())
 }
 
-/// Route an established connection to its queue thread by qid (0 = admin,
-/// n = io thread `(n-1) % N`). `Err(conn)` hands the connection back when
-/// the target thread is gone (or there are no IO threads) so the caller
-/// can close it instead of leaving it stranded.
-fn route<C: Send>(
-    qid: u16,
-    admin: &MailboxSender<AdminMsg<C>>,
+/// Route an established connection to the queue thread `route` names:
+/// the admin thread, IO thread `n % N`, or — for [`Route::Any`] — the IO
+/// thread under the round-robin cursor `next`, which then advances.
+/// `next` is owned by the control thread (only it routes). `Err(conn)`
+/// hands the connection back when the target thread is gone (or there
+/// are no IO threads) so the caller can close it instead of leaving it
+/// stranded.
+fn route<C: Send, E: Send>(
+    route: Route,
+    admin: &AdminSender<C, E>,
     io: &[MailboxSender<IoMsg<C>>],
+    next: &Cell<usize>,
     conn: C,
 ) -> Result<(), C> {
-    if qid == 0 {
-        return admin.send(AdminMsg::Conn(conn)).map_err(|msg| match msg {
-            AdminMsg::Conn(c) => c,
-            _ => unreachable!("send returns the message it was given"),
-        });
-    }
-    let Some(tx) = io.get((usize::from(qid) - 1) % io.len().max(1)) else {
+    let n = match route {
+        Route::Admin => {
+            return admin.send(AdminMsg::Conn(conn)).map_err(|msg| match msg {
+                AdminMsg::Conn(c) => c,
+                _ => unreachable!("send returns the message it was given"),
+            });
+        }
+        Route::Io(n) => n,
+        Route::Any => {
+            let n = next.get();
+            next.set(n.wrapping_add(1));
+            n
+        }
+    };
+    let Some(tx) = io.get(n % io.len().max(1)) else {
         return Err(conn);
     };
     tx.send(IoMsg::Conn(conn)).map_err(|msg| match msg {
@@ -738,7 +763,7 @@ fn build_port(
 /// first connection, or after an idle teardown). Generic over the transport's
 /// connection type `C`.
 struct PoolSenders<C> {
-    admin: MailboxSender<AdminMsg<C>>,
+    admin: AdminSender<C, CtrlEvent>,
     io: Vec<MailboxSender<IoMsg<C>>>,
 }
 
@@ -1007,6 +1032,7 @@ fn handle_accept<T: Transport>(
     active: &Arc<AtomicUsize>,
     registry: &Arc<Registry>,
     port: &Arc<PortConfig<AnyBackend>>,
+    next: &Rc<Cell<usize>>,
 ) {
     let raw = match accepted {
         Ok(raw) => raw,
@@ -1045,14 +1071,20 @@ fn handle_accept<T: Transport>(
     let config = Arc::clone(config);
     let registry = Arc::clone(registry);
     let port = Arc::clone(port);
+    let next = Rc::clone(next);
     tokio::task::spawn_local(async move {
         match T::handshake(raw, config, port, registry, permit).await {
             Ok((qid, conn)) => {
-                if let Err(conn) = route(qid, &admin_tx, &io_txs, conn) {
-                    if qid != 0 && io_txs.is_empty() {
-                        error!(qid, %peer, "no IO threads configured; closing connection");
+                let to = if qid == 0 {
+                    Route::Admin
+                } else {
+                    Route::Io(usize::from(qid) - 1)
+                };
+                if let Err(conn) = route(to, &admin_tx, &io_txs, &next, conn) {
+                    if to != Route::Admin && io_txs.is_empty() {
+                        error!(route = ?to, %peer, "no IO threads configured; closing connection");
                     } else {
-                        error!(qid, %peer, "queue thread gone; closing connection");
+                        error!(route = ?to, %peer, "queue thread gone; closing connection");
                     }
                     // Dropping closes the socket / destroys the cm_id and
                     // releases the ConnPermit.
@@ -1131,6 +1163,10 @@ async fn control_loop<T: Transport>(
     let config = Arc::new(config);
     // Bounds total preallocated queue memory across all queue threads.
     let active = Arc::new(AtomicUsize::new(0));
+    // Round-robin cursor for `Route::Any`. Only this thread routes (the
+    // per-connection handshake tasks are `spawn_local` here), so a plain
+    // `Cell` shared by `Rc` suffices.
+    let next = Rc::new(Cell::new(0));
     let mut idle = IdleTeardown::new(config.idle_teardown);
     loop {
         tokio::select! {
@@ -1140,7 +1176,9 @@ async fn control_loop<T: Transport>(
                 if accepted.is_ok() {
                     idle.reset();
                 }
-                handle_accept::<T>(accepted, &config, &senders, &io_cpus, &active, &registry, &port);
+                handle_accept::<T>(
+                    accepted, &config, &senders, &io_cpus, &active, &registry, &port, &next,
+                );
             }
             _ = idle.tick() => idle.maybe_teardown(&senders, &active),
         }
@@ -1178,9 +1216,11 @@ pub fn spawn<T: Transport>(config: TargetConfig) -> io::Result<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdminMsg, IoMsg, PendingThread, refuse_live_socket, route, spawn_queue_thread, start_all,
+        AdminMsg, IoMsg, PendingThread, Route, refuse_live_socket, route, spawn_queue_thread,
+        start_all,
     };
-    use ioutgt_uring::mailbox::mailbox;
+    use ioutgt_uring::mailbox::{Mailbox, mailbox};
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1241,29 +1281,78 @@ mod tests {
         assert!(!third_ran.load(Ordering::SeqCst));
     }
 
+    /// The connection the mailbox's next message carries, if it is a `Conn`.
+    fn io_conn(rx: &Mailbox<IoMsg<u32>>) -> Option<u32> {
+        match rx.try_recv() {
+            Some(IoMsg::Conn(conn)) => Some(conn),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn route_admin_io_any() {
+        let (admin_tx, admin_rx) = mailbox::<AdminMsg<u32, ()>>().unwrap();
+        let (io_tx, io_rx): (Vec<_>, Vec<_>) =
+            (0..3).map(|_| mailbox::<IoMsg<u32>>().unwrap()).unzip();
+        let next = Cell::new(0);
+
+        route(Route::Admin, &admin_tx, &io_tx, &next, 1).unwrap();
+        assert!(matches!(admin_rx.try_recv(), Some(AdminMsg::Conn(1))));
+
+        // A fixed IO route wraps modulo the thread count.
+        route(Route::Io(0), &admin_tx, &io_tx, &next, 10).unwrap();
+        route(Route::Io(4), &admin_tx, &io_tx, &next, 14).unwrap();
+        assert_eq!(io_conn(&io_rx[0]), Some(10));
+        assert_eq!(io_conn(&io_rx[1]), Some(14));
+        assert_eq!(io_conn(&io_rx[2]), None);
+
+        // `Any` round-robins from io[0]; the fixed routes above did not
+        // move the cursor.
+        for conn in 100..106 {
+            route(Route::Any, &admin_tx, &io_tx, &next, conn).unwrap();
+        }
+        for (rx, first) in io_rx.iter().zip(100u32..) {
+            assert_eq!(io_conn(rx), Some(first));
+            assert_eq!(io_conn(rx), Some(first + 3));
+            assert_eq!(io_conn(rx), None);
+        }
+        assert!(admin_rx.try_recv().is_none());
+    }
+
+    #[test]
+    fn route_without_io_threads_returns_the_conn() {
+        let (admin_tx, admin_rx) = mailbox::<AdminMsg<u32, ()>>().unwrap();
+        let next = Cell::new(0);
+        assert_eq!(route(Route::Io(0), &admin_tx, &[], &next, 1), Err(1));
+        assert_eq!(route(Route::Any, &admin_tx, &[], &next, 2), Err(2));
+        assert_eq!(route(Route::Admin, &admin_tx, &[], &next, 3), Ok(()));
+        assert!(matches!(admin_rx.try_recv(), Some(AdminMsg::Conn(3))));
+    }
+
     #[test]
     fn connection_to_dead_thread_is_closed_not_hung() {
-        let (admin_tx, _admin_rx) = mailbox::<AdminMsg<Arc<()>>>().unwrap();
+        let (admin_tx, _admin_rx) = mailbox::<AdminMsg<Arc<()>, ()>>().unwrap();
         let (io_tx, io_rx) = mailbox::<IoMsg<Arc<()>>>().unwrap();
         drop(io_rx); // the IO thread died
         let io = [io_tx];
         let conn = Arc::new(());
 
-        let back = route(1, &admin_tx, &io, Arc::clone(&conn)).unwrap_err();
+        let next = Cell::new(0);
+        let back = route(Route::Io(0), &admin_tx, &io, &next, Arc::clone(&conn)).unwrap_err();
         assert_eq!(Arc::strong_count(&conn), 2);
         drop(back);
         assert_eq!(Arc::strong_count(&conn), 1);
 
         // The live admin mailbox still accepts.
-        assert!(route(0, &admin_tx, &io, Arc::clone(&conn)).is_ok());
+        assert!(route(Route::Admin, &admin_tx, &io, &next, Arc::clone(&conn)).is_ok());
         // No IO threads at all: handed back too.
-        assert!(route(1, &admin_tx, &[], Arc::clone(&conn)).is_err());
+        assert!(route(Route::Io(0), &admin_tx, &[], &next, Arc::clone(&conn)).is_err());
 
         // Dead admin thread: handed back, no leaked reference.
         let conn = Arc::new(());
-        let (dead_admin_tx, dead_admin_rx) = mailbox::<AdminMsg<Arc<()>>>().unwrap();
+        let (dead_admin_tx, dead_admin_rx) = mailbox::<AdminMsg<Arc<()>, ()>>().unwrap();
         drop(dead_admin_rx);
-        let back = route(0, &dead_admin_tx, &io, Arc::clone(&conn)).unwrap_err();
+        let back = route(Route::Admin, &dead_admin_tx, &io, &next, Arc::clone(&conn)).unwrap_err();
         assert_eq!(Arc::strong_count(&conn), 2);
         drop(back);
         assert_eq!(Arc::strong_count(&conn), 1);
