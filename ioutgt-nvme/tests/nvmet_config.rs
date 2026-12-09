@@ -6,8 +6,8 @@
 mod common;
 
 use common::{Client, HOSTNQN, NQN, backing_file, pattern, rw_sqe};
-use ioutgt_core::subsystem::TransportType;
 use ioutgt_nvme::identify::{IdentifyController, IdentifyNamespace};
+use ioutgt_nvme::subsystem::TransportType;
 use ioutgt_nvme::{spec, status};
 use zerocopy::FromBytes;
 

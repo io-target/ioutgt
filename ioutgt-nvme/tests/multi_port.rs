@@ -116,7 +116,7 @@ fn two_ports_two_processes_disjoint_subsystems() {
     let cqe_b = connect_cqe(addr_b, NQN_SHARED);
     assert_eq!(cqe_a.status.get() >> 1, status::SUCCESS);
     assert_eq!(cqe_b.status.get() >> 1, status::SUCCESS);
-    let boundary = u32::from(ioutgt_core::registry::CNTLID_MAX / 2);
+    let boundary = u32::from(ioutgt_nvme::registry::CNTLID_MAX / 2);
     let (cntlid_a, cntlid_b) = (cqe_a.result.get() & 0xFFFF, cqe_b.result.get() & 0xFFFF);
     assert!(
         (1..=boundary).contains(&cntlid_a),

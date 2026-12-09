@@ -264,8 +264,8 @@ fn main() -> std::io::Result<()> {
     // replacing the flag-built ones); engine flags above still apply.
     if let Some(path) = &args.config {
         let transport_type = match args.transport {
-            Transport::Tcp => ioutgt_core::subsystem::TransportType::Tcp,
-            Transport::Rdma => ioutgt_core::subsystem::TransportType::Rdma,
+            Transport::Tcp => ioutgt_nvme::subsystem::TransportType::Tcp,
+            Transport::Rdma => ioutgt_nvme::subsystem::TransportType::Rdma,
         };
         config::apply_file(&mut cfg, path, transport_type)?;
     }

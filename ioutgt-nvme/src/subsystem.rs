@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::backend::Backend;
+use ioutgt_core::backend::Backend;
 
 /// Fabric transport serving a port. Protocol wire encodings (e.g. the
 /// NVMe-oF discovery-log TRTYPE byte) are the protocol layer's concern.
@@ -20,8 +20,7 @@ use crate::backend::Backend;
 pub enum TransportType {
     /// NVMe/TCP.
     Tcp,
-    /// NVMe/RDMA (no transport implementation yet; the discovery
-    /// plumbing is transport-complete ahead of it).
+    /// NVMe/RDMA (the `rdma` transport in this crate).
     Rdma,
 }
 

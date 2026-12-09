@@ -31,14 +31,14 @@ use std::sync::Arc;
 use crate::dispatch::{self, ConnCtx};
 use crate::fabrics::ConnectData;
 use crate::liveness::Verdict;
+use crate::registry::Registry;
 use crate::spec::Sqe;
 use crate::sqhd::SqHead;
+use crate::subsystem::PortConfig;
 use ioutgt_backend::AnyBackend;
 use ioutgt_core::permit::ConnPermit;
 use ioutgt_core::pool::MAX_SEGS;
 use ioutgt_core::queue::QueueCore;
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::PortConfig;
 use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
 use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
 use sideway::ibverbs::AccessFlags;
@@ -1531,8 +1531,8 @@ mod tests {
         ConnectCommand, DISCOVERY_NQN, PropertyCommand, cc as fabrics_cc, fctype, prop,
     };
     use crate::spec::{Cqe, admin_opcode};
+    use crate::subsystem::TransportType;
     use ioutgt_core::slotq::{SlotState, Violation};
-    use ioutgt_core::subsystem::TransportType;
     use ioutgt_uring::{QueueRuntime, RingConfig};
     use zerocopy::FromZeros;
 

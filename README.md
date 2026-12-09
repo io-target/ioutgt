@@ -109,8 +109,8 @@ testing/two_nic/realwire_tcp.sh down
 | Crate | Role |
 |-------|------|
 | `ioutgt-uring` | per-thread io_uring reactor + op futures, Tokio park integration |
-| `ioutgt-nvme` | the NVMe package: sans-io spec types + PDU codec, NVMe command execution (dispatch, admin/IO handlers, fabrics), the NVMe/TCP (`tcp`) and NVMe/RDMA (`rdma`, default feature) transports, and the `ioutgt-nvme` binary (`--transport tcp\|rdma`) |
-| `ioutgt-core` | protocol-neutral queue engine (slots, buffer pool, permits, `Backend`) + the structural target model (subsystems, namespaces, controller registry) |
+| `ioutgt-nvme` | the NVMe package: sans-io spec types + PDU codec, the target model (subsystems, namespaces, controller registry), NVMe command execution (dispatch, admin/IO handlers, fabrics), the NVMe/TCP (`tcp`) and NVMe/RDMA (`rdma`, default feature) transports, and the `ioutgt-nvme` binary (`--transport tcp\|rdma`) |
+| `ioutgt-core` | protocol-neutral queue engine (slots, buffer pool, permits, `Backend`) |
 | `ioutgt-stream` | protocol-neutral stream send/recv harness (`StreamSender`/`StreamReader`) |
 | `ioutgt-backend` | null / memory / file backends (`file` also serves block devices) |
 | `ioutgt-control` | UDS JSON control plane + config schema |

@@ -257,7 +257,7 @@ controller -----------+
   +- IoState x N       NsCache                (one per IO connection)
 ```
 
-The `Registry` (`ioutgt-core/src/registry.rs`) is the cross-thread
+The `Registry` (`ioutgt-nvme/src/registry.rs`) is the cross-thread
 record. It runs at control-plane rate, so a mutex is fine, and it names
 the subsystem by NQN string to stay protocol-neutral. `AdminState` and
 `IoState` live in `ConnCtx` (`ioutgt-nvme/src/dispatch.rs`) as plain

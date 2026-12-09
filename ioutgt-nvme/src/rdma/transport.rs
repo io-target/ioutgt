@@ -17,11 +17,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::event::CtrlEvent;
+use crate::subsystem::TransportType;
 use ioutgt_backend::AnyBackend;
 use ioutgt_control::server::CtlOps;
-use ioutgt_core::CtrlEvent;
 use ioutgt_core::permit::ConnPermit;
-use ioutgt_core::subsystem::TransportType;
 use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
 use ioutgt_uring::{QueueRuntime, RingConfig};
 use tokio::sync::{Mutex, mpsc, oneshot};

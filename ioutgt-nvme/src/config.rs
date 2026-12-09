@@ -7,9 +7,9 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::registry::CNTLID_MAX;
+use crate::subsystem::TransportType;
 use ioutgt_control::config::BackendConfig;
-use ioutgt_core::registry::CNTLID_MAX;
-use ioutgt_core::subsystem::TransportType;
 
 /// The NVMe-owned part of the target configuration, carried in
 /// [`TargetConfig::proto`](ioutgt_harness::TargetConfig::proto).

@@ -10,12 +10,13 @@
 
 use std::sync::Arc;
 
+use crate::event::CtrlEvent;
+use crate::registry::Registry;
+use crate::subsystem::{Namespace, PortConfig, Subsystem};
 use ioutgt_backend::AnyBackend;
 use ioutgt_control::config::BackendConfig;
 use ioutgt_control::server::{CtlOps, Response, build_backend};
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::{Namespace, PortConfig, Subsystem};
-use ioutgt_core::{Backend, CtrlEvent};
+use ioutgt_core::Backend;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::info;
@@ -163,7 +164,7 @@ impl NvmeCtl {
                     // optional selector), unique per subsystem. Deliberately no
                     // uuid in this payload: only the config file can pin one;
                     // runtime adds always take the derived identity.
-                    uuid: ioutgt_core::subsystem::namespace_uuid(&subsys.nqn, nsid),
+                    uuid: crate::subsystem::namespace_uuid(&subsys.nqn, nsid),
                 };
                 if let Err(err) = subsys.add_namespace(ns) {
                     return Response::err(err);

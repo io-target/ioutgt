@@ -34,6 +34,7 @@ pub mod controller;
 mod ctl;
 pub mod digest;
 pub mod dispatch;
+pub mod event;
 pub mod fabrics;
 pub mod fabrics_exec;
 pub mod identify;
@@ -43,9 +44,11 @@ pub mod nvmet;
 pub mod pdu;
 #[cfg(feature = "rdma")]
 pub mod rdma;
+pub mod registry;
 pub mod spec;
 pub mod sqhd;
 pub mod status;
+pub mod subsystem;
 pub mod target;
 pub mod tcp;
 #[cfg(test)]

@@ -67,16 +67,17 @@ Nine crates (all but `ioutgt-nvme` under `crates/`) in a strict dependency DAG (
 §3). The two foundation leaves are `ioutgt-core` (the protocol-neutral
 queue engine — slot array, buffer pool, permits, `Backend` trait, the
 generic per-connection context `QueueCore<C>` (`QueueCore<Sqe>` for
-NVMe, `QueueCore<NbdReq>` for a future NBD) — plus the structural
-target model: subsystem/namespace tables, the controller registry, and
-the engine sizing limits; zero dependencies) and `ioutgt-uring` (pure
+NVMe, `QueueCore<NbdReq>` for a future NBD) — and the engine sizing
+limits; zero dependencies) and `ioutgt-uring` (pure
 IO: reactor + op futures + gather-send mechanics, zero protocol
 knowledge). `ioutgt-nvme` layers the NVMe protocol on the engine:
-sans-IO codec modules (bytes ↔ structs — shared by target, test
-client, and the decoder fuzz test) plus command execution (dispatch,
-admin/IO handlers, fabrics, CC/CSTS register state, and controller
-liveness — keep-alive, TBKAS and the controller-gone fan-out, one tick
-shared by both transports), mirroring kernel nvmet's `core.c`. `ioutgt-stream` is the
+the NVMe target model (subsystem/namespace tables, controller
+registry, `CtrlEvent`), sans-IO codec modules (bytes ↔ structs —
+shared by target, test client, and the decoder fuzz test) plus command
+execution (dispatch, admin/IO handlers, fabrics, CC/CSTS register
+state, and controller liveness — keep-alive, TBKAS and the
+controller-gone fan-out, one tick shared by both transports),
+mirroring kernel nvmet's `core.c`. `ioutgt-stream` is the
 transport-shared, ZC-aware gather-send harness `StreamSender`, layered
 above core + uring (walked end to end in `docs/stream-sender.md`).
 `ioutgt-queue`, also above core + uring, is the transport-shared queue

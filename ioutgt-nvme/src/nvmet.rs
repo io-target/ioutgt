@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-use ioutgt_core::subsystem::TransportType;
+use crate::subsystem::TransportType;
 use serde::Deserialize;
 
 use ioutgt_control::config::BackendConfig;
@@ -163,7 +163,7 @@ impl Subsystem {
             };
             // nguid has no ioutgt counterpart and is not conflated.
             let uuid = match ns.device.get("uuid") {
-                Some(text) => Some(ioutgt_core::subsystem::parse_uuid(text).ok_or_else(|| {
+                Some(text) => Some(crate::subsystem::parse_uuid(text).ok_or_else(|| {
                     format!(
                         "{}: nsid {}: device uuid '{text}' is not a hyphenated UUID",
                         self.nqn, ns.nsid
@@ -303,7 +303,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             config.subsystems[0].namespaces[0].uuid,
-            ioutgt_core::subsystem::parse_uuid("00112233-4455-6677-8899-aabbccddeeff"),
+            crate::subsystem::parse_uuid("00112233-4455-6677-8899-aabbccddeeff"),
         );
     }
 

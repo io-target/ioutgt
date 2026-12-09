@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 use crate::TargetConfig;
 use crate::config::NvmeConfig;
+use crate::event::CtrlEvent;
+use crate::subsystem::TransportType;
 use crate::target::{self, NvmePort};
 use crate::tcp::connection::{ConnPermit, QueueConn, run_queue as tcp_run_queue};
 use crate::tcp::handshake::{accept_handshake, read_connect};
 use ioutgt_backend::AnyBackend;
 use ioutgt_control::server::CtlOps;
-use ioutgt_core::CtrlEvent;
-use ioutgt_core::subsystem::TransportType;
 use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
 
 use crate::tcp::{CONNECT_DISABLE_SQFLOW, sqsize_cap};

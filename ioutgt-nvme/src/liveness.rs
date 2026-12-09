@@ -3,7 +3,7 @@
 //! transport runs.
 //!
 //! A controller's queues live on different threads. They meet in the
-//! controller's shared [`Liveness`](ioutgt_core::registry::Liveness), in
+//! controller's shared [`Liveness`](crate::registry::Liveness), in
 //! the registry: its live KATO, a "saw traffic" mark and a "gone" flag.
 //! Each queue's transport calls [`ConnCtx::liveness_tick`] every
 //! [`ConnCtx::liveness_interval`], passing whether the queue took commands
@@ -118,7 +118,7 @@ fn millis(d: Duration) -> u64 {
 
 impl<B> AdminState<B> {
     /// The controller's keep-alive timeout in milliseconds: the live value
-    /// in its [`Liveness`](ioutgt_core::registry::Liveness), 0 (disabled)
+    /// in its [`Liveness`](crate::registry::Liveness), 0 (disabled)
     /// before Connect.
     pub fn kato_ms(&self) -> u32 {
         self.liveness.get().map_or(0, |liveness| liveness.kato_ms())
@@ -307,7 +307,7 @@ impl<B: Backend> ConnCtx<B> {
 /// `ioutgt-queue`), but must not leave a live controller behind. Dropping
 /// this marks the controller gone, so its IO queues close on their next
 /// tick, and removes it from the registry with
-/// [`Registry::try_remove`](ioutgt_core::registry::Registry::try_remove),
+/// [`Registry::try_remove`](crate::registry::Registry::try_remove),
 /// which never blocks or panics. If another thread holds the registry
 /// lock at that instant, the entry stays (`LIST_CONTROLLER` shows it),
 /// gone. Hold it from right after the context is created until after
@@ -325,8 +325,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use ioutgt_core::registry::{QueueInfo, Registry};
-    use ioutgt_core::subsystem::TransportType;
+    use crate::registry::{QueueInfo, Registry};
+    use crate::subsystem::TransportType;
 
     use super::*;
     use crate::dispatch::{ConnCtx, Role};

@@ -12,8 +12,8 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::controller::CcEffect;
 use crate::dispatch::{ConnCtx, Outcome, Role};
 use crate::liveness::granted_kato_ms;
+use crate::registry::QueueInfo;
 use ioutgt_core::backend::Backend;
-use ioutgt_core::registry::QueueInfo;
 use ioutgt_cpus::thread::{current_cpus, current_tid};
 
 /// NUL/space-trimmed string from a fixed NQN field.
@@ -257,7 +257,7 @@ fn property<B: Backend>(ctx: &Rc<ConnCtx<B>>, sqe: &Sqe, fct: u8) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use ioutgt_core::registry::Registry;
+    use crate::registry::Registry;
 
     use super::*;
     use crate::testutil::{connect_sqe, discovery_admin};

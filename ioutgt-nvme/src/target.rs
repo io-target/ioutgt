@@ -8,11 +8,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::event::CtrlEvent;
+use crate::registry::Registry;
+use crate::subsystem::{Namespace, PortConfig, Subsystem, TransportType};
 use ioutgt_backend::AnyBackend;
 use ioutgt_control::server::{CtlOps, build_backend};
-use ioutgt_core::CtrlEvent;
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::{Namespace, PortConfig, Subsystem, TransportType};
 use ioutgt_harness::Route;
 
 use crate::config::TargetConfig;
@@ -54,7 +54,7 @@ pub fn build_port(
             // Configured identity wins; otherwise derive from (NQN, nsid).
             let uuid = ns
                 .uuid
-                .unwrap_or_else(|| ioutgt_core::subsystem::namespace_uuid(&spec.nqn, ns.nsid));
+                .unwrap_or_else(|| crate::subsystem::namespace_uuid(&spec.nqn, ns.nsid));
             namespaces.insert(
                 ns.nsid,
                 Arc::new(Namespace {

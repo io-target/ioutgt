@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::registry::Registry;
+use crate::subsystem::{PortConfig, TransportType};
 use ioutgt_core::backend::{Backend, BackendError, LbaRange};
 use ioutgt_core::queue::QueueCore;
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::{PortConfig, TransportType};
 use zerocopy::FromZeros;
 
 use crate::dispatch::ConnCtx;

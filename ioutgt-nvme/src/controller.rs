@@ -1,6 +1,6 @@
 //! Controller register state: the CC/CSTS enable/shutdown machine
 //! for one fabrics controller. (The cross-thread controller registry
-//! lives in `ioutgt_core::registry`.)
+//! lives in `crate::registry`.)
 
 /// Fabrics register state for one controller, per the NVMe enable
 /// sequence: host writes CC.EN, controller raises CSTS.RDY; shutdown via

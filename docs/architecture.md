@@ -80,6 +80,8 @@ mid        ┌───────────────────┐  ┌�
            │ CRC32C + command  │  │ File (+ blkdev)   │
            │ exec: dispatch,   │  │                   │
            │ admin/IO, CC/CSTS │  │                   │
+           │ model: Subsys/Ns, │  │                   │
+           │ Registry          │  │                   │
            └───────────────────┘  └───────────────────┘
 shared     ┌───────────────────┐  ┌───────────────────┐
            │ ioutgt-queue      │  │ ioutgt-stream     │
@@ -93,8 +95,8 @@ leaves     ┌───────────────────┐  ┌�
            │ slotq engine,     │  │ io_uring reactor, │  │ spread_cpus:      │
            │ BufPool, permits, │  │ op futures,       │  │ NUMA / cluster /  │
            │ Backend trait,    │  │ mailbox,          │  │ SMT grouping      │
-           │ model: Subsys/Ns, │  │ QueueRuntime,     │  │                   │
-           │ Registry          │  │ sendbatch         │  │                   │
+           │ QueueCore<C>      │  │ QueueRuntime,     │  │                   │
+           │ (no protocol)     │  │ sendbatch         │  │                   │
            └───────────────────┘  └───────────────────┘  └───────────────────┘
 ```
 
@@ -102,20 +104,20 @@ leaves     ┌───────────────────┐  ┌�
 |-------|------|------------|
 | [`ioutgt-harness`](../crates/ioutgt-harness) | protocol-neutral `spawn()`, `TargetConfig<P>`, `Transport` trait + `Route`, queue-thread pool, control loop, `fork_per_port`, `ctl` client | core, control, cpus, uring |
 | [`ioutgt-control`](../crates/ioutgt-control) | protocol-neutral UDS JSON control server (`server`: `CtlOps`, `GET_STATS`) + `BackendConfig` | core, backend |
-| [`ioutgt-nvme`](../ioutgt-nvme) | the NVMe package: sans-IO codec + NVMe command execution; the NVMe side of the harness (`config`: `NvmeConfig` + nvmetcli loader `nvmet`; `target`: port model `NvmePort`, control ops, qid routing; `client`: `list`/`stat` renderers); the `tcp` and `rdma` (default feature) transport modules, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) | core, cpus, uring, queue, stream, backend, control, harness |
+| [`ioutgt-nvme`](../ioutgt-nvme) | the NVMe package: sans-IO codec + NVMe command execution; target model (`subsystem`, `registry`, `event`); the NVMe side of the harness (`config`: `NvmeConfig` + nvmetcli loader `nvmet`; `target`: port model `NvmePort`, control ops, qid routing; `client`: `list`/`stat` renderers); the `tcp` and `rdma` (default feature) transport modules, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) | core, cpus, uring, queue, stream, backend, control, harness |
 | [`ioutgt-backend`](../crates/ioutgt-backend) | storage backends (`AnyBackend`) | core, uring |
 | [`ioutgt-queue`](../crates/ioutgt-queue) | queue lifetime `Queue<C, W>`: install + pool-arena registration, one task per slot, drain-or-leak teardown | core, uring |
 | [`ioutgt-stream`](../crates/ioutgt-stream) | gather/ZC send `StreamSender`, buffered recv `StreamReader` | core, uring |
-| [`ioutgt-core`](../crates/ioutgt-core) | `slotq`, `BufPool`, `ConnPermit`, `Backend` trait, subsystem/namespace/registry model, limits | — |
+| [`ioutgt-core`](../crates/ioutgt-core) | `slotq`, `BufPool`, `ConnPermit`, `Backend` trait, limits | — |
 | [`ioutgt-uring`](../crates/ioutgt-uring) | reactor, op futures, mailbox, `sendbatch` | — |
 | [`ioutgt-cpus`](../crates/ioutgt-cpus) | locality-aware even CPU grouping | — |
 
-- `ioutgt-core` (protocol-neutral engine + target model) and
+- `ioutgt-core` (protocol-neutral engine) and
   `ioutgt-uring` (pure IO, no protocol) are opposite on purpose. The
-  structural model (subsystems, namespaces, registry) lives in core, but
-  only `ioutgt-nvme` names it: the harness reaches protocol state only
-  through its `Transport`'s associated types (`Config`, `Port`, `Event`),
-  and control only through `CtlOps`.
+  structural model (subsystems, namespaces, registry, `CtrlEvent`) lives
+  in `ioutgt-nvme` (`subsystem`, `registry`, `event`): the harness
+  reaches protocol state only through its `Transport`'s associated
+  types (`Config`, `Port`, `Event`), and control only through `CtlOps`.
 - `ioutgt-queue` and `ioutgt-stream` hold what the transports share and
   know no protocol either: `Queue<C, W>` is generic over the command and
   send-work types, and `StreamSender` is driven by transport closures.

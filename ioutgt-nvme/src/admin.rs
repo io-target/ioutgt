@@ -15,8 +15,8 @@ use tracing::{debug, warn};
 use zerocopy::IntoBytes;
 
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
+use crate::subsystem::TransportType;
 use ioutgt_core::backend::{Backend, Topology};
-use ioutgt_core::subsystem::TransportType;
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
 /// `NVMET_KAS` = 10, i.e. 1 second.)
@@ -212,7 +212,7 @@ fn build_id_ctrl<B: Backend>(
     // IOCCSZ and never sends in-capsule write data. TCP uses byte-aligned
     // in-capsule SGLs only.
     let mut sgls = SGLS_BYTE_ALIGNED;
-    if matches!(ctx.port.trtype, ioutgt_core::subsystem::TransportType::Rdma) {
+    if matches!(ctx.port.trtype, crate::subsystem::TransportType::Rdma) {
         sgls |= SGLS_KEYED | SGLS_SAOS;
     }
     id.sgls.set(sgls);
@@ -229,7 +229,7 @@ fn build_id_ctrl<B: Backend>(
         // advertises one page of in-capsule data (nvmet parity): small write
         // payloads then arrive inside the command capsule and skip the
         // per-write RDMA READ round trip; larger IO stays on keyed SGLs.
-        let inline = if matches!(ctx.port.trtype, ioutgt_core::subsystem::TransportType::Rdma) {
+        let inline = if matches!(ctx.port.trtype, crate::subsystem::TransportType::Rdma) {
             crate::RDMA_INLINE_DATA_SIZE
         } else {
             crate::INLINE_DATA_SIZE
@@ -471,10 +471,10 @@ fn build_discovery_log<B: Backend>(ctx: &Rc<ConnCtx<B>>) -> Vec<u8> {
 mod tests {
     use super::{build_id_ctrl, ns_limits};
     use crate::identify::{ctratt, nsfeat};
+    use crate::registry::Registry;
+    use crate::subsystem::TransportType;
     use crate::testutil::admin_ctx;
     use ioutgt_core::backend::Topology;
-    use ioutgt_core::registry::Registry;
-    use ioutgt_core::subsystem::TransportType;
 
     /// Every IO transport publishes its queues' traffic to the controller's
     /// liveness, so every NVM controller advertises TBKAS; a discovery

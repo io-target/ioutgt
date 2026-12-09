@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 /// Touched only on the control and timer paths (Connect, Get/Set
 /// Features, liveness ticks, teardown), never per command: each submit
 /// marks only its queue's thread-local activity flag
-/// ([`SlotArray::take_activity`](crate::slotq::SlotArray::take_activity)),
+/// ([`SlotArray::take_activity`](ioutgt_core::slotq::SlotArray::take_activity)),
 /// which the queue publishes here at most once per liveness tick. "Was
 /// there traffic since the last check" is all the keep-alive check asks.
 /// No data is published through these fields, so every access is

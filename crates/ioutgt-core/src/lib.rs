@@ -4,10 +4,8 @@
 //! ([`buf`]), the [`Backend`] trait that storage backends implement, and
 //! the generic per-connection context [`queue::QueueCore`].
 //!
-//! Alongside the engine sits the structural target model shared with
-//! the harness and control plane: subsystem/namespace tables
-//! ([`subsystem`]) and the controller registry ([`registry`]). Nothing
-//! here executes a protocol: NVMe command handling lives in
+//! Nothing here executes a protocol: NVMe command handling and the
+//! NVMe target model (subsystems, controller registry) live in
 //! `ioutgt-nvme`, which layers on top of this crate. A future NBD
 //! frontend would instantiate the same engine with its own command type
 //! (`QueueCore<NbdReq>`).
@@ -16,16 +14,12 @@
 
 pub mod backend;
 pub mod buf;
-pub mod event;
 pub mod permit;
 pub mod pool;
 pub mod queue;
-pub mod registry;
 pub mod slotq;
-pub mod subsystem;
 
 pub use backend::{Backend, BackendError, LbaRange, Topology};
-pub use event::CtrlEvent;
 
 /// Largest queue we accept.
 ///
