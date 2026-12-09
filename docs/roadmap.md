@@ -1,8 +1,9 @@
 # Roadmap
 
 Today ioutgt is an interop-verified NVMe/TCP and NVMe/RDMA target for
-stock Linux hosts. Current performance vs kernel nvmet is in the README
-tables. This file lists what comes next, by area. Status reflects
+stock Linux hosts. Current performance vs kernel nvmet is in the
+[`ioutgt-nvme/README.md`](../ioutgt-nvme/README.md#performance) tables.
+This file lists what comes next, by area. Status reflects
 commit `e12c64b`.
 
 ## 1. Performance
@@ -22,7 +23,8 @@ notes: [`perf-notes.md`](../ioutgt-nvme/docs/perf-notes.md)).
 
 ## 2. Benchmark vs kernel nvmet
 
-Done as real-wire A/B runs (README tables): `ioutgt-nvme/testing/run_fio_perf.sh`
+Done as real-wire A/B runs ([`ioutgt-nvme/README.md`](../ioutgt-nvme/README.md#performance)
+tables): `ioutgt-nvme/testing/run_fio_perf.sh`
 drives `ioutgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`. Still open from
 the original plan: CPU-per-IOP, p99 latency and flamegraphs for both
 targets, and the 128 KiB / 70/30 mix workloads (see
@@ -103,8 +105,120 @@ Open:
 
 | Item | Status |
 |------|--------|
-| CI (fmt, clippy, MSRV, workspace tests) | done: `.github/workflows/ci.yml` (a6754c0) |
+| CI (fmt, clippy, MSRV, `ioutgt` without rdma-core, workspace tests, `cargo publish --dry-run -p ioutgt`) | done: `.github/workflows/ci.yml` (a6754c0; five jobs since the per-package split) |
 | Prometheus text endpoint on the control socket (reuse the per-thread stats JSON) | open |
 | Graceful shutdown command (drain + SHST_COMPLETE on all controllers) | open |
 | Packaging: systemd unit; config reload via control socket | open |
 | libFuzzer targets from the seeded fuzz drivers; ASAN job; VM suite as a manual CI gate | open |
+
+## 6. Repository split (Phase 2)
+
+Phase 1 is done: the workspace is two self-contained packages, `ioutgt`
+(the library) and `ioutgt-nvme` (the NVMe target), each with its own
+`docs/`, `testing/`, `README.md`, `CLAUDE.md` and licence files, and
+`ioutgt` passes `cargo publish --dry-run`. Phase 2 cuts the repository
+in two.
+
+**Trigger:** the start of NBD work, the first frontend that is not
+NVMe; it then builds against the library repository alone.
+
+**Cut** (each in a fresh `git clone --no-local`, never in a working
+checkout):
+
+```sh
+git filter-repo --subdirectory-filter ioutgt        # -> io-target/ioutgt
+git filter-repo --subdirectory-filter ioutgt-nvme   # -> io-target/ioutgt-nvme
+```
+
+`io-target/ioutgt` becomes the library: the first result is pushed over
+it. A new `io-target/ioutgt-nvme` takes the second.
+
+**Dependency:** `ioutgt-nvme` depends on a git tag of the library,
+
+```toml
+ioutgt = { git = "https://github.com/io-target/ioutgt", tag = "v0.1.0", version = "0.1.0", default-features = false, features = ["control", "harness"] }
+```
+
+(the dev-dependency names the same source with `features =
+["test-helpers"]`), and a developer working on both overrides it
+locally, uncommitted, in `ioutgt-nvme/.cargo/config.toml`:
+
+```toml
+[patch."https://github.com/io-target/ioutgt"]
+ioutgt = { path = "../ioutgt" }
+```
+
+The patch must name a different checkout than the git source; cargo
+refuses a patch that points at the same one. A crates.io release can
+replace the tag later.
+
+**Rehearsal (2026-12-09)**, both cuts in scratch clones of
+`reorg-two-crates`:
+
+- Library: the cut manifest fails to parse ("failed to find a workspace
+  root"). After inlining the keys below,
+  `cargo test --no-default-features --features control,harness` passes
+  (176 tests, as in the workspace), `cargo publish --dry-run` passes,
+  and `cargo fmt --check` is clean without the root `rustfmt.toml`. Only
+  12 commits survive the filter: the package directory dates from
+  70d5411, and the history of the crates it merged (`crates/ioutgt-*`)
+  does not follow.
+- NVMe: the same parse failure, then the `path = "../ioutgt"`
+  dependencies. After inlining its keys and switching both `ioutgt`
+  dependencies to a git tag of the cut library (with the patch above
+  pointing at a second local checkout), `cargo build
+  --no-default-features` and `cargo test` pass (222 tests).
+
+`workspace = true` keys to inline at cut time (values from the root
+`Cargo.toml`):
+
+| Manifest | Section | Keys |
+|---|---|---|
+| `ioutgt/Cargo.toml` | `[package]` | `version`, `edition`, `rust-version`, `license`, `repository`, `authors`, `categories` |
+| `ioutgt/Cargo.toml` | `[dependencies]` | `io-uring`, `libc`, `slab`, `tokio` (`default-features = false` plus its own `features`), `serde` (`features = ["derive"]`), `serde_json`, `tracing`, `core_affinity`, `sideway` (`=0.4.3`), `rdma-mummy-sys` |
+| `ioutgt/Cargo.toml` | `[dev-dependencies]` | `tempfile` |
+| `ioutgt/Cargo.toml` | `[lints]` | `workspace = true` → copy `[workspace.lints.rust]` and `[workspace.lints.clippy]` as `[lints.rust]` / `[lints.clippy]` |
+| `ioutgt-nvme/Cargo.toml` | `[package]` | `version`, `publish` (`false`), `edition`, `rust-version`, `license`, `repository` (becomes the new repository's URL), `authors`, `keywords`, `categories` |
+| `ioutgt-nvme/Cargo.toml` | `[dependencies]` | `clap` (`features = ["derive"]`), `crc32c`, `libc`, `serde` (`features = ["derive"]`), `serde_json`, `tokio` (`default-features = false` plus its own `features`), `tracing`, `tracing-subscriber` (`features = ["env-filter"]`), `zerocopy` (`features = ["derive"]`), `sideway` (`=0.4.3`), `rdma-mummy-sys` |
+| `ioutgt-nvme/Cargo.toml` | `[dev-dependencies]` | `tempfile` |
+| `ioutgt-nvme/Cargo.toml` | `[lints]` | as for the library |
+
+Other things the cut leaves behind or breaks:
+
+- `[profile.release]` (thin LTO, `debug = true`, `codegen-units = 1`)
+  and `[profile.bench]` are in the root manifest: move them into
+  `ioutgt-nvme/Cargo.toml` (profiles in a dependency are ignored).
+- Root files neither cut keeps: `rustfmt.toml` and `.gitignore` (copy
+  into both; the `vmtest/data/` pattern becomes `/testing/vmtest/data/`),
+  `Cargo.lock` (commit one in `ioutgt-nvme`, which ships a binary), the
+  root `README.md` and `CLAUDE.md` (each package's own take over), this
+  roadmap (pick a home), and `.github/workflows/ci.yml` (split it: the
+  library takes fmt/clippy, MSRV, the rdma-free job, its tests and the
+  publish dry run; `ioutgt-nvme` takes fmt/clippy, MSRV, the TCP-only
+  build with its dependency-tree check, and its tests).
+- `ioutgt-nvme/testing/` scripts locate the workspace root two levels
+  above the testing dir; after the cut it is one level. Every root
+  derivation (paths under `ioutgt-nvme/testing/`):
+  - `TOP="$(cd "$TESTING/../.." && pwd)"` (→ `$TESTING/..`):
+    `run_interop.sh:8`, `run_affinity.sh:10`, `run_rdma_loopback.sh:10`,
+    `run_rdma_connect.sh:11`, `run_rdma_compare.sh:14`,
+    `run_spdk_connect.sh:11`, `run_vmtest.sh:35`,
+    `ioutgt_xfstests.sh:70`, `common/prepare_rdma_loopback.sh:15`;
+  - `_VMTEST_TOP` from `$_VMTEST_TESTING/../..`: `common/vmtest.sh:17`;
+    `REPO_TOP` from `$TESTING/../..`: `vmtest/ioutgt_rdma_connect.sh:17`;
+  - `$(dirname "$0")/../../..` (→ `../..`):
+    `common/prepare_rdma_compare.sh:6`, `common/prepare_rdma_connect.sh:7`,
+    `vmtest/local_fio_perf.sh:17`, `vmtest/ioutgt_rdma_compare.sh:23`;
+  - the guest-side checkout probes, `${BASH_SOURCE[0]}/../../..` plus a
+    check for `$top/ioutgt-nvme/testing/vmtest`:
+    `common/ioutgt_guest.sh:26-27`, `vmtest/ioutgt_affinity.sh:44-45`.
+
+  The `ioutgt-nvme/testing/` paths in the scripts (95 lines) become
+  `testing/`.
+- Relative doc links across packages break: 2 in the library
+  (`../../ioutgt-nvme/docs/architecture.md`, `../../docs/roadmap.md`)
+  and 13 in `ioutgt-nvme` (`../../ioutgt/docs/…`, `../ioutgt/`,
+  `../../docs/roadmap.md`). Point them at the other repository's URL.
+- The install line in the README (`cargo install --git
+  https://github.com/io-target/ioutgt ioutgt-nvme`) moves to the new
+  repository.
