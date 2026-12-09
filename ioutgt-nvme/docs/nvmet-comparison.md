@@ -11,8 +11,9 @@ what each side does, and why ioutgt differs. For *what is missing* and
   functions, not line numbers.
 - **ioutgt source:** `crates/` on `main` at `e12c64b` (2026-08-30).
 - **Performance:** head-to-head real-wire numbers against nvmet are the
-  README tables (method: `docs/benchmark-plan.md`); internal A/B numbers
-  are in `docs/perf-notes.md`.
+  [`README.md`](../README.md#performance) tables (method:
+  [`benchmark-plan.md`](benchmark-plan.md)); internal A/B numbers
+  are in [`perf-notes.md`](perf-notes.md).
 
 ---
 
@@ -59,13 +60,13 @@ stuck commands from slot-state counters.
 much work it does per wakeup; ioutgt caps how often it sleeps. Submission
 batching comes for free: SQEs pile up while tasks run, and one
 `io_uring_enter` flushes them all. The M9 change from one send op per
-response to one per batch is in `docs/perf-notes.md`.
+response to one per batch is in [`perf-notes.md`](perf-notes.md).
 
 **`--send-zc` side effects.** A payload slot is reused only after the
 kernel's notification CQE (roughly the host's ACK). Small batches stay on
 the copy path, because the per-send IOMMU map costs more than the copy.
 
-**RDMA in brief** (details: `docs/nvme-rdma.md`). Both targets use one
+**RDMA in brief** (details: [`nvme-rdma.md`](nvme-rdma.md)). Both targets use one
 keyed SGL per command (`msdbd = 1`), advertise one page of in-capsule
 data, and reply with `SEND_WITH_INV` when the host asks. nvmet-rdma
 offers SRQ (`use_srq`) and PI; ioutgt offers neither, but has an

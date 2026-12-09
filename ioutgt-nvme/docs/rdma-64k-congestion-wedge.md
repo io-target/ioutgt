@@ -67,7 +67,7 @@ It was not congestion, flow control, or a target bug.
 | CM accept advertised `initiator_depth=1`; concurrent write-data READs were NAKed | advertise the QP's `max_rd_atomic` | `6558c66` |
 
 The last two were real but independent of the wedge. Flow-control
-background: `docs/rdma-flow-control-nvmet-vs-spdk.md`.
+background: [`rdma-flow-control-nvmet-vs-spdk.md`](rdma-flow-control-nvmet-vs-spdk.md).
 
 ## 5. Verification (2026-07-01, fresh boot, fixes in place)
 

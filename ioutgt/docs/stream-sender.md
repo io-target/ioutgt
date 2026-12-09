@@ -5,33 +5,34 @@ a stream transport. It takes completed work from a queue, packs many
 items into one vectored send, and ships it. In zero-copy (ZC) mode it
 also holds back slot reuse until the kernel drops its page references.
 
-It knows nothing about NVMe. The transport gives it one closure that
-stages one work item. NVMe/TCP is the only user today. NBD is planned.
-The recv side is [`StreamReader`](stream-reader.md).
+It knows no protocol. The transport gives it one closure that stages
+one work item. `ioutgt-nvme`'s TCP transport is the only user today (its
+wiring is in that package's `docs/nvme-tcp.md`); NBD is planned. The
+recv side is [`StreamReader`](stream-reader.md).
 
 ---
 
 ## 1. Why a separate harness
 
-A simple send path does one `write` per PDU. On a busy 100G link that
-causes three problems:
+A simple send path does one `write` per message. On a busy 100G link
+that causes three problems:
 
 | Problem | What `StreamSender` does |
 |---|---|
-| One syscall (and reactor park) per small PDU | Gathers many PDUs into one `sendmsg` |
+| One syscall (and reactor park) per small message | Gathers many messages into one `sendmsg` |
 | One payload copy into the kernel | References slot payloads in place; optional `SENDMSG_ZC` |
 | Two send SQEs on one socket have no order guarantee | Exactly one send op in flight per connection; short sends resume on the same batch |
 
 The pieces that solve this (header arena, iovec gather, ZC with copy
 fallback, short-send resume, notification reaping, double buffering)
-are not NVMe-specific, so they live in their own crate.
+are not protocol-specific, so they live in their own module.
 
 ---
 
 ## 2. Layering
 
 ```text
-        ioutgt-nvme::tcp  transport: PDU encode + staging closure
+        transport         message encode + staging closure
               |
               v
         ioutgt::stream       StreamSender: batching, ordering, ZC policy
@@ -46,24 +47,24 @@ are not NVMe-specific, so they live in their own crate.
 
 Per connection, three kinds of task share one queue's slot engine and
 send list (owned by an `ioutgt::queue::Queue`; the recv and send paths
-reach them through `NvmeTcpQueue`) and never call each other:
+reach them through the transport's own type) and never call each other:
 
 ```text
-  recv loop --claim_tag/submit--+        +--push SendWork-- slot tasks
+  recv loop --claim_tag/submit--+        +--push W---------- slot tasks
                                 v        v
                   +-------------------------------+
                   | Queue core + send list        |
                   | (1 thread, no locks)          |
-                  |  SlotArray<Sqe>  slots + tags |
-                  |  SendList<SendWork>  FIFO     |
+                  |  SlotArray<C>  slots + tags   |
+                  |  SendList<W>   FIFO           |
                   +-------------------------------+
                                 |  work.next()
                                 v
                   send loop: StreamSender --> socket
 ```
 
-Slot tasks and the recv path (for R2T) push `SendWork`. The send loop
-pulls it. That is the only coupling.
+Slot tasks (and a recv path that must ask the host for data) push `W`.
+The send loop pulls it. That is the only coupling.
 
 ---
 
@@ -115,7 +116,7 @@ short-send cursor. No tags, no async.
 | `reset()` | Recycle for the next round |
 
 Because `push_raw` merges contiguous chunks, a batch of only headers
-(for example many R2Ts) becomes a single iovec.
+(for example many data solicitations) becomes a single iovec.
 
 ### 3.2 Send ops (`ioutgt/src/uring/ops.rs`)
 
@@ -164,8 +165,8 @@ protocol contract:
 
 | Variant | Meaning | Where the tag goes |
 |---|---|---|
-| `NoRelease` | No tag to free (NVMe R2T: slot stays `Receiving`) | nowhere |
-| `AtCqe(tag)` | Op references no slot memory (capsule only) | `tags_at_cqe` |
+| `NoRelease` | No tag to free (a data solicitation: the slot stays `Receiving`) | nowhere |
+| `AtCqe(tag)` | Op references no slot memory (header/status only) | `tags_at_cqe` |
 | `AtNotif(tag)` | Op references slot buffers in place | `tags_at_notif` |
 
 ### 3.5 `StreamSender` and `ZcStats`
@@ -228,10 +229,11 @@ Slot lifecycle; the sender acts only at the end:
 ```text
   Free --claim_tag--> Receiving --submit--> Ready --await_command-->
    ^                     |  |                            Executing
-   |                     |  '-- R2T: stays Receiving        |
+   |                     |  '-- solicit data: stays         |
+   |                     |      Receiving                   |
    |                     |                                  | begin_respond
    |                     '-- respond_receiving -------> Responding
-   |                         (e.g. data digest error)       |
+   |                         (e.g. payload digest error)    |
    '-------------------- release_tag (send path) -----------'
 ```
 
@@ -257,7 +259,7 @@ send task ends.
 ### 4.2 One turn of `send_batches()`
 
 ```text
-  +-> 1. first item  = carry, else next_work_reaping()   (4.3, 7.3)
+  +-> 1. first item  = carry, else next_work_reaping()   (7.3)
   |   2. idx         = acquire()  free batch; reap oldest if both busy
   |   3. carry       = stage_batch(first + every ready item)    (5)
   |   4. use_zc      = send_zc && avg_payload() >= zc_min_avg
@@ -301,20 +303,21 @@ pin + IOMMU map cost.
 | `fits()` uses the worst-case item size, before staging | Staging can never overrun the arena or the iovec cap |
 | `cap = Some(zc_min_avg)` only when `send_zc` is on | Only ZC batches pin pages; copy batches gather freely |
 | Cap at 1 MiB of payload | Bounds pinned pages per send, first-byte latency, and one connection's share of the memlock budget |
-| The first item always stages | A single PDU larger than the cap still makes progress |
+| The first item always stages | A single item larger than the cap still makes progress |
 
-One read response with data and digests, in the batch:
+One read response with a data header, payload, data digest and status
+message, in the batch:
 
 ```text
-  arena:  [ C2HData hdr | DDGST | resp capsule ]
-  iovecs:  1 -> C2HData hdr            (arena)
+  arena:  [ data hdr | digest | status ]
+  iovecs:  1 -> data hdr               (arena)
            2 -> slot payload seg 0     (in place, no copy)
            .. -> more payload segs     (if the lease is scattered)
-           3 -> DDGST                  (arena)
-           4 -> resp capsule           (arena)
+           3 -> digest                 (arena)
+           4 -> status                 (arena)
 ```
 
-DDGST and the capsule are next to each other in the arena, so
+The digest and the status are next to each other in the arena, so
 `push_raw` merges them into one iovec. Only headers and digests are
 written to the arena. Payload bytes do not move.
 
@@ -413,8 +416,8 @@ work arriving.**
 ## 8. Teardown
 
 Driven by `Queue::shutdown` (`ioutgt/src/queue/teardown.rs`),
-which `run_queue` in `ioutgt-nvme/src/tcp/connection.rs` calls
-with the socket and the permit:
+which the transport's `run_queue` calls with the socket and the
+permit:
 
 ```text
   recv loop ends (EOF / error / protocol term)
@@ -451,9 +454,9 @@ The abort is what bounds the notification drain. A notif fires only
 once the kernel frees the last skb holding the batch's pages, and data a
 host never acked (it stopped reading, or is unreachable) stays in the
 write queue after `shutdown(SHUT_RDWR)`; the drain would then outlast
-the teardown budget and leak the connection. Kernel nvmet gets the same
-abort from `sock_no_linger()` on release; `SO_LINGER` acts only on
-close, and the fd must stay open until the send task has finished.
+the teardown budget and leak the connection. An in-kernel target gets
+the same abort from `sock_no_linger()` on release; `SO_LINGER` acts only
+on close, and the fd must stay open until the send task has finished.
 
 `Drop for StreamSender` has a `debug_assert!` tripwire: `inflight`
 must be empty and no batch may hold notifs. A trip means some path
@@ -472,67 +475,13 @@ shipped ZC ops without draining, which is a use-after-free risk.
 3. **One send op in flight per connection.** Double buffering overlaps
    waits, not sends. (The queue thread's single `io_uring_enter` still
    submits this send together with other connections' SQEs; see
-   `nvme-tcp.md`.)
+   [`architecture.md`](architecture.md) §4.)
 4. **ZC gating.** A tag whose payload is in a batch's iovecs is freed
    only after all of that batch's notifs are reaped.
 5. **Drain on every exit.** `run()` drains before returning; the
    `Drop` tripwire checks it.
 6. **No deadlock.** Tag release never waits for new work.
 
----
-
-## 10. NVMe/TCP wiring (`ioutgt-nvme/src/tcp/send.rs`)
-
-| Constant | Value | Covers |
-|---|---|---|
-| `ARENA_PER_ITEM` | 64 | C2HData header 24 + HDGST 4, DDGST 4, capsule 24 + HDGST 4 |
-| `IOVS_PER_ITEM` | `MAX_SEGS + 3` = 35 | Header, up to `MAX_SEGS` (32) payload segments, DDGST, capsule |
-
-Setup:
-
-1. At queue install (`Queue::install`, called by `run_queue` with
-   `send_arena_bytes = 2 * sqsize * ARENA_PER_ITEM`), the data pool is
-   registered as one fixed buffer. If that works, the pool reserves
-   that many bytes as the send arena.
-2. `send_loop` reads `pool.send_arena()`, asserts it is big enough, and
-   pairs it with `pool.buf_index()`. If the pool is not registered,
-   `pool_arena` is `None`.
-3. `zc_min_avg` = env `IOUTGT_ZC_MIN_BYTES`, else
-   `DEFAULT_ZC_MIN_BYTES`. `send_zc` comes from the `--send-zc` flag.
-
-```rust
-let mut sender = unsafe {
-    StreamSender::new(queue.sqsize, ARENA_PER_ITEM, IOVS_PER_ITEM,
-                      pool_arena, zc_min_avg)
-};
-sender.run(fd, send_zc, &queue.slots, &queue.send,
-    |gather, work: &SendWork| {
-        stage_send_work(gather, queue, work, hdr_digest, data_digest);
-        release_class(work)
-    }).await
-```
-
-`SendWork` (in `queue.rs`):
-
-| Variant | Pushed by | Staged as | `release_class` |
-|---|---|---|---|
-| `Response(c)`, `c.data_len > 0` | slot task (`Queue::start`'s exec) | C2HData header, payload segs in place, DDGST, capsule (unless elided) | `AtNotif(c.tag)` |
-| `Response(c)`, `c.data_len == 0` | slot task, `complete_receiving()` | Capsule only | `AtCqe(c.tag)` |
-| `R2t { tag, cid, offset, length }` | `solicit()` (recv path) | R2T PDU | `NoRelease` |
-
-`Completion` is `{ tag, cqe: Cqe, data_len }`. R2Ts go through the
-same list as responses so their wire order is kept.
-
-`stage_send_work` details:
-
-- Encodes with the sans-IO `ioutgt-nvme::pdu` encoders into
-  `arena_tail()`, then `push_arena()`.
-- Payload: one `push_raw` per slot data segment, then
-  `note_payload(data_len)`.
-- DDGST: CRC32C over the slot segments, written to the arena.
-- SUCCESS elision: when the host disabled SQ flow control
-  (`sqhd_disabled`), data is present, and status is 0, the C2HData
-  header sets the SUCCESS flag and no capsule is sent.
-
-That is all the NVMe knowledge in the send path. A new transport
-supplies its own closure and sizes.
+A transport supplies its own staging closure and worst-case per-item
+sizes (`arena_per_item`, `iovs_per_item`); that is all the protocol
+knowledge in the send path.

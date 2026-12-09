@@ -12,7 +12,7 @@ does not repeat that.
   T = `ioutgt-nvme/src/tcp`, R = `ioutgt-nvme/src/rdma`,
   K = `drivers/nvme/target`.
 - **Effort:** S = days, M = one to two weeks, L = a month or more.
-- Planned work lives in [`roadmap.md`](roadmap.md).
+- Planned work lives in [`roadmap.md`](../../docs/roadmap.md).
 
 ---
 

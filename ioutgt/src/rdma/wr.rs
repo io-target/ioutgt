@@ -17,9 +17,9 @@ use sideway::ibverbs::queue_pair::{
 /// [`WrId::decode`], so the completion dispatch match stays exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrKind {
-    /// Command-capsule RECV (low bits = recv-buffer index).
+    /// Request-message RECV (low bits = recv-buffer index).
     Recv,
-    /// Response-capsule SEND (low bits = slot tag).
+    /// Response-message SEND (low bits = slot tag).
     Send,
     /// Read-data RDMA WRITE, target → host (low bits = slot tag).
     Write,
@@ -99,10 +99,10 @@ impl WrId {
 /// Fill `sges` with the slot data's pool-lease segments covering its first
 /// `len` bytes, tagged with `lkey`; returns the run count. A pool lease spans
 /// at most [`MAX_SEGS`] runs, so the fixed array always suffices. The callers
-/// emit one single-SGE work request per run (see `Verbs::post_reads` for why —
+/// emit one single-SGE work request per run (see [`post_sge_runs`] for why —
 /// rdma-core's rxe provider corrupts multi-SGE WR lengths), so the array is
 /// only a scratch enumeration of the lease's contiguous runs.
-// A run never exceeds the lease length <= MDTS (128 KiB) < u32::MAX.
+// A run never exceeds the lease length <= MAX_TRANSFER_BYTES (128 KiB) < u32::MAX.
 #[allow(clippy::cast_possible_truncation)]
 #[inline]
 pub fn fill_sges(

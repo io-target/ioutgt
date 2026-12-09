@@ -47,7 +47,9 @@ struct ConnSlot {
 /// connection per [`accept`](Self::accept), pumping (acking) the lifecycle events
 /// of already-accepted connections in between. This is the connection-source seam
 /// (the harness `Transport::bind`/`accept`); it owns the CM channel and holds
-/// accepted cm_ids alive (best-effort teardown — see `docs/nvme-rdma.md`).
+/// accepted cm_ids alive (best-effort teardown: an entry is pruned only on a
+/// graceful `Disconnected`; an abrupt host loss leaves it until the listener
+/// drops).
 /// `A` admits or rejects each connect request.
 pub struct RdmaListener<A: CmAdmit> {
     ch: CmChannel,
@@ -134,8 +136,9 @@ impl<A: CmAdmit> RdmaListener<A> {
                 // The host tore the connection down: drop our keep-alive cm_id
                 // clone so it isn't retained for the process lifetime (bounds
                 // `conns` across reconnect churn — a reconnect-soak leak fix). The
-                // queue's own clone (in its RdmaConn) drops when its reap loop ends
-                // on the flushed completions, so the cm_id is destroyed then.
+                // queue's own clone (in the transport's connection) drops when its
+                // reap loop ends on the flushed completions, so the cm_id is
+                // destroyed then.
                 EventType::Disconnected => {
                     // Match by raw pointer (never dereferenced): only a cm_id we
                     // still hold alive can compare equal. Send the DREP, fire the

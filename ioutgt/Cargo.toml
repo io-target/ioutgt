@@ -41,7 +41,7 @@ core_affinity = { workspace = true, optional = true }
 # (no vendored build, no libnl-devel) and expose the completion-channel fd we
 # register in io_uring. (ibverbs-sys vendors rdma-core via cmake/libnl;
 # rdma-sys pins a bindgen too old for modern rdma-core headers — both unusable
-# here, see docs/nvme-rdma.md.)
+# here, see docs/architecture.md §6.)
 sideway = { workspace = true, optional = true }
 # Raw FFI for the CQ-event calls sideway does not wrap (req_notify/get/ack).
 rdma-mummy-sys = { workspace = true, optional = true }

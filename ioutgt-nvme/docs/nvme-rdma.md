@@ -13,10 +13,11 @@ posting helpers), `stats` (WR counters and batch histograms), and the
 `admit` (`NvmeAdmit`, the `CmAdmit` rule over it), `sgl`, `flow`,
 `target` (the queue) and `transport` (the harness plug-in).
 
-This doc covers only the RDMA layer. Shared parts:
-[`architecture.md`](architecture.md) §2, §4, §5.1 (threads, reactor,
-slots, transport contract), §5.1.2 (how RDMA plugs in), §6–§7 (NVMe
-model and backends, same as TCP);
+This doc covers only the RDMA layer. Shared parts: the library spec
+[`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md) §2,
+§4, §5, §7 (threads, reactor, slots, transport contract, backends);
+this package's [`architecture.md`](architecture.md) §4.1 (how RDMA plugs
+in) and §5 (NVMe model, same as TCP);
 [`rdma-flow-control-nvmet-vs-spdk.md`](rdma-flow-control-nvmet-vs-spdk.md);
 [`usage.md`](usage.md) (flags). Wire behavior mirrors kernel nvmet-rdma
 (`drivers/nvme/target/rdma.c`). Errors become NVMe status CQEs or CM
@@ -57,29 +58,15 @@ descriptor type → `SGL_INVALID_TYPE|DNR`; zero length or past 4 KiB →
 
 ## Bindings: sideway (verbs) + rdma-mummy-sys (CM)
 
-**Why not `ibverbs-sys` / `rdma-sys`?** Neither builds on the dev
-boxes: `ibverbs-sys` vendors rdma-core via cmake and needs libnl dev
-packages; `rdma-sys` pins a bindgen too old for current headers.
-
-**[`sideway`](https://github.com/RDMA-Rust/sideway)** (pinned `=0.4.3`)
-links the system rdma-core via pkg-config with a current bindgen. It
-covers verbs: device, PD, MR, CQ + completion channel, RC QP.
-
-sideway's CM API cannot read CONNECT_REQUEST private data
-(`nvme_rdma_cm_req`, which carries the qid), reply with private data, or
-`reject`. So `ioutgt::rdma::cm` calls librdmacm through
-**`rdma-mummy-sys`**, sideway's own FFI layer (the types unify). It also
-supplies the CQ-event calls sideway does not wrap (req_notify /
-get_cq_event / ack). `cm` copies sideway's names, so it can move back
-once sideway gains `Event::private_data()`,
-`ConnectionParameter::setup_private_data`, `Identifier::reject`,
-`setup_send_with_inv`, and access to an existing `DeviceContext`.
-
-| Raw seam | Where |
-|----------|-------|
-| cm_id `ibv_context` → sideway `DeviceContext` (layout-asserted transmute; reason for the exact pin) | `Identifier::get_device_context()` |
-| CM QP attributes: `rdma_init_qp_attr`, applied with raw `ibv_modify_qp` | `get_qp_attr` |
-| `SEND_WITH_INV` when the host SGL asks for remote invalidation | `ioutgt::rdma::wr::wr_send_with_inv` |
+The verbs/CM bindings and their raw seams are the library's: why
+`sideway` (pinned `=0.4.3`) for verbs and `rdma-mummy-sys` for
+librdmacm and the CQ-event calls, instead of `ibverbs-sys` / `rdma-sys`,
+is in [`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md)
+§6. The NVMe use of the private-data seam: sideway's CM API cannot read
+the CONNECT_REQUEST private data (`nvme_rdma_cm_req`, which carries the
+qid), reply with private data, or reject, so `ioutgt::rdma::cm` does it
+through librdmacm. `SEND_WITH_INV` (`ioutgt::rdma::wr::wr_send_with_inv`)
+is posted when the host SGL asks for remote invalidation.
 
 ## Threading: CM thread → control thread → queue thread
 
@@ -328,7 +315,8 @@ its core; keep benchmark clients off it.
 Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 `--recv-buf-mb`; plus `--poll`. Default socket
 `$XDG_RUNTIME_DIR/ioutgt-rdma.sock` (else `/tmp/ioutgt-rdma.sock`).
-`ctl` / `list` / `stat` are shared (`ioutgt::harness::client`). See
+`ctl` / `list` / `stat` are shared (the `client` module, on
+`ioutgt::harness::ctl_request`). See
 [`usage.md`](usage.md).
 
 ## Known divergences

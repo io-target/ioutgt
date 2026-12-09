@@ -214,7 +214,7 @@ reports IOPS, bandwidth, and p50/p99/p999 latency. Other flags:
 randread|randwrite`, `--sqsize` (0 = qd; must be ≤ the target's
 `--io-queue-size`). Writes ≤ 16 KiB go in-capsule, larger ones use one
 R2T. It always connects to `nqn.2026-06.io.ioutgt:test`. Use it for
-loopback A/B work; `docs/perf-notes.md` explains why fio through the
+loopback A/B work; [`perf-notes.md`](perf-notes.md) explains why fio through the
 test VM is not a useful target benchmark.
 
 ## Test harnesses

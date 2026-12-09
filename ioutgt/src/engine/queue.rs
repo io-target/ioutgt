@@ -37,23 +37,25 @@ pub struct QueueStats {
     /// Protocol-assigned queue id (immutable; reporting identity together
     /// with `owner`).
     pub qid: u16,
-    /// Protocol-assigned owner id (NVMe: cntlid); 0 until set.
+    /// Protocol-assigned owner id (e.g. the controller or session the
+    /// queue belongs to); 0 until set.
     pub owner: Cell<u32>,
-    /// NVM Read commands dispatched.
+    /// Read commands dispatched.
     pub read_cmds: Cell<u64>,
-    /// NVM Write commands dispatched.
+    /// Write commands dispatched.
     pub write_cmds: Cell<u64>,
-    /// NVM Flush commands dispatched.
+    /// Flush commands dispatched.
     pub flush_cmds: Cell<u64>,
-    /// Admin, fabrics, and non-Read/Write/Flush IO commands.
+    /// Every other command the protocol dispatches (control-path and
+    /// non-read/write/flush IO commands).
     pub other_cmds: Cell<u64>,
     /// Payload bytes of successful backend reads.
     pub read_bytes: Cell<u64>,
     /// Payload bytes of successful backend writes.
     pub write_bytes: Cell<u64>,
     /// IO-path commands completed with non-success status (validation
-    /// and backend failures). Admin/fabrics failures are not counted,
-    /// and a pre-dispatch rejection (unknown namespace, bad opcode)
+    /// and backend failures). Control-path failures are not counted,
+    /// and a pre-dispatch rejection (e.g. an unknown target or opcode)
     /// bumps this without a cmd-class counter — so the class counters
     /// do not necessarily sum to commands received.
     pub errors: Cell<u64>,

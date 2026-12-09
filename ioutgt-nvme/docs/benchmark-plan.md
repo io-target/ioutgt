@@ -1,8 +1,9 @@
 # Benchmark plan
 
 How ioutgt is compared with kernel nvmet. The real-wire A/B part runs
-today; its results are the README performance tables. Internal A/B
-numbers live in [`perf-notes.md`](perf-notes.md).
+today; its results are the [`README.md`](../README.md#performance)
+performance tables. Internal A/B numbers live in
+[`perf-notes.md`](perf-notes.md).
 
 ## What runs today
 

@@ -4,7 +4,7 @@ This note explains the kernel networking knobs that decide which CPU
 handles an NVMe/TCP target's packets, and how the repo's tuning helpers
 use them. The helpers live in `ioutgt-nvme/testing/common/nic.sh` and run from the
 two-NIC drivers (`ioutgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`).
-Measurements are in `docs/perf-notes.md`.
+Measurements are in [`perf-notes.md`](perf-notes.md).
 
 ## The goal
 

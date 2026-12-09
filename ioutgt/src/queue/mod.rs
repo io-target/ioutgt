@@ -6,7 +6,7 @@
 //! `await_tag`, `submit`, `respond_receiving`), the send path with its
 //! tag release, and closing its protocol context. This module owns what
 //! sits between them, pieces 2 (install), 4 (slot task) and 6 (teardown)
-//! of the transport contract in `docs/architecture.md` §5.1. It does no
+//! of the transport contract in `docs/architecture.md` §5. It does no
 //! logging: results come back as data and the transport logs them.
 //!
 //! A [`Queue<C, W>`] is generic over the per-slot command `C` (the SQE for

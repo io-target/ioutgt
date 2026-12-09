@@ -1,10 +1,12 @@
 # NVMe/TCP transport (`ioutgt-nvme::tcp`)
 
-This doc covers only the TCP layer. Shared parts:
-[`architecture.md`](architecture.md) §2, §4, §5.1 (threads, reactor,
-slots, transport contract), [`stream-sender.md`](stream-sender.md)
-(gather send), [`stream-reader.md`](stream-reader.md) (recv byte
-source), [`usage.md`](usage.md) (flags). The protocol mirrors kernel
+This doc covers only the TCP layer. Shared parts: the library spec
+[`ioutgt/docs/architecture.md`](../../ioutgt/docs/architecture.md) §2,
+§4, §5 (threads, reactor, slots, transport contract), this package's
+[`architecture.md`](architecture.md) §4 (how the NVMe transports fill
+in the contract), [`stream-sender.md`](../../ioutgt/docs/stream-sender.md)
+(gather send), [`stream-reader.md`](../../ioutgt/docs/stream-reader.md)
+(recv byte source), [`usage.md`](usage.md) (flags). The protocol mirrors kernel
 nvmet (`drivers/nvme/target/tcp.c`); see
 [`nvmet-comparison.md`](nvmet-comparison.md). After the handshake,
 errors become C2HTermReq or NVMe status codes, never panics or silent
@@ -116,6 +118,49 @@ Rules:
 - **One R2T per command** (as nvmet). The host may split the data into
   several H2CData PDUs. TTAG = slot index, so there is no lookup map.
 
+### Recv wiring (`recv.rs`)
+
+How this transport drives `ioutgt::stream::StreamReader`
+([`stream-reader.md`](../../ioutgt/docs/stream-reader.md)).
+
+`drive_recv` builds one reader per connection:
+
+```text
+  recv_buf_bytes > 0 (never on qid 0)
+     && BufRing::for_connection(..) is Some  -> new_ring(fd, ring)
+  else                                       -> new(fd, 64 KiB)
+```
+
+64 KiB matches the kernel's maximum GRO/loopback burst, so one recv
+takes a whole coalesced burst (about 15 x 4 KiB write capsules).
+
+```text
+  loop:
+    (window, bid) = reader.fill_with_bid().await?
+    if window empty: return Ok          (orderly EOF)
+    step RecvPhase over the whole window:
+        Header -> feed_header (PduDecoder, handle_pdu)
+        Data   -> DataPhase::advance  (copy unless retained; CRC if ddgst)
+        Ddgst  -> DdgstPhase::advance (verify 4 bytes)
+    reader.consume(window.len())
+    if phase is Data, kind is H2C, classic mode,
+       and data.remaining >= H2C_DIRECT_MIN (16 KiB):
+        phase = recv_tail_direct(..).await?
+```
+
+`recv_tail_direct`:
+
+1. Split the slot range `[dest, dest + remaining)` into sub-segments
+   (`fill_subsegs`, at most `MAX_SEGS`). End the `RefCell` borrow
+   before any await.
+2. Build one iovec per sub-segment; call `read_direct_vectored`.
+3. Short total -> `RecvEnd::Closed` (orderly close mid-payload).
+4. If the data digest is on, fold each sub-segment into the CRC in
+   order, then go to the `Ddgst` phase. Else finish the payload and go
+   to `Header`.
+
+With the data digest off, no CRC work happens on any path.
+
 ## Send: drain everything, ship one op
 
 The send task runs `StreamSender`. Each turn: wait for one work item,
@@ -160,6 +205,64 @@ skb and never says when they are free. That is fine for nvmet's fresh
 kernel pages, but a userspace target must reuse its slots. That needs
 a transmit-done signal: the `SENDMSG_ZC` notification. (io_uring also
 strips `MSG_SPLICE_PAGES` from user `msg_flags`.)
+
+### Send wiring (`send.rs`)
+
+How this transport drives `ioutgt::stream::StreamSender`
+([`stream-sender.md`](../../ioutgt/docs/stream-sender.md)):
+
+| Constant | Value | Covers |
+|---|---|---|
+| `ARENA_PER_ITEM` | 64 | C2HData header 24 + HDGST 4, DDGST 4, capsule 24 + HDGST 4 |
+| `IOVS_PER_ITEM` | `MAX_SEGS + 3` = 35 | Header, up to `MAX_SEGS` (32) payload segments, DDGST, capsule |
+
+Setup:
+
+1. At queue install (`Queue::install`, called by `run_queue` with
+   `send_arena_bytes = 2 * sqsize * ARENA_PER_ITEM`), the data pool is
+   registered as one fixed buffer. If that works, the pool reserves
+   that many bytes as the send arena.
+2. `send_loop` reads `pool.send_arena()`, asserts it is big enough, and
+   pairs it with `pool.buf_index()`. If the pool is not registered,
+   `pool_arena` is `None`.
+3. `zc_min_avg` = env `IOUTGT_ZC_MIN_BYTES`, else
+   `DEFAULT_ZC_MIN_BYTES`. `send_zc` comes from the `--send-zc` flag.
+
+```rust
+let mut sender = unsafe {
+    StreamSender::new(queue.sqsize, ARENA_PER_ITEM, IOVS_PER_ITEM,
+                      pool_arena, zc_min_avg)
+};
+sender.run(fd, send_zc, &queue.slots, &queue.send,
+    |gather, work: &SendWork| {
+        stage_send_work(gather, queue, work, hdr_digest, data_digest);
+        release_class(work)
+    }).await
+```
+
+`SendWork` (in `queue.rs`):
+
+| Variant | Pushed by | Staged as | `release_class` |
+|---|---|---|---|
+| `Response(c)`, `c.data_len > 0` | slot task (`Queue::start`'s exec) | C2HData header, payload segs in place, DDGST, capsule (unless elided) | `AtNotif(c.tag)` |
+| `Response(c)`, `c.data_len == 0` | slot task, `complete_receiving()` | Capsule only | `AtCqe(c.tag)` |
+| `R2t { tag, cid, offset, length }` | `solicit()` (recv path) | R2T PDU | `NoRelease` |
+
+`Completion` is `{ tag, cqe: Cqe, data_len }`. R2Ts go through the
+same list as responses so their wire order is kept.
+
+`stage_send_work` details:
+
+- Encodes with the sans-IO `ioutgt-nvme::pdu` encoders into
+  `arena_tail()`, then `push_arena()`.
+- Payload: one `push_raw` per slot data segment, then
+  `note_payload(data_len)`.
+- DDGST: CRC32C over the slot segments, written to the arena.
+- SUCCESS elision: when the host disabled SQ flow control
+  (`sqhd_disabled`), data is present, and status is 0, the C2HData
+  header sets the SUCCESS flag and no capsule is sent.
+
+That is all the NVMe knowledge in the send path.
 
 ## Copy budget
 
@@ -213,6 +316,20 @@ classic mode, never both.
 - **Cost:** pinned memory = connections × `recv_buf_mb`. No direct-tail
   recv in ring mode. File backends then use O_DIRECT only if `statx`
   DIO alignment allows it (ring memory is 4-byte aligned).
+
+### Retaining a write payload (`try_retain_payload`)
+
+In ring mode the transport tries to keep a write payload where the
+kernel put it (`try_retain_payload` in `recv.rs`):
+
+| Condition | Result |
+|---|---|
+| In-capsule data, or one H2CData PDU with `offset == 0` and `length ==` the full transfer, AND the whole payload fits in the current sub-buffer from the payload start | `ring.borrow(bid)`; the slot gets `SlotData::ring(..)` pointing into the ring. `DataPhase.retained = true`: no copy, only CRC |
+| Otherwise | Normal path: copy from the window into the slot's leased buffer |
+
+The borrow is released when the slot's data drops at `release_tag`
+(through the `RingProvider` handle, so `ioutgt::engine` does not depend
+on `ioutgt::uring`).
 
 ## Keep-alive and teardown
 

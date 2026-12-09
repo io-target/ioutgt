@@ -4,7 +4,7 @@ Read from source: Linux `drivers/nvme/target/rdma.c` (tree
 `v7.4-rc2-717`) and SPDK `lib/nvmf/rdma.c` (tree `v23.05-pre-636`).
 Line numbers are for those trees. ioutgt: `ioutgt-nvme/src/rdma/flow.rs`
 (`CommandFlow`, the decisions) and `target.rs` (the verbs shell).
-See also `docs/rdma-64k-congestion-wedge.md`.
+See also [`rdma-64k-congestion-wedge.md`](rdma-64k-congestion-wedge.md).
 
 ## Summary
 
@@ -109,4 +109,4 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
 An older version of this note proposed a send credit sized **below** the
 queue depth, to avoid congestion. That is not needed: the "64k
 congestion wedge" was not congestion (see
-`docs/rdma-64k-congestion-wedge.md` §2 and §4).
+[`rdma-64k-congestion-wedge.md`](rdma-64k-congestion-wedge.md) §2 and §4).

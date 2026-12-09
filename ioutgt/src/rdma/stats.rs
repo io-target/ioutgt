@@ -1,14 +1,14 @@
 //! Per-queue RDMA work-request statistics: the WR-class counters (READ,
-//! WRITE, SEND, RECV) and batch-size histograms `RdmaQueue` bumps on its hot
-//! path, exposed to GET_STATS via [`TransportStats`].
+//! WRITE, SEND, RECV) and batch-size histograms a transport's RDMA queue
+//! bumps on its hot path, exposed to GET_STATS via [`TransportStats`].
 
 use std::cell::Cell;
 
 use crate::engine::queue::TransportStats;
 
 /// Per-queue RDMA work-request counters, one class each for READ (host
-/// write-data pulls), WRITE (read-data pushes), SEND (CQE capsules), and RECV
-/// (command capsules). `posted`/`done` are cumulative (reset by GET_STATS
+/// write-data pulls), WRITE (read-data pushes), SEND (response messages), and
+/// RECV (request messages). `posted`/`done` are cumulative (reset by GET_STATS
 /// `clear`); `inflight` is a live gauge (posted−done), never reset, so it stays
 /// accurate across a clear. Reported under `"wr"` in GET_STATS via
 /// [`TransportStats`]. All access is on the owning queue thread (`Cell`).
@@ -107,9 +107,9 @@ pub struct RdmaWrStats {
     pub read: WrClass,
     /// Read-data pushes (RDMA WRITE).
     pub write: WrClass,
-    /// Response capsules (SEND).
+    /// Response messages (SEND).
     pub send: WrClass,
-    /// Command capsules (RECV).
+    /// Request messages (RECV).
     pub recv: WrClass,
     /// Non-empty CQ polls (completion batches). `*_done / poll_batches` is the
     /// average number of each WR class reaped per batch.
@@ -118,15 +118,16 @@ pub struct RdmaWrStats {
     /// `(read+write+send)_posted / sq_doorbells` is the submission batch size —
     /// 1.0 with one WR per post, higher once WRs are chained per doorbell.
     pub(in crate::rdma) sq_doorbells: Cell<u64>,
-    /// WRs chained per read-batch doorbell (`Verbs::post_reads`).
+    /// WRs chained per read-batch doorbell (the transport's batch of
+    /// write-data RDMA READs).
     pub read_db: BatchHist,
-    /// WRs chained per response-batch doorbell (`post_responses_batch`;
-    /// a response is 1 SEND, or WRITE+SEND when it carries read data).
+    /// WRs chained per response-batch doorbell (a response is 1 SEND, or
+    /// WRITE+SEND when it carries read data).
     pub resp_db: BatchHist,
     /// RECV WRs per repost doorbell (the recv queue's doorbell, not counted in
-    /// `sq_doorbells`). Always singletons BY DESIGN — see the RNR note in
-    /// `RdmaQueue::process_cqes`' RECV repost; this column is the canary that
-    /// keeps it that way.
+    /// `sq_doorbells`). Singletons by design when the transport reposts each
+    /// RECV as its completion is reaped (batching reposts risks RNR); this
+    /// column is the canary that keeps it that way.
     pub recv_db: BatchHist,
     /// CQEs reaped per non-empty CQ poll.
     pub poll: BatchHist,

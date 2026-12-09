@@ -188,7 +188,7 @@ The ioutgt io-thread is at ~90% of a core; it is the limit.
 
 ioutgt cannot use `MSG_SPLICE_PAGES`: its payload buffers are reused
 preallocated slots, which need a TX-completion signal that splice does
-not give (see `docs/nvme-tcp.md`).
+not give (see [`nvme-tcp.md`](nvme-tcp.md)).
 
 On a real NIC the gap disappears (the reporter's real-NIC A/B showed
 none): DMA completion frees the frag in µs, so it is reused, and both
@@ -301,8 +301,8 @@ but not the per-send IOMMU map.
   static identity DMA maps and should remove the per-send map cost for
   small-IO ZC. The cost is a system (IOMMU) effect, not an ioutgt bug.
 
-Details of the current send path: `docs/nvme-tcp.md`,
-`docs/stream-sender.md`.
+Details of the current send path: [`nvme-tcp.md`](nvme-tcp.md),
+[`stream-sender.md`](../../ioutgt/docs/stream-sender.md).
 
 ## Old next-steps list (06-11), status
 

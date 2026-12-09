@@ -23,7 +23,8 @@ crc32c = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Safe ibverbs + RDMA-CM bindings linking the system rdma-core (see
-# ioutgt/src/rdma + docs/nvme-rdma.md for why not ibverbs-sys/rdma-sys).
+# ioutgt/src/rdma + ioutgt/docs/architecture.md §6 for why not
+# ibverbs-sys/rdma-sys).
 # Pinned exactly: rdma/cm.rs bridges a raw `ibv_context` into sideway's
 # `DeviceContext` with a layout-asserted transmute (single-field struct in
 # 0.4.3) — revisit `Identifier::get_device_context` on any upgrade.

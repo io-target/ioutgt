@@ -7,15 +7,15 @@ commit `e12c64b`.
 
 ## 1. Performance
 
-Measure each step on its own (method: [`benchmark-plan.md`](benchmark-plan.md),
-notes: [`perf-notes.md`](perf-notes.md)).
+Measure each step on its own (method: [`benchmark-plan.md`](../ioutgt-nvme/docs/benchmark-plan.md),
+notes: [`perf-notes.md`](../ioutgt-nvme/docs/perf-notes.md)).
 
 | Item | Status |
 |------|--------|
 | Direct-to-slot H2C recv (`MSG_WAITALL` into the slot, ≥ 16 KiB) | done 2026-06-11: −44% target cycles/IOP on 128 KiB writes |
 | Provided-buffer recv ring + multishot recv (`--recv-buf-mb`) | done 2026-06-27 (5e4b22f, f71a665), opt-in. Exclusive with direct-to-slot recv on one connection |
 | Fixed buffers: pool arena registered, `READV_FIXED`/`WRITEV_FIXED` disk IO, fixed files | done 2026-06-26/27 (3c74d30, df3acb1, b4e8dd6, 3a5f1f0); RDMA arena 3639fa9 |
-| `SENDMSG_ZC` with notification-gated reuse (`--send-zc`) | done, opt-in. Real-NIC A/B in `perf-notes.md` (less DRAM per byte); stays default-off because loopback always copies and small IO pays for page pinning |
+| `SENDMSG_ZC` with notification-gated reuse (`--send-zc`) | done, opt-in. Real-NIC A/B in `ioutgt-nvme/docs/perf-notes.md` (less DRAM per byte); stays default-off because loopback always copies and small IO pays for page pinning |
 | Per-queue / per-thread stats in `GET_STATS` | done 2026-06-12 |
 | `RECV_ZC` (zcrx) | open: needs NIC header-data split + flow steering |
 | Recv/send budget tuning; second IOPOLL ring per thread for disk ops; `OpEntry` slab/waker micro-costs | open |
@@ -26,11 +26,12 @@ Done as real-wire A/B runs (README tables): `ioutgt-nvme/testing/run_fio_perf.sh
 drives `ioutgt-nvme/testing/two_nic/realwire_{tcp,rdma,spdk}.sh`. Still open from
 the original plan: CPU-per-IOP, p99 latency and flamegraphs for both
 targets, and the 128 KiB / 70/30 mix workloads (see
-[`benchmark-plan.md`](benchmark-plan.md)).
+[`benchmark-plan.md`](../ioutgt-nvme/docs/benchmark-plan.md)).
 
 ## 3. New transports
 
-The transport contract (architecture.md §5.1) and the shared
+The transport contract ([`ioutgt/docs/architecture.md`](../ioutgt/docs/architecture.md)
+§5) and the shared
 `ioutgt::harness` make a transport a set of six pieces on its own
 `SlotArray<C>` + `SendList<W>`. `ioutgt-nvme::tcp` and
 `ioutgt-nvme::rdma` are the templates.
@@ -38,7 +39,7 @@ The transport contract (architecture.md §5.1) and the shared
 | Transport | Status |
 |-----------|--------|
 | NVMe/RDMA (`ioutgt-nvme::rdma`) | done (M15–M17) |
-| NBD (`ioutgt-nbd`) | next. Simple wire protocol; the 64-bit cookie lives in the slot like the CID. A good test of the abstraction because it is not NVMe-shaped (mapping: architecture.md §5.1.1) |
+| NBD (`ioutgt-nbd`) | next. Simple wire protocol; the 64-bit cookie lives in the slot like the CID. A good test of the abstraction because it is not NVMe-shaped (mapping: `ioutgt/docs/architecture.md` §5.1) |
 | iSCSI (`ioutgt-iscsi`) | last. Largest surface (login, task management, R2T-like Data-Out); slots map via ITT |
 
 ## 4. Protocol/robustness backlog
