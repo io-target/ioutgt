@@ -222,3 +222,66 @@ Other things the cut leaves behind or breaks:
 - The install line in the README (`cargo install --git
   https://github.com/io-target/ioutgt ioutgt-nvme`) moves to the new
   repository.
+
+## 7. Library API before the next frontend
+
+Writing the test-only block frontend (`ioutgt/tests/blk_common/mod.rs`)
+against the library showed where a second real frontend would have to
+repeat or work around something. None of it blocks the NVMe target.
+Items 1, 2 and 4 are worth doing before NBD starts.
+
+1. **The queue takes its resources only at `shutdown`.**
+   `Queue::shutdown(self, unwedge, resources)` is the first time the
+   queue sees the fd and connection permit. Between `start` and
+   `shutdown` each transport guards them itself, so a panic does not
+   close an fd number that leaked tasks still use, and counts the leak
+   itself on `Teardown::Leaked`. `ioutgt-nvme` hand-rolls
+   `ConnResources` (`tcp/connection.rs`); the blk frontend hand-rolls
+   `Held`. Want: the queue takes the resources at `start` (or
+   `install`) and owns the whole free/leak/count decision.
+2. **Intake cannot be stopped except by poisoning.**
+   `SlotArray::await_tag` wakes only on `release_tag` or `poison`. When
+   the send path dies holding tags, a recv loop parked on tag
+   exhaustion sleeps forever; the blk frontend forges a `Violation` to
+   wake it. Want: `SlotArray::close_intake()` so `await_tag` returns
+   `None`, or a "sender ended" signal from `Queue`.
+   **Possible hang in NVMe/TCP, unverified:** its recv loop also parks
+   in `await_tag` (`tcp/recv.rs`), and `send_task` only calls
+   `shutdown(fd)` on a send error (`tcp/connection.rs`), which does not
+   wake `await_tag`. A connection whose send path fails while intake
+   waits on a full tag set might never tear down. Write a targeted test
+   (tag set exhausted, then fail the sender) before changing code.
+3. **TCP teardown pieces are per transport.** `close_on_poison`,
+   `unwedge`, `wait_flushed` and `abort_connection` live in
+   `ioutgt-nvme/src/tcp/connection.rs`; every TCP frontend needs the
+   same set. Want: an `ioutgt::stream`-level helper for a raw fd giving
+   the unwedge steps, the poison hook and the flush wait.
+4. **Slot lease to backend needs a `RefCell` guard across an await,
+   plus `unsafe`.** `Slot::data()` returns a `RefMut`, and
+   `Backend::read_segs` / `write_segs` are `unsafe`, so every frontend
+   carries `#[allow(clippy::await_holding_refcell_ref)]` and repeats a
+   SAFETY argument that the slot's `Executing` state already
+   guarantees. Want: safe `read_into_slot` / `write_from_slot` on the
+   queue that check the state and own the borrow.
+5. **`StreamReader` has no exact-length read.** Each stream frontend
+   writes its own `fill`/`consume` loop for fixed headers and for
+   payloads into a slot. Want: `StreamReader::read_exact(&mut [u8])`
+   and a safe read into a slot lease.
+6. **No no-op event link.** A transport with `Event = ()` still boxes
+   two closures for `CtrlLink`. Want: `CtrlLink::none()` or
+   `ConnHandles::stats_only(stats)`.
+7. **TCP accept boilerplate.** `bind`/`accept`/`peer` and the
+   `into_std()` to `OwnedFd` hand-off are identical in
+   `ioutgt-nvme/src/tcp/transport.rs` and the blk frontend. Want: a
+   small `harness` helper.
+8. **`uring::ops::send` has no send-all.** A frontend that does not use
+   `StreamSender` writes its own short-send resume loop.
+9. **`GET_STATS` does not say whether a thread's pool is up.** The
+   torn-down state is recognisable only as `fixed_bufs_free: null` with
+   an empty `queues` list. Want: an explicit per-thread flag.
+10. **`Reactor::register_buffer` is a safe `pub fn` that pins a raw
+    pointer** (`ioutgt/src/uring/reactor.rs`). Make it `unsafe`, or
+    crate-private behind `test-helpers`, before a real publish.
+
+Not friction: in-order replies are a property of the blk test
+protocol. NBD echoes cookies and needs no reorder step.
