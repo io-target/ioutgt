@@ -42,3 +42,15 @@ fn rdma_without_feature_is_a_clear_error() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("built without the `rdma` feature"));
 }
+
+/// A client subcommand needs only a socket path: server-only flag
+/// validation must not reject it, whatever transport or flags are named.
+#[test]
+fn client_subcommands_skip_server_flag_validation() {
+    let sock = "/nonexistent/ioutgt-nvme-cli-test.sock";
+    let out = run(&["--transport", "rdma", "--send-zc", "stat", "--socket", sock]);
+    let err = stderr(&out);
+    assert!(!out.status.success());
+    assert!(!err.contains("built without"), "{err}");
+    assert!(!err.contains("applies only to"), "{err}");
+}

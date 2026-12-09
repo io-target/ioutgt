@@ -132,6 +132,8 @@ fn default_control_socket(transport: Transport) -> std::path::PathBuf {
 
 /// Reject flags that only make sense for TCP when serving RDMA (exit 2, the
 /// clap usage-error code), and RDMA itself when built without the feature.
+/// Server path only: a client subcommand needs just a socket path, and
+/// `--transport` there only picks the default one.
 fn validate(args: &Args) {
     if args.transport != Transport::Rdma {
         return;
@@ -198,7 +200,6 @@ fn main() -> std::io::Result<()> {
         .init();
 
     let args = Args::parse();
-    validate(&args);
     if let Some(command) = &args.command {
         // A client's socket: its own --socket, else the top-level
         // --control-socket, else the per-user default — so
@@ -233,6 +234,7 @@ fn main() -> std::io::Result<()> {
             } => return stat_target(&sock(socket), *interval, *clear),
         }
     }
+    validate(&args);
 
     let mut cfg = config::single_memory(&args.subsys_nqn, args.mem_size_mb);
     cfg.listen = args.listen;
