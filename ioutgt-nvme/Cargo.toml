@@ -13,8 +13,9 @@ categories.workspace = true
 
 [features]
 default = ["rdma"]
-# NVMe/RDMA transport (RoCE / InfiniBand via ibverbs); needs the system rdma-core.
-rdma = ["dep:sideway", "dep:rdma-mummy-sys", "dep:os_socketaddr"]
+# NVMe/RDMA transport (RoCE / InfiniBand via ibverbs) on `ioutgt::rdma`; needs
+# the system rdma-core and libclang.
+rdma = ["ioutgt/rdma", "dep:sideway", "dep:rdma-mummy-sys"]
 
 [lib]
 name = "ioutgt_nvme"
@@ -27,8 +28,9 @@ path = "src/main.rs"
 [dependencies]
 # The protocol-neutral engine: slot engine, reactor, send harness, queue
 # lifetime, backends, and the queue-thread pool / control API both transports
-# plug into as `Transport` impls.
-ioutgt = { path = "../ioutgt" }
+# plug into as `Transport` impls. Its `rdma` layer comes in through our `rdma`
+# feature only, so a TCP-only build needs no rdma-core.
+ioutgt = { path = "../ioutgt", default-features = false, features = ["control", "harness"] }
 clap = { workspace = true }
 crc32c = { workspace = true }
 libc = { workspace = true }
@@ -42,18 +44,13 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zerocopy = { workspace = true }
-# Safe, maintained ibverbs + RDMA-CM bindings that link the system rdma-core
-# (no vendored build, no libnl-devel) and expose the completion-channel fd we
-# register in io_uring. (ibverbs-sys vendors rdma-core via cmake/libnl;
-# rdma-sys pins a bindgen too old for modern rdma-core headers — both unusable
-# here, see docs/nvme-rdma.md.)
+# The RDMA queue (`rdma::target`) builds its CQ/PD/QP/MRs on sideway and
+# posts RECVs and modifies its QP through the raw FFI (see `ioutgt::rdma`).
 sideway = { workspace = true, optional = true }
-# Raw FFI for the CQ-event calls sideway does not wrap (req_notify/get/ack).
 rdma-mummy-sys = { workspace = true, optional = true }
-os_socketaddr = { version = "0.2", optional = true }
 
 [dev-dependencies]
-ioutgt = { path = "../ioutgt", features = ["test-helpers"] }
+ioutgt = { path = "../ioutgt", default-features = false, features = ["test-helpers"] }
 # The nvmetcli-config test spawns a target from a written config file.
 tempfile = { workspace = true }
 

@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use tokio::sync::Notify;
 
-use crate::rdma::cm::{CmChannel, EventType, Identifier};
 use crate::rdma::cmproto::{CM_FMT_1_0, CmRej, CmReq, reject_status};
-use crate::rdma::oerr;
+use ioutgt::rdma::cm::{CmChannel, EventType, Identifier};
+use ioutgt::rdma::oerr;
 
 /// A freshly accepted connection request, pre-QP-build: the cm_id plus the
 /// host's [`CmReq`] routing fields. The CM-thread half of accepting (what the

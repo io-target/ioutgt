@@ -1,12 +1,11 @@
 //! Low-level RDMA work-request primitives: the wr_id encoding ([`WrKind`] /
 //! [`WrId`]) and the single-SGE-per-run WR posting helpers ([`fill_sges`],
-//! [`post_sge_runs`], [`qp_ex_of`], [`wr_send_with_inv`]) that
-//! [`crate::rdma::target::RdmaQueue`] drives to post RECV/SEND/READ/WRITE work
-//! requests.
+//! [`post_sge_runs`], [`qp_ex_of`], [`wr_send_with_inv`]) that a transport's
+//! RDMA queue drives to post RECV/SEND/READ/WRITE work requests.
 
 use std::io;
 
-use ioutgt::engine::pool::MAX_SEGS;
+use crate::engine::pool::MAX_SEGS;
 use rdma_mummy_sys::{ibv_qp_ex, ibv_qp_to_qp_ex, ibv_sge, ibv_wr_send_inv, ibv_wr_set_sge};
 use sideway::ibverbs::queue_pair::{
     GenericQueuePair, PostSendGuard, QueuePair, SetScatterGatherEntry, WorkRequestFlags,
@@ -17,7 +16,7 @@ use sideway::ibverbs::queue_pair::{
 /// wr_id is built with [`WrId::encode`] and every completion decoded with
 /// [`WrId::decode`], so the completion dispatch match stays exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::rdma) enum WrKind {
+pub enum WrKind {
     /// Command-capsule RECV (low bits = recv-buffer index).
     Recv,
     /// Response-capsule SEND (low bits = slot tag).
@@ -31,6 +30,7 @@ pub(in crate::rdma) enum WrKind {
 impl WrKind {
     /// High-byte code — kept identical to the original `WR_*` constants (1..=4)
     /// so no posted/completed wr_id value changes.
+    #[inline]
     const fn code(self) -> u64 {
         match self {
             WrKind::Recv => 1,
@@ -42,7 +42,8 @@ impl WrKind {
 
     /// The class named by a raw wr_id's high byte, or `None` if it is unknown
     /// (impossible for an id we posted — a defensive guard, not a wire case).
-    pub(in crate::rdma) fn from_id(id: u64) -> Option<WrKind> {
+    #[inline]
+    pub fn from_id(id: u64) -> Option<WrKind> {
         match (id >> 40) & 0xff {
             1 => Some(WrKind::Recv),
             2 => Some(WrKind::Send),
@@ -53,7 +54,7 @@ impl WrKind {
     }
 
     /// Short label for completion-error diagnostics.
-    pub(in crate::rdma) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             WrKind::Recv => "RECV",
             WrKind::Send => "SEND",
@@ -65,23 +66,29 @@ impl WrKind {
 
 /// A decoded work-request id: its [`WrKind`] class and the low-32-bit tag/index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::rdma) struct WrId {
-    pub(in crate::rdma) kind: WrKind,
-    pub(in crate::rdma) low: u32,
+pub struct WrId {
+    /// The work-request class (the wr_id's high byte).
+    pub kind: WrKind,
+    /// The slot tag or recv-buffer index (the wr_id's low 32 bits).
+    pub low: u32,
 }
 
 impl WrId {
-    pub(in crate::rdma) fn new(kind: WrKind, low: u32) -> WrId {
+    /// A work-request id of class `kind` carrying tag/index `low`.
+    #[inline]
+    pub fn new(kind: WrKind, low: u32) -> WrId {
         WrId { kind, low }
     }
 
     /// Pack into the raw `wr_id` posted on a work request.
-    pub(in crate::rdma) fn encode(self) -> u64 {
+    #[inline]
+    pub fn encode(self) -> u64 {
         (self.kind.code() << 40) | u64::from(self.low)
     }
 
     /// Unpack a completion's raw `wr_id`, or `None` if its class byte is unknown.
-    pub(in crate::rdma) fn decode(id: u64) -> Option<WrId> {
+    #[inline]
+    pub fn decode(id: u64) -> Option<WrId> {
         WrKind::from_id(id).map(|kind| WrId {
             kind,
             low: (id & 0xffff_ffff) as u32,
@@ -97,8 +104,9 @@ impl WrId {
 /// only a scratch enumeration of the lease's contiguous runs.
 // A run never exceeds the lease length <= MDTS (128 KiB) < u32::MAX.
 #[allow(clippy::cast_possible_truncation)]
-pub(in crate::rdma) fn fill_sges(
-    data: &ioutgt::engine::pool::SlotData,
+#[inline]
+pub fn fill_sges(
+    data: &crate::engine::pool::SlotData,
     len: usize,
     lkey: u32,
     sges: &mut [ibv_sge; MAX_SEGS],
@@ -123,7 +131,7 @@ pub(in crate::rdma) fn fill_sges(
 
 /// The one-sided op a batched data-transfer WR issues over a pool run.
 #[derive(Clone, Copy)]
-pub(in crate::rdma) enum SgeOp {
+pub enum SgeOp {
     /// RDMA READ — pull host write-data into the slot.
     Read,
     /// RDMA WRITE — push slot read-data to the host.
@@ -133,8 +141,8 @@ pub(in crate::rdma) enum SgeOp {
 /// Post one single-SGE work request per contiguous pool run in `sges`, all on
 /// the open guard `g`, advancing the remote address run by run; only the last
 /// run is signaled (so one completion per command, RC-ordered). Returns the WR
-/// count. Shared by `Verbs::post_reads` (READ) and
-/// [`RdmaQueue::post_responses_batch`]'s read-data WRITE.
+/// count. Shared by a queue's write-data READ batch and its response batch's
+/// read-data WRITE.
 ///
 /// Single-SGE per run on purpose, not just simplicity: rdma-core's rxe provider
 /// (≤ v61) computes a multi-SGE WR's total length as `num_sge × sge[0].length`
@@ -142,7 +150,7 @@ pub(in crate::rdma) enum SgeOp {
 /// length of a fragmented lease — the host responder then NAKs Remote Access and
 /// kills the QP (found by xfstests generic/113). Single-SGE WRs are immune on
 /// every provider, and the common unfragmented lease still posts exactly one WR.
-pub(in crate::rdma) fn post_sge_runs<G: PostSendGuard>(
+pub fn post_sge_runs<G: PostSendGuard>(
     g: &mut G,
     wr_id: u64,
     op: SgeOp,
@@ -175,7 +183,8 @@ pub(in crate::rdma) fn post_sge_runs<G: PostSendGuard>(
 /// The extended-verbs handle of `qp`, for work-request calls sideway does not
 /// wrap. All target QPs are built with `build_ex` (asserted), so the handle is
 /// valid whenever a post-send guard session is open on `qp`.
-pub(in crate::rdma) fn qp_ex_of(qp: &GenericQueuePair) -> io::Result<std::ptr::NonNull<ibv_qp_ex>> {
+#[inline]
+pub fn qp_ex_of(qp: &GenericQueuePair) -> io::Result<std::ptr::NonNull<ibv_qp_ex>> {
     debug_assert!(matches!(qp, GenericQueuePair::Extended(_)));
     // SAFETY: the raw qp handle is valid for qp's lifetime; ibv_qp_to_qp_ex is
     // pointer arithmetic recovering the ibv_qp_ex an extended QP embeds.
@@ -195,7 +204,8 @@ pub(in crate::rdma) fn qp_ex_of(qp: &GenericQueuePair) -> io::Result<std::ptr::N
 /// current work request's id/flags already set via `construct_wr` and no
 /// opcode issued for it yet; the sge must reference registered memory that
 /// stays valid until the send completes.
-pub(in crate::rdma) unsafe fn wr_send_with_inv(
+#[inline]
+pub unsafe fn wr_send_with_inv(
     qp_ex: std::ptr::NonNull<ibv_qp_ex>,
     invalidate_rkey: u32,
     lkey: u32,

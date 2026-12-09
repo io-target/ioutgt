@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use ioutgt::engine::queue::TransportStats;
+use crate::engine::queue::TransportStats;
 
 /// Per-queue RDMA work-request counters, one class each for READ (host
 /// write-data pulls), WRITE (read-data pushes), SEND (CQE capsules), and RECV
@@ -13,7 +13,7 @@ use ioutgt::engine::queue::TransportStats;
 /// accurate across a clear. Reported under `"wr"` in GET_STATS via
 /// [`TransportStats`]. All access is on the owning queue thread (`Cell`).
 #[derive(Debug, Default)]
-pub(in crate::rdma) struct WrClass {
+pub struct WrClass {
     posted: Cell<u64>,
     done: Cell<u64>,
     inflight: Cell<i64>,
@@ -22,19 +22,20 @@ pub(in crate::rdma) struct WrClass {
 impl WrClass {
     /// Count `n` posted WRs: bump the cumulative `posted` and the live gauge.
     #[inline]
-    pub(in crate::rdma) fn post_n(&self, n: u64) {
+    pub fn post_n(&self, n: u64) {
         self.posted.set(self.posted.get() + n);
         self.inflight.set(self.inflight.get() + n as i64);
     }
 
+    /// Count one posted WR.
     #[inline]
-    pub(in crate::rdma) fn post(&self) {
+    pub fn post(&self) {
         self.post_n(1);
     }
 
     /// Count a completed WR: bump cumulative `done`, drop the live gauge.
     #[inline]
-    pub(in crate::rdma) fn complete(&self) {
+    pub fn complete(&self) {
         self.done.set(self.done.get() + 1);
         self.inflight.set(self.inflight.get() - 1);
     }
@@ -45,11 +46,12 @@ impl WrClass {
 /// Exposed through GET_STATS so `stat` can show the *distribution* of
 /// submission and completion batch sizes, not just their averages.
 #[derive(Debug, Default)]
-pub(in crate::rdma) struct BatchHist([Cell<u64>; 6]);
+pub struct BatchHist([Cell<u64>; 6]);
 
 impl BatchHist {
+    /// Count one batch of `n` items (an empty batch counts nothing).
     #[inline]
-    pub(in crate::rdma) fn record(&self, n: usize) {
+    pub fn record(&self, n: usize) {
         let idx = match n {
             0 => return,
             1 => 0,
@@ -96,45 +98,50 @@ const HIST_KEYS: [[&str; 6]; 4] = [
     ],
 ];
 
+/// One queue's RDMA work-request statistics: the per-class counters, the
+/// doorbell and poll counts, and the batch histograms, reported in GET_STATS
+/// through [`TransportStats`].
 #[derive(Debug, Default)]
-pub(in crate::rdma) struct RdmaWrStats {
-    /// Host write-data pulls (RDMA READ), read-data pushes (RDMA WRITE),
-    /// CQE capsules (SEND), and command capsules (RECV).
-    pub(in crate::rdma) read: WrClass,
-    pub(in crate::rdma) write: WrClass,
-    pub(in crate::rdma) send: WrClass,
-    pub(in crate::rdma) recv: WrClass,
+pub struct RdmaWrStats {
+    /// Host write-data pulls (RDMA READ).
+    pub read: WrClass,
+    /// Read-data pushes (RDMA WRITE).
+    pub write: WrClass,
+    /// Response capsules (SEND).
+    pub send: WrClass,
+    /// Command capsules (RECV).
+    pub recv: WrClass,
     /// Non-empty CQ polls (completion batches). `*_done / poll_batches` is the
     /// average number of each WR class reaped per batch.
-    pub(in crate::rdma) poll_batches: Cell<u64>,
+    pub poll_batches: Cell<u64>,
     /// Send-queue doorbells rung (`ibv_post_send` calls for READ/WRITE/SEND).
     /// `(read+write+send)_posted / sq_doorbells` is the submission batch size —
     /// 1.0 with one WR per post, higher once WRs are chained per doorbell.
     pub(in crate::rdma) sq_doorbells: Cell<u64>,
     /// WRs chained per read-batch doorbell (`Verbs::post_reads`).
-    pub(in crate::rdma) read_db: BatchHist,
+    pub read_db: BatchHist,
     /// WRs chained per response-batch doorbell (`post_responses_batch`;
     /// a response is 1 SEND, or WRITE+SEND when it carries read data).
-    pub(in crate::rdma) resp_db: BatchHist,
+    pub resp_db: BatchHist,
     /// RECV WRs per repost doorbell (the recv queue's doorbell, not counted in
     /// `sq_doorbells`). Always singletons BY DESIGN — see the RNR note in
     /// `RdmaQueue::process_cqes`' RECV repost; this column is the canary that
     /// keeps it that way.
-    pub(in crate::rdma) recv_db: BatchHist,
+    pub recv_db: BatchHist,
     /// CQEs reaped per non-empty CQ poll.
-    pub(in crate::rdma) poll: BatchHist,
+    pub poll: BatchHist,
 }
 
 impl RdmaWrStats {
     /// Count a send-queue doorbell (`ibv_post_send`), whatever it batched.
     #[inline]
-    pub(in crate::rdma) fn doorbell(&self) {
+    pub fn doorbell(&self) {
         self.sq_doorbells.set(self.sq_doorbells.get() + 1);
     }
 
     /// Count a single-WR send-queue post plus the doorbell it rings.
     #[inline]
-    pub(in crate::rdma) fn sq_post(&self, class: &WrClass) {
+    pub fn sq_post(&self, class: &WrClass) {
         class.post();
         self.doorbell();
     }

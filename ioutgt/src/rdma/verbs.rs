@@ -1,5 +1,6 @@
-//! Test-only RC-loopback scaffolding for the rxe gates (`#[cfg(test)]` — the
-//! production path builds its resources in `target`/`cm` directly on sideway):
+//! Test-only RC-loopback scaffolding for the rxe gates (built for tests and
+//! under the `test-helpers` feature — production code builds its resources
+//! directly on sideway):
 //! device open, PD/MR/CQ/QP creation, and a manual RESET→INIT→RTR→RTS loopback
 //! connect. The connect parameters here (MTU, rd_atomic, timeouts) are
 //! hardcoded for a single-host rxe loopback and are NOT what a CM-established

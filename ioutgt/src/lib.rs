@@ -18,10 +18,13 @@
 //!   backend selection.
 //! - `harness` (feature `harness`): the queue-thread pool, connection
 //!   routing, stats and CPU pinning, generic over a transport.
+//! - `rdma` (feature `rdma`): the protocol-neutral RDMA verbs / RDMA-CM
+//!   layer — CM connection management, reactor-driven CQ reaping,
+//!   work-request helpers and statistics. Needs the system rdma-core.
 //!
 //! The modules keep the dependency DAG their crate boundaries used to
 //! enforce: `engine`, `uring` and `cpus` import no sibling; `stream`,
-//! `queue` and `backend` build on `engine` + `uring`; `control` on
+//! `queue`, `backend` and `rdma` build on `engine` + `uring`; `control` on
 //! `engine`, `backend` and `cpus`; `harness` on `engine`, `uring`, `cpus`
 //! and `control`. `tests/layering.rs` checks it, and that `engine` stays
 //! free of external crates. Module internals are sealed with
@@ -36,5 +39,7 @@ pub mod engine;
 #[cfg(feature = "harness")]
 pub mod harness;
 pub mod queue;
+#[cfg(feature = "rdma")]
+pub mod rdma;
 pub mod stream;
 pub mod uring;

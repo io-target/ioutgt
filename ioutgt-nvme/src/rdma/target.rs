@@ -21,7 +21,7 @@
 //! pool); the harness routes connections to queue threads by the `Route`
 //! the transport derives from the qid ([`crate::rdma::transport`],
 //! [`crate::target::route_of`]). Completions are reaped reactor-driven via
-//! [`crate::rdma::cq`].
+//! [`ioutgt::rdma::cq`].
 
 use std::cell::RefCell;
 use std::io;
@@ -40,6 +40,10 @@ use ioutgt::engine::permit::ConnPermit;
 use ioutgt::engine::pool::MAX_SEGS;
 use ioutgt::engine::queue::QueueCore;
 use ioutgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
+use ioutgt::rdma::cm::Identifier;
+use ioutgt::rdma::oerr;
+use ioutgt::rdma::stats::RdmaWrStats;
+use ioutgt::rdma::wr::{SgeOp, WrId, WrKind, fill_sges, post_sge_runs, qp_ex_of, wr_send_with_inv};
 use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
 use sideway::ibverbs::AccessFlags;
 use sideway::ibverbs::completion::{
@@ -57,16 +61,12 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use rdma_mummy_sys::{ibv_post_recv, ibv_recv_wr};
 
-use crate::rdma::cm::Identifier;
 use crate::rdma::cmproto::{CM_FMT_1_0, CmRep};
 use crate::rdma::flow::{
     self, CAPSULE_LEN, Capsule, CommandFlow, FlowError, Flush, ICD_LEN, PendingRead, RdmaResp,
     SQE_LEN,
 };
-use crate::rdma::oerr;
 use crate::rdma::sgl::{KEYED_SGL_TYPE_HI, KeyedSgl, SGL_TYPE_OFFSET, parse_keyed_sgl};
-use crate::rdma::stats::RdmaWrStats;
-use crate::rdma::wr::{SgeOp, WrId, WrKind, fill_sges, post_sge_runs, qp_ex_of, wr_send_with_inv};
 
 /// Bytes of an NVMe CQE (the response capsule).
 const CQE_LEN: usize = 16;
@@ -160,7 +160,7 @@ impl Drop for Verbs {
         // comp-channel event is acked. A completion arriving after the last
         // `cq::wait` re-arm leaves an unacked event; consume it here so the CQ
         // destroy cannot hang this (single) reactor thread.
-        let _ = crate::rdma::cq::drain_events(&self.channel, &self.cq);
+        let _ = ioutgt::rdma::cq::drain_events(&self.channel, &self.cq);
     }
 }
 
@@ -587,7 +587,7 @@ impl RdmaQueue {
         // One Connect per queue, so this one-time buffer is fine.
         let mut comps: Vec<(u64, u32)> = Vec::with_capacity(8);
         loop {
-            crate::rdma::cq::wait(&self.verbs.channel, &self.verbs.cq).await?;
+            ioutgt::rdma::cq::wait(&self.verbs.channel, &self.verbs.cq).await?;
             self.drain_into(&mut comps);
             for &(id, status) in &comps {
                 if status != WorkCompletionStatus::Success as u32 {
@@ -800,7 +800,7 @@ impl RdmaQueue {
         for idx in 0..u32::from(self.core.sqsize) {
             self.verbs.post_recv(idx, &self.wr)?;
         }
-        crate::rdma::cq::arm(&self.verbs.cq)
+        ioutgt::rdma::cq::arm(&self.verbs.cq)
     }
 
     /// Reactor park-probe: drain this queue's CQ at the reactor's sleep
@@ -854,7 +854,7 @@ impl RdmaQueue {
                     // Nothing pending: arm so a completion during the coming
                     // sleep raises an event for the multishot poll, then
                     // re-check the race window.
-                    if crate::rdma::cq::arm(&cq).is_err() {
+                    if ioutgt::rdma::cq::arm(&cq).is_err() {
                         return true; // never sleep on a broken CQ
                     }
                     drain(&mut staged);
@@ -889,7 +889,7 @@ impl RdmaQueue {
         comps: &mut Vec<(u64, u32)>,
         mut backstop: std::pin::Pin<&mut ioutgt::uring::ops::Sleep>,
     ) -> io::Result<bool> {
-        crate::rdma::cq::arm(&self.verbs.cq)?;
+        ioutgt::rdma::cq::arm(&self.verbs.cq)?;
         let stop = self.process_cqes(comps)?;
         // Reset the persistent timer only after firing (a busy select! cannot
         // starve it, since it is not rebuilt every wake).
@@ -928,7 +928,7 @@ impl RdmaQueue {
         // never re-arms a one-shot poll every wake — no drop/re-submit churn.
         let mut comp_poll = ioutgt::uring::ops::poll_add_multi(
             std::os::fd::AsRawFd::as_raw_fd(&self.verbs.channel),
-            crate::rdma::cq::pollin(),
+            ioutgt::rdma::cq::pollin(),
         )?;
         // Persistent backstop timer. A completion whose comp-channel notification
         // was lost (userspace ibverbs has no IB_CQ_REPORT_MISSED_EVENTS) sits in
@@ -955,7 +955,7 @@ impl RdmaQueue {
                     // CQ exactly when the thread goes to sleep, so an event
                     // (and its read(2)) happens at most once per idle
                     // transition instead of once per completion batch.
-                    Some(Ok(revents)) => match crate::rdma::cq::acknowledge(revents, &self.verbs.channel, &self.verbs.cq) {
+                    Some(Ok(revents)) => match ioutgt::rdma::cq::acknowledge(revents, &self.verbs.channel, &self.verbs.cq) {
                         Err(e) => Err(e),
                         Ok(()) => self.process_cqes(&mut comps),
                     },
@@ -1050,7 +1050,7 @@ impl Drop for ParkProbe {
 /// Build the per-connection RDMA resources on the cm_id's *own* device context
 /// (the QP must live on the exact `ibv_context` the connection landed on): a
 /// non-blocking completion channel + a CQ bound to it (so completions are reaped
-/// reactor-driven, [`crate::rdma::cq`]), a fresh PD, and an RC QP sized for `sqsize`
+/// reactor-driven, [`ioutgt::rdma::cq`]), a fresh PD, and an RC QP sized for `sqsize`
 /// in-flight commands (one RECV + up to a WRITE and a SEND each).
 #[allow(clippy::type_complexity)]
 fn build_conn_resources(
@@ -1533,11 +1533,11 @@ mod tests {
     use crate::spec::{Cqe, admin_opcode};
     use crate::subsystem::TransportType;
     use ioutgt::engine::slotq::{SlotState, Violation};
+    use ioutgt::rdma::cm::{CmChannel, EventType};
     use ioutgt::uring::{QueueRuntime, RingConfig};
     use zerocopy::FromZeros;
 
     use super::*;
-    use crate::rdma::cm::{CmChannel, EventType};
     use crate::rdma::cmproto::CmReq;
     use crate::rdma::sgl::INLINE_SGL_TYPE;
 
@@ -2076,7 +2076,7 @@ mod tests {
     /// `testing/run_rdma_loopback.sh`, sets both).
     #[test]
     fn rxe_admin_reap_error_after_connect_leaves_no_controller() -> io::Result<()> {
-        if crate::rdma::rdma_devices().is_empty() {
+        if ioutgt::rdma::verbs::rdma_devices().is_empty() {
             eprintln!("skip rxe_admin_reap_error: no RDMA device");
             return Ok(());
         }

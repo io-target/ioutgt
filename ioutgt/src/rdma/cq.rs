@@ -20,6 +20,7 @@ use rdma_mummy_sys::{ibv_ack_cq_events, ibv_cq, ibv_get_cq_event, ibv_req_notify
 use sideway::ibverbs::completion::{CompletionChannel, CompletionQueue, GenericCompletionQueue};
 
 /// The `poll(2)` `POLLIN` mask, for arming a `poll_add` on a completion channel.
+#[inline]
 pub fn pollin() -> u32 {
     u32::try_from(libc::POLLIN).expect("POLLIN fits u32")
 }
@@ -31,6 +32,7 @@ pub(in crate::rdma) fn err_hup() -> u32 {
 /// Arm `cq` so the next completion posts an event on its completion channel.
 /// Call once before the first [`wait`]; `wait` re-arms after consuming, before
 /// the caller drains, so a completion arriving mid-drain still re-signals the fd.
+#[inline]
 pub fn arm(cq: &GenericCompletionQueue) -> io::Result<()> {
     // SAFETY: `cq.cq()` is the live `ibv_cq` backing this queue (valid for the
     // CQ's lifetime); `ibv_req_notify_cq` only reads it to arm the channel.
@@ -49,6 +51,7 @@ pub fn arm(cq: &GenericCompletionQueue) -> io::Result<()> {
 /// Used both inside [`wait`] and at teardown: `ibv_destroy_cq` blocks until
 /// every delivered event is acked, so the owner must call this before dropping
 /// the CQ to clear any event that arrived after the last [`wait`].
+#[inline]
 pub fn drain_events(channel: &CompletionChannel, cq: &GenericCompletionQueue) -> io::Result<u32> {
     let mut count = 0u32;
     loop {
@@ -83,7 +86,7 @@ pub fn drain_events(channel: &CompletionChannel, cq: &GenericCompletionQueue) ->
 /// The caller must [`arm`] once before the first call, and [`drain_events`] at
 /// teardown to clear any trailing event.
 pub async fn wait(channel: &CompletionChannel, cq: &GenericCompletionQueue) -> io::Result<()> {
-    let revents = ioutgt::uring::ops::poll_add(channel.as_raw_fd(), pollin())?.await?;
+    let revents = crate::uring::ops::poll_add(channel.as_raw_fd(), pollin())?.await?;
     consume(revents, channel, cq)
 }
 
@@ -92,7 +95,8 @@ pub async fn wait(channel: &CompletionChannel, cq: &GenericCompletionQueue) -> i
 /// Fails loudly on error/hangup with no POLLIN (device removed/torn down — the
 /// fd will never carry an event again). The reap loop uses this because its
 /// reactor park-probe owns the arming policy (arm only when going to sleep);
-/// [`consume`] layers the re-arm on top for event-driven callers.
+/// `consume` (behind [`wait`]) layers the re-arm on top for event-driven callers.
+#[inline]
 pub fn acknowledge(
     revents: u32,
     channel: &CompletionChannel,
@@ -110,7 +114,7 @@ pub fn acknowledge(
 /// [`acknowledge`] + re-arm `cq`. The caller drains the CQ afterwards; because
 /// the re-arm happens before that drain, a completion racing the re-arm
 /// re-signals the channel, so no wakeup is lost.
-pub fn consume(
+pub(in crate::rdma) fn consume(
     revents: u32,
     channel: &CompletionChannel,
     cq: &GenericCompletionQueue,
@@ -123,8 +127,8 @@ pub fn consume(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rdma::{RcDest, Rdma};
-    use ioutgt::uring::{QueueRuntime, RingConfig, ops};
+    use crate::rdma::verbs::{RcDest, Rdma};
+    use crate::uring::{QueueRuntime, RingConfig, ops};
     use sideway::ibverbs::AccessFlags;
     use sideway::ibverbs::completion::WorkCompletionStatus;
     use sideway::ibverbs::queue_pair::{
