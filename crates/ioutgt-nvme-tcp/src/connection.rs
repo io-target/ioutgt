@@ -12,6 +12,7 @@
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::queue::{Completion, NvmeTcpQueue, SendWork};
 use crate::recv::recv_loop;
@@ -25,7 +26,7 @@ use ioutgt_nvme::dispatch::{self, ConnCtx};
 use ioutgt_nvme::fabrics::ConnectData;
 use ioutgt_nvme::liveness::Verdict;
 use ioutgt_nvme::spec::Sqe;
-use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
+use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
 use ioutgt_uring::ops;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -135,13 +136,23 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
         })
     });
     let liveness = spawn_liveness_task(Rc::clone(&ctx), Rc::clone(&queue), fd);
-    q.spawn_sender(send_task(
-        Rc::clone(&queue),
-        fd,
-        conn.hdr_digest,
-        conn.data_digest,
-        conn.send_zc,
-    ));
+    // The sender is the send task and then the flush wait: while bytes
+    // the host has not acked sit in the socket, the sender counts as
+    // running, so `Queue::shutdown` aborts a connection whose host never
+    // takes them (see `wait_flushed`).
+    q.spawn_sender({
+        let send = send_task(
+            Rc::clone(&queue),
+            fd,
+            conn.hdr_digest,
+            conn.data_digest,
+            conn.send_zc,
+        );
+        async move {
+            send.await;
+            wait_flushed(fd).await;
+        }
+    });
 
     // The Connect command was consumed on the control thread; run it
     // through the normal slot pipeline as this queue's first command.
@@ -180,13 +191,21 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
     // its IO queues close on their next liveness tick.
     ctx.close();
     // Wait for executing slots (backend ops reference slot memory), close
-    // the send list, abort the connection to unwedge the send path (a send
-    // parked on a full socket buffer, and zero-copy notifications pinned
-    // by data the host never acked), join the send task; then free the
+    // the send list, shut the socket down to unwedge the send path (a send
+    // parked on a full socket buffer), join the sender, aborting the
+    // connection if it has not finished 1 s on (data the host never
+    // acked, which also pins zero-copy notifications); then free the
     // queue, the socket and the permit — or leak them all on timeout or a
     // send-task panic. `Queue::shutdown` runs `unwedge` before it can drop
     // the resources, so `fd` is still the connection's socket.
-    let unwedge = move || abort_connection(fd);
+    let unwedge = move |step| match step {
+        // SAFETY: `fd` is the connection's open socket (see above);
+        // shutdown only signals.
+        Unwedge::Signal => unsafe {
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        },
+        Unwedge::Abort => abort_connection(fd),
+    };
     let teardown = q.shutdown(unwedge, resources.hand_over()).await;
     resources.settle(teardown);
     if let Teardown::Leaked {
@@ -306,8 +325,77 @@ fn log_registration(qid: u16, pool: &BufPool) {
     }
 }
 
-/// Teardown's unwedge: abort the connection while keeping `fd` open, so
+/// How often [`wait_flushed`] re-reads the socket's unacked byte count.
+const FLUSH_TICK: Duration = Duration::from_millis(10);
+
+/// How long [`wait_flushed`] waits at most: past the grace after which
+/// `Queue::shutdown` aborts the connection (a tenth of its budget), and
+/// well inside the budget, so a socket the abort cannot empty (not TCP)
+/// still ends in a clean teardown.
+const FLUSH_BUDGET: Duration = TEARDOWN_BUDGET.checked_div(4).expect("nonzero divisor");
+
+/// The tail of the sender: wait until the host has acked everything the
+/// socket holds (`SIOCOUTQ` reads 0), or the connection is gone
+/// (`getpeername` fails).
+///
+/// The send task has returned, so this runs during teardown, after the
+/// `shutdown(fd)`. A host that is there acks within a round trip and
+/// gets its last bytes (a C2HTermReq among them) and the FIN. One that
+/// never acks keeps the sender running past the grace, so
+/// `Queue::shutdown` aborts the connection, which empties the write
+/// queue and ends this wait. Without it the fd would be closed over
+/// unacked data and the kernel would keep an orphaned socket
+/// retransmitting for minutes; kernel nvmet avoids that with
+/// `sock_no_linger()`.
+///
+/// `fd` must stay the connection's open socket until this returns, which
+/// `Queue::shutdown` guarantees for its sender.
+async fn wait_flushed(fd: RawFd) {
+    let deadline = Instant::now() + FLUSH_BUDGET;
+    loop {
+        if !connected(fd) || unacked_bytes(fd) == 0 || Instant::now() >= deadline {
+            return;
+        }
+        let Ok(tick) = ioutgt_uring::ops::sleep(FLUSH_TICK) else {
+            return;
+        };
+        let _ = tick.await;
+    }
+}
+
+/// Bytes the socket holds that the host has not acked (`SIOCOUTQ`); 0 if
+/// the socket cannot say. `fd` must be an open socket.
+fn unacked_bytes(fd: RawFd) -> libc::c_int {
+    let mut unacked: libc::c_int = 0;
+    // SAFETY: `fd` is an open socket (the caller's contract) and
+    // `unacked` is the int that SIOCOUTQ (the same request as TIOCOUTQ)
+    // writes.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &raw mut unacked) };
+    if rc == 0 { unacked.max(0) } else { 0 }
+}
+
+/// Whether the socket still has a peer: false once the connection was
+/// reset by the host, aborted by [`abort_connection`], or fully closed.
+/// `SIOCOUTQ` cannot tell, since a disconnect leaves its sequence
+/// arithmetic non-zero. `fd` must be an open socket.
+fn connected(fd: RawFd) -> bool {
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_storage>())
+        .expect("sockaddr_storage fits socklen_t");
+    // SAFETY: `fd` is an open socket (the caller's contract); `addr` and
+    // `len` describe a writable buffer large enough for any address.
+    unsafe { libc::getpeername(fd, (&raw mut addr).cast(), &raw mut len) == 0 }
+}
+
+/// Teardown's second unwedge step, for a sender that outlived the
+/// `shutdown(fd)` (zero-copy notifications or plain bytes that a host
+/// never acked): abort the connection while keeping `fd` open, so
 /// nothing can reuse the number under the send task.
+///
+/// It is not the first step because a RST can overtake or discard bytes
+/// the host has not read yet, a C2HTermReq among them; a host that is
+/// still there gets the orderly close.
 ///
 /// A TCP disconnect (`connect` to `AF_UNSPEC`, the kernel's
 /// `tcp_disconnect()`) sends a RST, purges the write and retransmit

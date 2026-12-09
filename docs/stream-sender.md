@@ -427,11 +427,8 @@ with the socket and the permit:
   quiesce: wait for executing slots == 0
         |
   send.close()                -> SendList::close()
-  unwedge: connect(fd, AF_UNSPEC)  (TCP abort; the fd stays open)
-                              -> RST, write + retransmit queues purged:
-                                 a send parked on a full socket fails,
-                                 and skbs the host never acked are
-                                 freed, so their ZC notifs fire
+  unwedge: shutdown(fd)       -> FIN after what is already queued; a
+                                 send parked on a full socket fails
         |
   send_batches() returns (None from next, or a send error)
         |
@@ -441,6 +438,10 @@ with the socket and the permit:
           mid-ship: not on inflight, but may hold notifs)
         |
   wait for send task to finish (and executing slots == 0 again)
+        |-- not after 1 s: connect(fd, AF_UNSPEC)  (TCP abort; the fd
+        |                  stays open) -> RST, write + retransmit
+        |                  queues purged: skbs the host never acked
+        |                  are freed, so their ZC notifs fire; wait on
         |-- finished: queue memory can be freed, then the socket closed
         '-- timeout:  leak the queue, tasks, socket and permit (never
                       free memory the kernel may still touch)

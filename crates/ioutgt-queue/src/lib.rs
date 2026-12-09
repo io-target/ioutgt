@@ -22,10 +22,11 @@
 //!      instead of waiting for pages that only the send path frees, then
 //!      quiesce until `executing == 0`;
 //!   2. `send.close()`;
-//!   3. `unwedge()`;
+//!   3. `unwedge(Unwedge::Signal)`: end the connection in order;
 //!   4. quiesce until the sender has finished and no slot is executing
 //!      (a slot submitted but not yet picked up at step 1 may start its
-//!      exec during this step);
+//!      exec during this step); if the sender is still running a tenth
+//!      of the budget in, `unwedge(Unwedge::Abort)` and keep waiting;
 //!   5. on [`Teardown::Clean`] (nothing executing, and the sender, if
 //!      any, *returned*): abort the tasks, drop the arena registration
 //!      (take the pool's `buf_index`, then unregister), then drop the
@@ -81,7 +82,7 @@ mod teardown;
 
 use arena::ArenaRegistration;
 use teardown::Sender;
-pub use teardown::Teardown;
+pub use teardown::{Teardown, Unwedge};
 
 /// Production budget for each teardown quiesce step.
 pub const TEARDOWN_BUDGET: Duration = Duration::from_secs(10);

@@ -64,7 +64,7 @@ fn wait_pool_back_to(base: usize, timeout: Duration) -> usize {
 enum Gone {
     /// It sends a FIN and keeps the socket open without reading, like a
     /// host that is no longer there: the target's send stays parked on a
-    /// full socket buffer until the teardown aborts the connection.
+    /// full socket buffer until the teardown shuts the socket down.
     Silent,
     /// It closes the socket with read data still unread, which resets the
     /// connection: the target's send path fails first.
