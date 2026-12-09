@@ -199,7 +199,7 @@ backstop against missed wakeups (`reactor.rs`).
 
 | Aspect | nvmet | ioutgt |
 |---|---|---|
-| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-harness/src/nvme/nvmet.rs`); validated before any thread starts |
+| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-nvme/src/nvmet.rs`); validated before any thread starts |
 | Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
 | Namespace-change AEN | `nvmet_ns_changed` | the API sends a typed `CtrlEvent::NsChanged` to the edited subsystem's controllers only (as nvmet does); a Linux host sees a hot-added namespace without reconnecting |
 | Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |
@@ -237,7 +237,7 @@ target stores the links between them. (§3 covers the Connect flow.)
 |---|---|---|
 | Graph | global, mutable configfs tree | flattened at startup, split per process |
 | Port ↔ subsystem link | symlink `ports/<id>/subsystems/<nqn>` (`nvmet_port_subsys_allow_link`), live | the JSON `ports[].subsystems` list; `build_port` freezes it into `PortConfig`: an immutable NQN → `Arc<Subsystem>` map, read-only on every queue thread |
-| Multiple ports | one kernel, many ports | one process per port (`fork_extra_ports`) |
+| Multiple ports | one kernel, many ports | one process per port (`ioutgt_harness::fork_per_port`) |
 | Hosts | `nvmet_host` objects symlinked into `allowed_hosts` | plain strings in `allowed_hosts` |
 | Subsystem | config object with a `ctrls` list | immutable identity (NQN, serial, model, ACL) around one mutable part: the versioned namespace table |
 | Controller | one kref-counted `nvmet_ctrl` | three pieces split by which thread sees them (diagram) |

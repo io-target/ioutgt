@@ -14,7 +14,7 @@ ioutgt-backend = { workspace = true }
 ioutgt-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

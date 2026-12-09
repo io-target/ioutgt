@@ -35,7 +35,7 @@ pub use verbs::{RcDest, Rdma, rdma_devices};
 use std::io;
 use std::net::SocketAddr;
 
-pub use ioutgt_harness::TargetConfig;
+use crate::TargetConfig;
 
 /// Start an NVMe/RDMA target's control thread; returns the bound address.
 /// Runs until the process exits.
@@ -43,6 +43,6 @@ pub use ioutgt_harness::TargetConfig;
 /// RDMA has no receive ring, so `recv_buf_bytes` is forced to 0 (a nonzero
 /// value would also flip file backends to O_DIRECT).
 pub fn spawn_target(mut config: TargetConfig) -> io::Result<SocketAddr> {
-    config.recv_buf_bytes = 0;
+    config.proto.recv_buf_bytes = 0;
     ioutgt_harness::spawn::<transport::RdmaTransport>(config)
 }

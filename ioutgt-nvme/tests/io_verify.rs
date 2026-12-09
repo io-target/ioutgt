@@ -107,11 +107,7 @@ fn run_verify(hdgst: bool, ddgst: bool) {
     run_verify_cfg(hdgst, ddgst, |_| {});
 }
 
-fn run_verify_cfg(
-    hdgst: bool,
-    ddgst: bool,
-    tweak: impl FnOnce(&mut ioutgt_nvme::tcp::TargetConfig),
-) {
+fn run_verify_cfg(hdgst: bool, ddgst: bool, tweak: impl FnOnce(&mut ioutgt_nvme::TargetConfig)) {
     run_verify_full(hdgst, ddgst, false, tweak);
 }
 
@@ -119,9 +115,9 @@ fn run_verify_full(
     hdgst: bool,
     ddgst: bool,
     single_h2c: bool,
-    tweak: impl FnOnce(&mut ioutgt_nvme::tcp::TargetConfig),
+    tweak: impl FnOnce(&mut ioutgt_nvme::TargetConfig),
 ) {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 64);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 2;
     tweak(&mut config);
@@ -229,7 +225,7 @@ fn concurrent_verify_small_pool_digests() {
 #[test]
 fn concurrent_verify_recv_ring() {
     run_verify_cfg(false, false, |c| {
-        c.recv_buf_bytes = 256 * 1024;
+        c.proto.recv_buf_bytes = 256 * 1024;
     });
 }
 
@@ -237,7 +233,7 @@ fn concurrent_verify_recv_ring() {
 #[test]
 fn concurrent_verify_recv_ring_digests() {
     run_verify_cfg(true, true, |c| {
-        c.recv_buf_bytes = 256 * 1024;
+        c.proto.recv_buf_bytes = 256 * 1024;
     });
 }
 
@@ -250,7 +246,7 @@ fn concurrent_verify_recv_ring_digests() {
 #[test]
 fn concurrent_verify_recv_ring_single_h2c() {
     run_verify_full(false, false, true, |c| {
-        c.recv_buf_bytes = 256 * 1024;
+        c.proto.recv_buf_bytes = 256 * 1024;
     });
 }
 
@@ -259,6 +255,6 @@ fn concurrent_verify_recv_ring_single_h2c() {
 #[test]
 fn concurrent_verify_recv_ring_single_h2c_digests() {
     run_verify_full(true, true, true, |c| {
-        c.recv_buf_bytes = 256 * 1024;
+        c.proto.recv_buf_bytes = 256 * 1024;
     });
 }

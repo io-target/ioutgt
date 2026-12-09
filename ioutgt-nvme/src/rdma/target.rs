@@ -18,8 +18,9 @@
 //! posts what it returns.
 //!
 //! Each connection is single-threaded (its queue thread owns the QP/CQ/MR
-//! pool); the harness routes connections to queue threads by qid
-//! ([`crate::rdma::transport`]). Completions are reaped reactor-driven via
+//! pool); the harness routes connections to queue threads by the `Route`
+//! the transport derives from the qid ([`crate::rdma::transport`],
+//! [`crate::target::route_of`]). Completions are reaped reactor-driven via
 //! [`crate::rdma::cq`].
 
 use std::cell::RefCell;

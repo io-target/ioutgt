@@ -37,7 +37,7 @@ fn runtime_namespace_add_remove_with_aer() {
     let socket = std::env::temp_dir().join(format!("ioutgt-ctl-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
@@ -156,7 +156,7 @@ fn list_controller_reports_queues_and_namespaces() {
     let socket = std::env::temp_dir().join(format!("ioutgt-lsctrl-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
@@ -246,9 +246,6 @@ fn list_controller_reports_queues_and_namespaces() {
     panic!("controller not reaped after disconnect");
 }
 
-/// `LIST_CONTROLLER` reports the controller's live KATO: a Set Features
-/// KATO after Connect shows up there (and in Get Features), not the
-/// value granted at Connect.
 /// The `GET_STATS` top-level shape (and the per-queue `cntlid` key) is
 /// wire format: the VM scripts and external tooling parse it.
 #[test]
@@ -256,7 +253,7 @@ fn get_stats_top_level_keys_are_stable() {
     let socket = std::env::temp_dir().join(format!("ioutgt-statskeys-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
@@ -292,12 +289,15 @@ fn get_stats_top_level_keys_are_stable() {
     );
 }
 
+/// `LIST_CONTROLLER` reports the controller's live KATO: a Set Features
+/// KATO after Connect shows up there (and in Get Features), not the
+/// value granted at Connect.
 #[test]
 fn list_controller_reports_updated_kato() {
     let socket = std::env::temp_dir().join(format!("ioutgt-kato-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
@@ -330,7 +330,7 @@ fn get_stats_counts_ios_and_folds_retired() {
     let socket = std::env::temp_dir().join(format!("ioutgt-stat-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());
@@ -500,7 +500,7 @@ fn get_stats_fixed_bufs_free_returns_to_baseline() {
     let socket = std::env::temp_dir().join(format!("ioutgt-fixb-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
 
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 5;
     // IO pools default to zero bytes (nothing to register); give them an arena.
@@ -567,10 +567,10 @@ const NQN_B: &str = "nqn.2026-06.io.ioutgt:scope-b";
 fn two_subsystem_target(tag: &str) -> (std::path::PathBuf, std::net::SocketAddr) {
     let socket = std::env::temp_dir().join(format!("ioutgt-{tag}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN_A, 16);
-    let mut second = config.subsystems[0].clone();
+    let mut config = ioutgt_nvme::config::single_memory(NQN_A, 16);
+    let mut second = config.proto.subsystems[0].clone();
     second.nqn = NQN_B.into();
-    config.subsystems.push(second);
+    config.proto.subsystems.push(second);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
     config.control_socket = Some(socket.clone());

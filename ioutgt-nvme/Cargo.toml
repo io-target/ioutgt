@@ -26,7 +26,7 @@ path = "src/main.rs"
 
 [dependencies]
 ioutgt-backend = { workspace = true }
-# Shared backend builder + JSON config (memory/null/file), the transport-neutral
+# Shared backend builder + JSON config (memory/null/file), the protocol-neutral
 # queue-thread pool / control-loop / control API: both transports plug into the
 # harness as `Transport` impls, and the CLI is shared.
 ioutgt-control = { workspace = true }
@@ -40,6 +40,9 @@ ioutgt-uring = { workspace = true }
 clap = { workspace = true }
 crc32c = { workspace = true }
 libc = { workspace = true }
+# The nvmetcli config loader and the control ops parse JSON.
+serde = { workspace = true }
+serde_json = { workspace = true }
 # `rt`/`macros`/`sync` serve both transports (the RDMA reap loop's `select!`,
 # stop `Notify`, and the CM-thread mpsc/oneshot bridge); `net`/`io-util`/`time`
 # are the TCP control-thread handshake.
@@ -58,8 +61,6 @@ rdma-mummy-sys = { workspace = true, optional = true }
 os_socketaddr = { version = "0.2", optional = true }
 
 [dev-dependencies]
-# The control-socket integration test parses JSON responses.
-serde_json = { workspace = true }
 # The nvmetcli-config test spawns a target from a written config file.
 tempfile = { workspace = true }
 

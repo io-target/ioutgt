@@ -2,10 +2,13 @@
 //!
 //! Runs on the shared `ioutgt-harness` queue-thread pool (admin thread + N IO
 //! threads, CPU-pinned), with the runtime control socket (`ctl`/`list`/`stat`
-//! served by the harness). `--transport` picks the wire transport; TCP-only
-//! knobs (digests, `--send-zc`, `--recv-buf-mb`) are rejected with RDMA.
+//! served by the harness with the NVMe ops). `--transport` picks the wire
+//! transport; TCP-only knobs (digests, `--send-zc`, `--recv-buf-mb`) are
+//! rejected with RDMA.
 
-use ioutgt_harness::client::{ctl, list_target, stat_target};
+use ioutgt_harness::client::ctl;
+use ioutgt_nvme::client::{list_target, stat_target};
+use ioutgt_nvme::config;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -231,25 +234,24 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let mut config =
-        ioutgt_harness::TargetConfig::single_memory(&args.subsys_nqn, args.mem_size_mb);
-    config.listen = args.listen;
-    config.io_threads = args.io_threads;
-    config.allow_hdgst = !args.no_hdgst;
-    config.allow_ddgst = !args.no_ddgst;
-    config.pin_threads = !args.no_pin;
-    config.send_zc = args.send_zc;
-    config.poll = args.poll;
-    config.io_queue_size = args.io_queue_size;
-    config.queue_buf_bytes = args.queue_buf_mb.saturating_mul(1024 * 1024);
-    config.recv_buf_bytes = args.recv_buf_mb.saturating_mul(1024 * 1024);
-    config.idle_teardown = (args.idle_teardown_secs != 0)
+    let mut cfg = config::single_memory(&args.subsys_nqn, args.mem_size_mb);
+    cfg.listen = args.listen;
+    cfg.io_threads = args.io_threads;
+    cfg.pin_threads = !args.no_pin;
+    cfg.queue_buf_bytes = args.queue_buf_mb.saturating_mul(1024 * 1024);
+    cfg.idle_teardown = (args.idle_teardown_secs != 0)
         .then(|| std::time::Duration::from_secs(args.idle_teardown_secs));
-    config.control_socket = Some(
+    cfg.control_socket = Some(
         args.control_socket
             .unwrap_or_else(|| default_control_socket(args.transport)),
     );
-    config.subsystems[0].namespaces[0].backend = match args.backend.as_str() {
+    cfg.proto.allow_hdgst = !args.no_hdgst;
+    cfg.proto.allow_ddgst = !args.no_ddgst;
+    cfg.proto.send_zc = args.send_zc;
+    cfg.proto.poll = args.poll;
+    cfg.proto.io_queue_size = args.io_queue_size;
+    cfg.proto.recv_buf_bytes = args.recv_buf_mb.saturating_mul(1024 * 1024);
+    cfg.proto.subsystems[0].namespaces[0].backend = match args.backend.as_str() {
         "memory" => ioutgt_control::config::BackendConfig::Memory {
             size_mb: args.mem_size_mb,
         },
@@ -262,15 +264,15 @@ fn main() -> std::io::Result<()> {
     // replacing the flag-built ones); engine flags above still apply.
     if let Some(path) = &args.config {
         let transport_type = match args.transport {
-            Transport::Tcp => ioutgt_harness::TransportType::Tcp,
-            Transport::Rdma => ioutgt_harness::TransportType::Rdma,
+            Transport::Tcp => ioutgt_core::subsystem::TransportType::Tcp,
+            Transport::Rdma => ioutgt_core::subsystem::TransportType::Rdma,
         };
-        config.apply_file(path, transport_type)?;
+        config::apply_file(&mut cfg, path, transport_type)?;
     }
     let (addr, name) = match args.transport {
-        Transport::Tcp => (ioutgt_nvme::tcp::spawn_target(config)?, "ioutgt"),
+        Transport::Tcp => (ioutgt_nvme::tcp::spawn_target(cfg)?, "ioutgt"),
         #[cfg(feature = "rdma")]
-        Transport::Rdma => (ioutgt_nvme::rdma::spawn_target(config)?, "ioutgt-nvme-rdma"),
+        Transport::Rdma => (ioutgt_nvme::rdma::spawn_target(cfg)?, "ioutgt-nvme-rdma"),
         // `validate` exits before we get here without the feature.
         #[cfg(not(feature = "rdma"))]
         Transport::Rdma => unreachable!("rejected by validate"),

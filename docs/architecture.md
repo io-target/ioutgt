@@ -25,9 +25,10 @@ One process serves one port (N subsystems):
 
 ```text
 process
-├── "ioutgt-control"   Tokio current-thread: accept, handshake → qid,
-│                      UDS control plane; routes qid 0 → admin,
-│                      qid n → IO thread (n-1) % N
+├── "ioutgt-control"   Tokio current-thread: accept, handshake → Route,
+│                      UDS control plane; routes Admin → admin,
+│                      Io(n) → IO thread n % N, Any → round-robin
+│                      (NVMe: qid 0 → Admin, qid n → Io(n-1))
 ├── "ioutgt-admin"     own ring; admin queues of all controllers;
 │                      never pinned
 └── "ioutgt-io0..N-1"  own ring, slots, buffers; pinned per §10
@@ -64,9 +65,9 @@ ioutgt-    │ send loops                   │  │ reap loop, --poll          
 nvme       │ --transport tcp              │  │ --transport rdma (feature)    │
 package)   └──────────────────────────────┘  └───────────────────────────────┘
 harness    ┌─────────────────────────────────────────────────────────────────┐
-           │ ioutgt-harness — config, spawn(), queue-thread pool,            │
-           │ control loop + ctl/list/stat client (Transport-                 │
-           │ generic; the one binary is a thin wrapper)                      │
+           │ ioutgt-harness — TargetConfig<P>, spawn(), Route, queue-thread  │
+           │ pool, control loop + ctl client (generic over Transport and its │
+           │ Config/Port/Event; names no NVMe type)                          │
            └─────────────────────────────────────────────────────────────────┘
 config     ┌─────────────────────────────────────────────────────────────────┐
            │ ioutgt-control — protocol-neutral UDS JSON control server       │
@@ -99,9 +100,9 @@ leaves     ┌───────────────────┐  ┌�
 
 | Crate | Role | Depends on |
 |-------|------|------------|
-| [`ioutgt-harness`](../crates/ioutgt-harness) | `spawn()`, queue-thread pool, control loop, `ctl`/`list`/`stat` client | core, backend, control, cpus, uring |
-| [`ioutgt-control`](../crates/ioutgt-control) | protocol-neutral UDS JSON control server (`server`: `CtlOps`, `GET_STATS`) + `BackendConfig`; the NVMe ops, target-model config and nvmetcli parser are staged in `ioutgt-harness::nvme` | core, backend |
-| [`ioutgt-nvme`](../ioutgt-nvme) | the NVMe package: sans-IO codec + NVMe command execution, the `tcp` and `rdma` (default feature) transport modules, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) | core, cpus, uring, queue, stream, backend, control, harness |
+| [`ioutgt-harness`](../crates/ioutgt-harness) | protocol-neutral `spawn()`, `TargetConfig<P>`, `Transport` trait + `Route`, queue-thread pool, control loop, `fork_per_port`, `ctl` client | core, control, cpus, uring |
+| [`ioutgt-control`](../crates/ioutgt-control) | protocol-neutral UDS JSON control server (`server`: `CtlOps`, `GET_STATS`) + `BackendConfig` | core, backend |
+| [`ioutgt-nvme`](../ioutgt-nvme) | the NVMe package: sans-IO codec + NVMe command execution; the NVMe side of the harness (`config`: `NvmeConfig` + nvmetcli loader `nvmet`; `target`: port model `NvmePort`, control ops, qid routing; `client`: `list`/`stat` renderers); the `tcp` and `rdma` (default feature) transport modules, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) | core, cpus, uring, queue, stream, backend, control, harness |
 | [`ioutgt-backend`](../crates/ioutgt-backend) | storage backends (`AnyBackend`) | core, uring |
 | [`ioutgt-queue`](../crates/ioutgt-queue) | queue lifetime `Queue<C, W>`: install + pool-arena registration, one task per slot, drain-or-leak teardown | core, uring |
 | [`ioutgt-stream`](../crates/ioutgt-stream) | gather/ZC send `StreamSender`, buffered recv `StreamReader` | core, uring |
@@ -111,7 +112,10 @@ leaves     ┌───────────────────┐  ┌�
 
 - `ioutgt-core` (protocol-neutral engine + target model) and
   `ioutgt-uring` (pure IO, no protocol) are opposite on purpose. The
-  model lives in core, so harness and control never depend on NVMe code.
+  structural model (subsystems, namespaces, registry) lives in core, but
+  only `ioutgt-nvme` names it: the harness reaches protocol state only
+  through its `Transport`'s associated types (`Config`, `Port`, `Event`),
+  and control only through `CtlOps`.
 - `ioutgt-queue` and `ioutgt-stream` hold what the transports share and
   know no protocol either: `Queue<C, W>` is generic over the command and
   send-work types, and `StreamSender` is driven by transport closures.
@@ -128,31 +132,42 @@ leaves     ┌───────────────────┐  ┌�
 
 ### 3.1 Assembly: what the harness `spawn()` wires up
 
-`main()` parses flags (and optional `--config`), then calls
-`spawn_target()` ([`tcp/mod.rs`](../ioutgt-nvme/src/tcp/mod.rs)): a
-`--send-zc` kernel probe plus `ioutgt_harness::spawn::<TcpTransport>()`.
+`main()` parses flags (and optional `--config`) into an
+`ioutgt_nvme::TargetConfig` (`ioutgt_harness::TargetConfig<NvmeConfig>`:
+engine knobs plus `proto: NvmeConfig`), then calls `spawn_target()`
+([`tcp/mod.rs`](../ioutgt-nvme/src/tcp/mod.rs)): a `--send-zc` kernel
+probe plus `ioutgt_harness::spawn::<TcpTransport>()`.
 `rdma::spawn_target()` ([`rdma/mod.rs`](../ioutgt-nvme/src/rdma/mod.rs))
-passes `RdmaTransport` through the same `Transport` trait.
+passes `RdmaTransport` through the same `Transport` trait. Both set
+`Config = NvmeConfig`, `Port = NvmePort`, `Event = CtrlEvent`,
+`OWNER_KEY = "cntlid"`, and delegate `build_port`/`ctl_ops` to
+[`target.rs`](../ioutgt-nvme/src/target.rs).
 
 ```text
 spawn::<T>() → thread "ioutgt-control" → control_loop::<T>():
-  Registry::new(cntlid range); T::bind(); build_port();
-  spawn_control_api()
+  T::bind(); T::build_port()     NVMe: port model + Registry::new(cntlid range)
+  spawn_control_api()            CtlState { T::ctl_ops(port, notify, groups), stats }
   loop select!
    ├─ T::accept() → handle_accept():
    │    ensure_pool_up()        build admin + N IO threads if down
    │    active += 1             reject past MAX_CONNECTIONS (256)
-   │    spawn T::handshake(raw, …, ConnPermit) → (qid, conn)
-   │    qid 0 → admin mailbox   qid n → io[(n-1) % N] mailbox
+   │    spawn T::handshake(raw, cfg, port, ConnPermit) → (Route, conn)
+   │    Admin → admin mailbox   Io(n) → io[n % N]   Any → io[next++ % N]
    └─ idle.tick() → teardown the pool after the grace window
 
 queue thread: QueueRuntime (own ring), loop mailbox.recv():
   Conn      → spawn_local(T::run_queue(conn, on_ctx))
-  Stats     → snapshot own counters, reply
-  Event     → offer a CtrlEvent to live admin connections (admin thread);
-              each filters at delivery (NsChanged: only the edited subsystem)
+  Stats     → snapshot own counters (owner id under T::OWNER_KEY), reply
+  Event     → offer a T::Event (NVMe: CtrlEvent) to live admin connections
+              (admin thread); each filters at delivery (NsChanged: only the
+              edited subsystem)
   Shutdown  → return (ring drops)
 ```
+
+`next`, the `Route::Any` cursor, is a `Cell` owned by the control loop and
+shared by `Rc` with the handshake tasks (all `spawn_local` on the control
+thread). NVMe never returns `Any`: `target::route_of` maps qid 0 →
+`Admin`, qid n → `Io(n - 1)`.
 
 **Lazy pool, idle teardown.** `senders: Mutex<Option<PoolSenders>>`
 says whether the pool is up (`None` = down). It is control-plane only.
@@ -188,11 +203,12 @@ says whether the pool is up (`None` = down). It is control-plane only.
   unresponsive"). A thread that dies after startup is not respawned;
   the pool is rebuilt only after an idle teardown (no connections for
   the idle grace, 30 s by default). While any connection stays up (or
-  with `--idle-teardown-secs 0`), qids routed to the dead thread keep
-  being refused with a logged close, and `GET_STATS` reports the thread
-  as unresponsive.
-- While down: a stats query returns zeros (never blocks); a controller
-  event (e.g. a namespace change) is a no-op (the edit is already in the port model).
+  with `--idle-teardown-secs 0`), connections routed to the dead thread
+  keep being refused with a logged close, and `GET_STATS` reports the
+  thread as unresponsive.
+- While down: a stats query returns zeros (never blocks); a protocol
+  event (e.g. an NVMe namespace change) is a no-op (the edit is already
+  in the port model).
 
 ### 3.2 Queue thread: the per-connection task set
 
@@ -218,13 +234,13 @@ each other; they meet only in the queue:
 
 | Seam | What crosses it |
 |------|-----------------|
-| harness → transport | `T::handshake`, `T::run_queue(conn, on_ctx)` (`on_ctx` registers per-connection stats) |
+| harness → transport | `T::build_port` (once per bind), `T::ctl_ops`, `T::handshake → (Route, Conn)`, `T::run_queue(conn, on_ctx)` (`on_ctx` registers per-connection stats and the admin connection's event link) |
 | transport → uring | op futures, mailbox |
 | transport → core | `QueueCore<Sqe>` / `SlotArray` API; send work type (`SendWork`) is transport-owned |
 | transport → queue | `Queue::install`, `start(exec)`, `spawn_sender` (TCP), `shutdown(unwedge, R)`, where `unwedge` is called with `Unwedge::Signal`, then `Unwedge::Abort` if the sender is stuck; `R` is the transport's resources (socket or verbs side, plus its `ConnPermit`) |
 | tcp → stream | `StreamSender` / `StreamReader`, driven by transport closures |
 | nvme → backend | `Backend` trait behind `Arc<Namespace>` |
-| control → core | `Registry`, `Subsystem` add/remove; `GET_STATS` via harness `StatsSource` closures over the mailboxes |
+| control → protocol | `CtlOps::handle` / `stats_extra` (NVMe: `NvmeCtl` → `Registry`, `Subsystem` add/remove); `GET_STATS` via harness `StatsSource` closures over the mailboxes |
 | transport → nvme | `dispatch::execute` + codec types; the codec does no IO, the reactor never sees a PDU |
 
 ## 4. Reactor: io_uring under Tokio current-thread
@@ -256,13 +272,27 @@ and proven; only the wait primitive needed replacing).
 
 ## 5.1 Transport contract
 
+A transport plugs into the harness as an `ioutgt_harness::Transport`.
+Besides the connection hooks (`bind`, `accept`, `handshake`,
+`run_queue`), it names its protocol's state, so the harness itself
+stays protocol-neutral: `Config` (carried in `TargetConfig::proto`),
+`Port` (built once per bind by `build_port`, shared by every
+connection), `Event` (control thread → admin thread, offered to each
+admin connection's `CtrlLink`), `ctl_ops` (the protocol's `CtlOps`), and
+`OWNER_KEY` (the `GET_STATS` per-queue key for `QueueStats::owner`;
+NVMe: `"cntlid"`). The two NVMe transports share all of these through
+`ioutgt-nvme`'s `config` and `target` modules.
+
 A transport supplies six pieces (authoritative statement):
 
 1. **Setup** (control thread): handshake far enough to learn the
-   routing key, then mail the connection. NVMe/TCP reads qid from the
-   first Connect capsule; NVMe/RDMA from the CM CONNECT_REQUEST private
-   data. Both route qid 0 → admin, qid n → `(n-1) % N`. NBD has no qid
-   and would route round-robin. Admission uses `ConnPermit`.
+   routing key, then return a `Route`; the harness mails the
+   connection: `Admin` to the admin thread, `Io(n)` to IO thread
+   `n % N`, `Any` to the next IO thread round-robin. NVMe/TCP reads
+   qid from the first Connect capsule; NVMe/RDMA from the CM
+   CONNECT_REQUEST private data. Both route by `target::route_of`:
+   qid 0 → `Admin`, qid n → `Io(n - 1)`. NBD has no qid and would
+   return `Any`. Admission uses `ConnPermit`.
 2. **Install** (queue thread): create `SlotArray<C>` + `SendList<W>`
    and the protocol context; spawn one task per slot. All slot and
    buffer memory is allocated here, once, on the owning thread
@@ -467,9 +497,14 @@ never block.
 `ioutgt-control` owns the socket and `GET_STATS` (per-thread snapshots
 plus `leaked_connections`); any other op goes to the protocol's
 `CtlOps::handle`, and an op it does not know is answered `bad request:
-unknown op '<op>'`. The NVMe ops are `ioutgt-harness::nvme::ctl`
-(`NvmeCtl`), which also adds `controllers`, `controller_info` and
-`subsystems` to the `GET_STATS` reply.
+unknown op '<op>'`. The harness builds the server state from the
+transport (`Transport::ctl_ops`); the NVMe ops are `ioutgt-nvme`'s `ctl`
+module (`NvmeCtl`, built by `target::ctl_ops`), which also adds
+`controllers`, `controller_info` and `subsystems` to the `GET_STATS`
+reply. Each queue in a thread's `GET_STATS` snapshot reports its `qid`
+and its owner id under the transport's `OWNER_KEY` (`cntlid` for
+NVMe). The `list` and `stat` renderers are `ioutgt-nvme`'s `client`
+module, built on the harness's `ctl_request`.
 
 | Op | Effect |
 |----|--------|
@@ -484,12 +519,13 @@ their thread. `GET_STATS` sends a oneshot-reply message to each mailbox
 (500 ms timeout per thread); each thread snapshots, then clears if asked.
 
 **Config file**: `--config` takes kernel nvmet's schema (`nvmetcli
-save`, `/etc/nvmet/config.json`), parsed by `ioutgt-harness::nvme::nvmet` and
+save`, `/etc/nvmet/config.json`), parsed by `ioutgt_nvme::nvmet` and
 validated before any thread starts.
 
 - Each port of the binary's fabric gives a listen address. Several ports
-  → `TargetConfig::apply_file()` forks one process per port, before any
-  thread exists (fork is only safe single-threaded). The parent
+  → `ioutgt_nvme::config::apply_file()` forks one process per port
+  (`ioutgt_harness::fork_per_port`), before any thread exists (fork is
+  only safe single-threaded). The parent
   keeps the lowest portid and the socket path; children use
   `<socket>.port<id>`, disjoint cntlid ranges, and `PDEATHSIG`.
 - Subsystems carry host ACLs (checked at Connect), serial/model, and

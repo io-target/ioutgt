@@ -1,6 +1,7 @@
 //! NVMe/TCP implementation of the harness [`Transport`] seam: a `TcpListener`,
-//! the ICReq/ICResp + first-Connect handshake, and the TCP `run_queue`. An
-//! NVMe/RDMA transport implements the same trait in its own crate.
+//! the ICReq/ICResp + first-Connect handshake, and the TCP `run_queue`. The
+//! NVMe port state, control ops and qid routing are shared with the RDMA
+//! transport through [`crate::target`].
 
 use std::future::Future;
 use std::io;
@@ -8,12 +9,16 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use crate::TargetConfig;
+use crate::config::NvmeConfig;
+use crate::target::{self, NvmePort};
 use crate::tcp::connection::{ConnPermit, QueueConn, run_queue as tcp_run_queue};
 use crate::tcp::handshake::{accept_handshake, read_connect};
 use ioutgt_backend::AnyBackend;
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::{PortConfig, TransportType};
-use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, TargetConfig, Transport};
+use ioutgt_control::server::CtlOps;
+use ioutgt_core::CtrlEvent;
+use ioutgt_core::subsystem::TransportType;
+use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
 
 use crate::tcp::{CONNECT_DISABLE_SQFLOW, sqsize_cap};
 
@@ -25,10 +30,10 @@ impl Transport for TcpTransport {
     type Conn = QueueConn<AnyBackend>;
     type Raw = (tokio::net::TcpStream, SocketAddr);
     type Listener = tokio::net::TcpListener;
-
-    fn trtype() -> TransportType {
-        TransportType::Tcp
-    }
+    type Config = NvmeConfig;
+    type Port = NvmePort;
+    type Event = CtrlEvent;
+    const OWNER_KEY: &'static str = "cntlid";
 
     fn peer(raw: &Self::Raw) -> String {
         raw.1.to_string()
@@ -44,19 +49,30 @@ impl Transport for TcpTransport {
         listener.accept().await
     }
 
+    fn build_port(cfg: &TargetConfig, bound: SocketAddr) -> io::Result<Arc<NvmePort>> {
+        target::build_port(cfg, bound, TransportType::Tcp)
+    }
+
+    fn ctl_ops(
+        port: &Arc<NvmePort>,
+        notify: Box<dyn Fn(CtrlEvent) + Send + Sync>,
+        io_thread_groups: &[String],
+    ) -> Box<dyn CtlOps> {
+        target::ctl_ops(port, notify, io_thread_groups)
+    }
+
     async fn handshake(
         raw: Self::Raw,
         cfg: Arc<TargetConfig>,
-        port: Arc<PortConfig<AnyBackend>>,
-        registry: Arc<Registry>,
+        port: Arc<NvmePort>,
         permit: ConnPermit,
-    ) -> io::Result<(u16, Self::Conn)> {
+    ) -> io::Result<(Route, Self::Conn)> {
         let (mut stream, _peer) = raw;
         stream.set_nodelay(true)?;
         let negotiated = accept_handshake(
             &mut stream,
-            cfg.allow_hdgst,
-            cfg.allow_ddgst,
+            cfg.proto.allow_hdgst,
+            cfg.proto.allow_ddgst,
             crate::tcp::MAX_H2C_DATA,
         )
         .await?;
@@ -67,7 +83,7 @@ impl Transport for TcpTransport {
         // Enforce the advertised queue-size limit: each slot preallocates a
         // data buffer, so an oversized queue is a memory-amplification vector a
         // hostile host could exploit by ignoring the advertised ceiling.
-        let cap = sqsize_cap(qid, port.io_queue_size);
+        let cap = sqsize_cap(qid, port.port.io_queue_size);
         if !(2..=u32::from(cap)).contains(&entries) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -84,17 +100,17 @@ impl Transport for TcpTransport {
             #[allow(clippy::cast_possible_truncation)]
             sqsize: entries as u16,
             sqhd_disabled,
-            send_zc: cfg.send_zc,
+            send_zc: cfg.proto.send_zc,
             connect_sqe: first.sqe,
             connect_data: first.data,
-            port,
-            registry,
+            port: Arc::clone(&port.port),
+            registry: Arc::clone(&port.registry),
             permit,
         };
-        Ok((qid, conn))
+        Ok((target::route_of(qid), conn))
     }
 
-    fn run_queue(conn: Self::Conn, on_ctx: OnCtx) -> impl Future<Output = ()> {
+    fn run_queue(conn: Self::Conn, on_ctx: OnCtx<CtrlEvent>) -> impl Future<Output = ()> {
         // Adapt the harness callback: hand it the queue's stats and a
         // weak controller-event link instead of the dispatch context.
         tcp_run_queue(conn, |ctx| {

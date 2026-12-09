@@ -78,10 +78,10 @@ enum Gone {
 fn read_burst_then_gone(send_zc: bool, gone: Gone) -> Option<Duration> {
     // Pools leaked by an earlier case stay up for good: count from them.
     let base = pool_threads();
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 64);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    config.send_zc = send_zc;
+    config.proto.send_zc = send_zc;
     config.queue_buf_bytes = POOL;
     // The pool is reclaimed once no connection holds a permit for this
     // long: the observable for "every permit came back".

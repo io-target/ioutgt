@@ -61,10 +61,10 @@ fn wait_pool_gone(timeout: Duration) -> usize {
 /// with 128 KiB reads the host never reads back, then end the connection
 /// and require every permit back well inside the 10 s teardown budget.
 fn unacked_zc_teardown(queue_buf_bytes: usize) {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 64);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    config.send_zc = true;
+    config.proto.send_zc = true;
     config.queue_buf_bytes = queue_buf_bytes;
     // The pool is reclaimed once no connection holds a permit for this
     // long: the observable for "every permit came back".

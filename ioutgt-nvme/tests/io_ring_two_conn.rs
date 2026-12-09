@@ -190,11 +190,11 @@ fn drive_connection(addr: std::net::SocketAddr, cntlid: u16, generation: u8, ban
 /// corruption documented at the top of this file.
 #[test]
 fn two_connections_per_connection_ring_no_corruption() {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 2048);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 2048);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    config.recv_buf_bytes = 256 * 1024; // two 128 KiB sub-buffers
-    config.mem_write_delay_us = 300;
+    config.proto.recv_buf_bytes = 256 * 1024; // two 128 KiB sub-buffers
+    config.proto.mem_write_delay_us = 300;
     let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // Two independent controllers, each its own admin connection (kept alive

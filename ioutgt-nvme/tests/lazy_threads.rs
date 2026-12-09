@@ -31,7 +31,7 @@ fn pool_thread_names() -> Vec<String> {
 
 #[test]
 fn pool_spawns_lazily_on_first_connection() {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 2;
     let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");

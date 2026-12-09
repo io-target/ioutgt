@@ -31,9 +31,9 @@ pub mod recv;
 pub mod send;
 pub mod transport;
 
+use crate::TargetConfig;
 use transport::TcpTransport;
 
-pub use ioutgt_harness::TargetConfig;
 pub use recv::H2C_DIRECT_MIN;
 
 /// Connect CATTR bit 2: host requests SQ flow control disabled.
@@ -42,7 +42,7 @@ pub(in crate::tcp) const CONNECT_DISABLE_SQFLOW: u8 = 1 << 2;
 /// Start an NVMe/TCP target's control thread; returns the bound address (for
 /// ephemeral-port tests). Runs until the process exits.
 pub fn spawn_target(config: TargetConfig) -> io::Result<SocketAddr> {
-    if config.send_zc {
+    if config.proto.send_zc {
         // Opt-in experiment: refuse to start rather than silently
         // fall back to the copying path.
         let features = ioutgt_uring::probe()?;

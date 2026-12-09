@@ -21,7 +21,7 @@ use serde::Deserialize;
 
 use ioutgt_control::config::BackendConfig;
 
-use super::config::{NamespaceConfig, SubsystemConfig};
+use crate::config::{NamespaceConfig, SubsystemConfig};
 
 /// The target model one port yields: its listen address and exported
 /// subsystems. A config may define several ports for a fabric; each is
@@ -139,7 +139,7 @@ fn from_str(text: &str, trtype: TransportType) -> Result<Vec<NvmetTarget>, Strin
             };
             subsystems.push(subsys.to_config()?);
         }
-        super::config::validate_subsystems(&subsystems)?;
+        crate::config::validate_subsystems(&subsystems)?;
         targets.push(NvmetTarget {
             portid: port.portid,
             listen: SocketAddr::new(ip, svc),
@@ -183,12 +183,12 @@ impl Subsystem {
                 .attr
                 .get("serial")
                 .cloned()
-                .unwrap_or_else(super::config::default_serial),
+                .unwrap_or_else(crate::config::default_serial),
             model: self
                 .attr
                 .get("model")
                 .cloned()
-                .unwrap_or_else(super::config::default_model),
+                .unwrap_or_else(crate::config::default_model),
             // Kernel default: deny unless listed.
             allow_any_host: self.attr.get("allow_any_host").is_some_and(|v| v == "1"),
             allowed_hosts: self.allowed_hosts.clone(),

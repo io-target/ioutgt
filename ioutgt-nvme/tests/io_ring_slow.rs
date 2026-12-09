@@ -195,11 +195,11 @@ fn drive_connection(
 }
 
 fn run(recv_buf_bytes: usize, write_delay_us: u64, hdgst: bool, ddgst: bool) {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 1024);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 1024);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    config.recv_buf_bytes = recv_buf_bytes;
-    config.mem_write_delay_us = write_delay_us;
+    config.proto.recv_buf_bytes = recv_buf_bytes;
+    config.proto.mem_write_delay_us = write_delay_us;
     let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
 
     let mut admin = Client::handshake(addr, hdgst, ddgst);

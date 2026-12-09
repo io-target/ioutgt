@@ -405,13 +405,11 @@ name = "ioutgt-harness"
 version = "0.1.0"
 dependencies = [
  "core_affinity",
- "ioutgt-backend",
  "ioutgt-control",
  "ioutgt-core",
  "ioutgt-cpus",
  "ioutgt-uring",
  "libc",
- "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -434,6 +432,7 @@ dependencies = [
  "libc",
  "os_socketaddr",
  "rdma-mummy-sys",
+ "serde",
  "serde_json",
  "sideway",
  "tempfile",

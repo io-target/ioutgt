@@ -93,13 +93,20 @@ reap loop), plus `ioutgt-backend` and `ioutgt-control`. The one
 `ioutgt-nvme` binary (`--transport tcp|rdma`) assembles the target through
 `tcp::spawn_target()` / `rdma::spawn_target()` (`ioutgt-nvme/src/tcp/mod.rs`,
 `ioutgt-nvme/src/rdma/mod.rs`), running on the shared `ioutgt-harness`
-queue-thread pool. The last leaf,
+queue-thread pool. The harness is protocol-neutral: it is generic over a
+`Transport` that names its protocol's `Config` (in `TargetConfig<P>`'s
+`proto`), per-bind `Port` state, admin-thread `Event` and `CtlOps`; the
+NVMe side (`NvmeConfig` + nvmetcli loader, the port model `NvmePort`,
+control ops, `list`/`stat` renderers) lives in `ioutgt-nvme`'s
+`config`/`nvmet`/`target`/`ctl`/`client` modules. The last leaf,
 `ioutgt-cpus`, provides locality-aware even CPU grouping (`spread_cpus`)
 for topology-aware IO-thread pinning (used only by the binaries).
 
 Threading: a control thread on plain Tokio does accept + ICReq handshake
-+ first-Connect parse, then routes the socket by qid to a pinned queue
-thread (qid 0 → admin thread, qid n → io thread `(n-1) % N`). Each queue
++ first-Connect parse, then routes the connection to a pinned queue
+thread by the `Route` the handshake returns (`Admin`, `Io(n)` → io thread
+`n % N`, `Any` → round-robin); NVMe maps qid 0 → admin thread, qid n →
+io thread `(n-1) % N`. Each queue
 thread runs its own io_uring (`SINGLE_ISSUER | DEFER_TASKRUN`) under a
 Tokio current-thread runtime with no Tokio IO driver; the reactor hooks
 `on_thread_park` so idle waits become one `submit_and_wait` syscall.

@@ -53,7 +53,7 @@ fn connect_admin(addr: std::net::SocketAddr) -> Client {
 
 #[test]
 fn pool_reclaimed_after_idle_then_respawned() {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 16);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 2;
     // Short grace so the test is fast (production default is 30s).

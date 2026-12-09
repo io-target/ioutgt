@@ -40,10 +40,10 @@ fn cap_memlock() {
 
 #[test]
 fn zc_mixed_batch_real_and_fallback_notifs() {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 64);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 64);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    config.send_zc = true;
+    config.proto.send_zc = true;
     let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // The queue-thread pool (and its io_uring rings) spawns lazily on the

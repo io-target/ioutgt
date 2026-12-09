@@ -1,6 +1,7 @@
 //! NVMe control ops (`ADD_NAMESPACE`, `REMOVE_NAMESPACE`,
 //! `LIST_NAMESPACE`, `LIST_CONTROLLER`) and the NVMe fields of
-//! `GET_STATS`, plugged into the neutral server as [`CtlOps`].
+//! `GET_STATS`, plugged into the neutral server as [`CtlOps`] (built by
+//! [`crate::target::ctl_ops`]).
 //!
 //! Namespace mutations go through the subsystem's versioned table (IO
 //! threads pick them up via their generation caches) and nudge
@@ -59,6 +60,8 @@ pub struct NvmeCtl {
     pub io_thread_groups: Vec<String>,
 }
 
+/// The ops [`NvmeCtl`] claims; each names an [`NvmeRequest`] variant
+/// (kept in step by `ops_name_every_request_variant`).
 const OPS: &[&str] = &[
     "ADD_NAMESPACE",
     "REMOVE_NAMESPACE",
@@ -262,5 +265,35 @@ impl NvmeCtl {
             }],
             "controllers": controllers,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NvmeRequest, OPS};
+
+    /// `OPS` and the `NvmeRequest` variants cannot drift: every name in
+    /// `OPS` is a variant (a bare `{"op": name}` parses, or fails only
+    /// for a missing field), and serde's list of expected variants is
+    /// exactly `OPS`.
+    #[test]
+    fn ops_name_every_request_variant() {
+        for op in OPS {
+            if let Err(err) = serde_json::from_value::<NvmeRequest>(serde_json::json!({ "op": op }))
+            {
+                assert!(err.to_string().starts_with("missing field"), "{op}: {err}");
+            }
+        }
+        let err = serde_json::from_value::<NvmeRequest>(serde_json::json!({ "op": "NO_SUCH_OP" }))
+            .unwrap_err()
+            .to_string();
+        let expected: Vec<String> = OPS.iter().map(|op| format!("`{op}`")).collect();
+        assert_eq!(
+            err,
+            format!(
+                "unknown variant `NO_SUCH_OP`, expected one of {}",
+                expected.join(", ")
+            )
+        );
     }
 }

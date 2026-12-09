@@ -1,72 +1,66 @@
-//! Transport-neutral NVMe-oF target harness.
+//! Protocol-neutral target harness.
 //!
 //! Spawns the control thread and wires connection handoff into the
 //! queue-thread pool (admin thread + N IO threads), which is itself spawned
 //! lazily on the first accepted connection. The pool, control API, stats, CPU
-//! pinning, and idle teardown are all transport-neutral: they are generic over
-//! a [`Transport`], which supplies the connection source (bind / accept /
-//! handshake) and the per-queue driver (`run_queue`). A frontend instantiates
+//! pinning, and idle teardown know nothing of the protocol they serve: they
+//! are generic over a [`Transport`], which supplies the connection source
+//! (bind / accept / handshake, ending in a [`Route`]), the per-queue driver
+//! (`run_queue`), and the protocol's shared state — its configuration
+//! ([`TargetConfig::proto`]), the per-bind port state, its control ops, and
+//! its control-thread → admin-thread event type. A frontend instantiates
 //! [`spawn`] with its transport (e.g. NVMe/TCP or NVMe/RDMA).
 
 pub mod client;
-pub mod nvme;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use ioutgt_backend::AnyBackend;
-use ioutgt_control::config::BackendConfig;
-use ioutgt_control::server::{CtlState, build_backend};
-use ioutgt_core::CtrlEvent;
+use ioutgt_control::server::{CtlOps, CtlState, StatsSource};
 use ioutgt_core::permit::ConnPermit;
 use ioutgt_core::queue::{QueueStats, QueueStatsSnapshot};
-use ioutgt_core::registry::Registry;
-pub use ioutgt_core::subsystem::TransportType;
-use ioutgt_core::subsystem::{Namespace, PortConfig, Subsystem};
 use ioutgt_cpus::{CpuTopology, spread_cpus};
 use ioutgt_uring::mailbox::{Mailbox, MailboxSender, mailbox};
 use ioutgt_uring::{QueueRuntime, RingConfig};
-use nvme::config::{NamespaceConfig, SubsystemConfig};
-use nvme::ctl::NvmeCtl;
-use nvme::nvmet::NvmetTarget;
 use tracing::{error, info, warn};
 
 /// What a connection reports to its queue thread once its dispatch state
 /// exists. Built by the transport's `run_queue` from its per-connection
-/// context; the harness never sees that context itself.
-pub struct ConnHandles {
+/// context; the harness never sees that context itself. `E` is the
+/// transport's [`Transport::Event`].
+pub struct ConnHandles<E> {
     /// The queue's lifetime stats, recorded for GET_STATS aggregation.
     pub stats: Rc<QueueStats>,
-    /// Controller-event link for this connection (a no-op on
-    /// connections without async events, e.g. IO queues — those never
-    /// reach the admin thread's link list anyway).
-    pub events: CtrlLink,
+    /// Event link for this connection (a no-op on connections without
+    /// async events, e.g. IO queues — those never reach the admin
+    /// thread's link list anyway).
+    pub events: CtrlLink<E>,
 }
 
-/// A connection's controller-event link: a side-effect-free liveness
-/// probe (so the pool can prune dead entries without delivering events)
-/// plus the delivery itself. The connection filters events itself (e.g.
-/// by subsystem) when they are delivered.
-pub struct CtrlLink {
+/// A connection's event link: a side-effect-free liveness probe (so the
+/// pool can prune dead entries without delivering events) plus the
+/// delivery itself. The connection filters events itself (e.g. an NVMe
+/// controller by subsystem) when they are delivered.
+pub struct CtrlLink<E> {
     /// `true` while the connection is alive; no side effects.
     pub alive: Box<dyn Fn() -> bool>,
     /// Deliver an event (a no-op once dead, or if it does not concern
     /// this connection).
-    pub deliver: Box<dyn Fn(&CtrlEvent)>,
+    pub deliver: Box<dyn Fn(&E)>,
 }
 
 /// Install callback, run once a connection's dispatch context exists: the admin
-/// thread keeps the connection's controller-event link, and every thread
-/// records the queue's stats handle. Boxed so the generic pool can hand it to a
+/// thread keeps the connection's event link, and every thread records the
+/// queue's stats handle. Boxed so the generic pool can hand it to a
 /// transport's `run_queue` without the pool being generic over the closure.
-pub type OnCtx = Box<dyn FnOnce(ConnHandles)>;
+pub type OnCtx<E> = Box<dyn FnOnce(ConnHandles<E>)>;
 
 /// Which queue thread serves a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,10 +73,11 @@ pub enum Route {
     Any,
 }
 
-/// A fabric transport. All methods are associated (the implementing type is a
-/// ZST marker); the harness threads `Self::Conn` through the queue-thread pool
-/// and mailbox. Connection-source methods run on the control thread's
-/// `LocalSet` (non-`Send` futures are fine); `run_queue` runs on a queue thread.
+/// A target transport: one protocol over one fabric. All methods are
+/// associated (the implementing type is a ZST marker); the harness threads
+/// `Self::Conn` through the queue-thread pool and mailbox. Connection-source
+/// methods run on the control thread's `LocalSet` (non-`Send` futures are
+/// fine); `run_queue` runs on a queue thread.
 pub trait Transport: 'static {
     /// Everything a queue thread needs to run one connection. Sent across the
     /// mailbox to the queue thread, so it must be `Send`.
@@ -92,10 +87,14 @@ pub trait Transport: 'static {
     type Raw;
     /// The bound listening endpoint.
     type Listener;
-
-    /// Transport type recorded in the served port model (discovery log entries,
-    /// `LIST_CONTROLLER`).
-    fn trtype() -> TransportType;
+    /// Protocol configuration carried in `TargetConfig::proto`.
+    type Config: Clone + Send + 'static;
+    /// Protocol state built once per bind and shared by every connection.
+    type Port: Send + Sync + 'static;
+    /// Control-thread → admin-thread event.
+    type Event: Clone + Send + 'static;
+    /// JSON key under which `QueueStats::owner` is reported per queue.
+    const OWNER_KEY: &'static str;
 
     /// A short, human-readable description of the connection's peer (the TCP
     /// peer address, the RDMA source address), for accept-path diagnostics —
@@ -104,158 +103,83 @@ pub trait Transport: 'static {
 
     /// Bind the listening endpoint; returns the listener and the actual bound
     /// address (an ephemeral port resolves to the real one).
-    fn bind(cfg: &TargetConfig) -> impl Future<Output = io::Result<(Self::Listener, SocketAddr)>>;
+    fn bind(
+        cfg: &TargetConfig<Self::Config>,
+    ) -> impl Future<Output = io::Result<(Self::Listener, SocketAddr)>>;
 
     /// Accept one raw connection. Used inside a `select!`, so it must be cancel-safe.
     fn accept(listener: &Self::Listener) -> impl Future<Output = io::Result<Self::Raw>>;
 
-    /// Complete the fabric handshake, yielding the queue id (for routing to a
-    /// queue thread) and the queue `Conn`. Spawned per connection so a slow or
-    /// hostile handshake never blocks [`Transport::accept`].
+    /// Build the protocol's port state once the listener is bound; `bound` is
+    /// its actual local address (an ephemeral port resolved to the real one).
+    fn build_port(
+        cfg: &TargetConfig<Self::Config>,
+        bound: SocketAddr,
+    ) -> io::Result<Arc<Self::Port>>;
+
+    /// The protocol's control-socket ops. `notify` hands an event to the admin
+    /// thread (a no-op while the pool is down); `io_thread_groups` is each IO
+    /// thread's online CPU group as a kernel cpulist (`"*"` when unpinned).
+    fn ctl_ops(
+        port: &Arc<Self::Port>,
+        notify: Box<dyn Fn(Self::Event) + Send + Sync>,
+        io_thread_groups: &[String],
+    ) -> Box<dyn CtlOps>;
+
+    /// Complete the handshake, yielding where to route the connection and
+    /// the queue `Conn`. Spawned per connection so a slow or hostile
+    /// handshake never blocks [`Transport::accept`].
     fn handshake(
         raw: Self::Raw,
-        cfg: Arc<TargetConfig>,
-        port: Arc<PortConfig<AnyBackend>>,
-        registry: Arc<Registry>,
+        cfg: Arc<TargetConfig<Self::Config>>,
+        port: Arc<Self::Port>,
         permit: ConnPermit,
-    ) -> impl Future<Output = io::Result<(u16, Self::Conn)>>;
+    ) -> impl Future<Output = io::Result<(Route, Self::Conn)>>;
 
     /// Drive one queue connection to completion on the queue thread. `on_ctx`
     /// runs once the dispatch context exists.
-    fn run_queue(conn: Self::Conn, on_ctx: OnCtx) -> impl Future<Output = ()>;
+    fn run_queue(conn: Self::Conn, on_ctx: OnCtx<Self::Event>) -> impl Future<Output = ()>;
 }
 
-/// Target configuration. Built from CLI flags — optionally overlaid
-/// with an nvmetcli-format file ([`TargetConfig::apply_file`]) — or
-/// [`TargetConfig::single_memory`] in tests.
+/// Target configuration: the engine knobs the harness owns, plus the
+/// protocol's own configuration in [`TargetConfig::proto`].
 #[derive(Debug, Clone)]
-#[allow(missing_docs)]
-pub struct TargetConfig {
+pub struct TargetConfig<P> {
+    /// Listen address.
     pub listen: SocketAddr,
     /// Number of IO queue threads (in addition to the admin thread).
     pub io_threads: usize,
-    pub allow_hdgst: bool,
-    pub allow_ddgst: bool,
     /// Pin each IO queue thread to one CPU of its `spread_cpus`
     /// group (disable in tests).
     pub pin_threads: bool,
-    /// Busy-poll the transport's completion sources on the IO queue threads
-    /// instead of sleeping on events (`--poll`): trades one core per IO
-    /// thread for per-IO latency. Transport-interpreted; TCP ignores it.
-    pub poll: bool,
-    /// Zero-copy sends (SENDMSG_ZC) with notification-gated buffer
-    /// reuse.
-    pub send_zc: bool,
-    /// Advertised IO MAXCMD ceiling (entries): the maximum IO queue
-    /// depth the host may use. The admin queue is unaffected.
-    pub io_queue_size: u16,
     /// Per-IO-queue data-buffer pool size in bytes (slots lease on demand).
     pub queue_buf_bytes: usize,
-    /// Per-CONNECTION receive-ring size in bytes (`0` = ring off; the classic
-    /// per-recv scratch buffer is used). When non-zero and supported, each IO
-    /// connection owns a provided-buffer ring of this size and recv draws from
-    /// it (zero-copy receive); memory scales as (connections × this).
-    pub recv_buf_bytes: usize,
     /// Unix socket path for the runtime control API.
-    pub control_socket: Option<std::path::PathBuf>,
+    pub control_socket: Option<PathBuf>,
     /// Tear the queue-thread pool down after this long with zero active
     /// connections, respawning it on the next connect; `None` keeps the
     /// pool alive for the process lifetime once spawned.
     pub idle_teardown: Option<Duration>,
-    /// Subsystems served on this port.
-    pub subsystems: Vec<SubsystemConfig>,
-    /// Allocatable cntlid slice, inclusive. Multi-port configs give
-    /// each port process a disjoint slice (see
-    /// [`TargetConfig::apply_file`]); single-port targets own the full
-    /// spec range.
-    pub cntlid_range: (u16, u16),
-    /// Test-only: artificial per-write delay (microseconds) injected into
-    /// memory-backed namespaces, emulating a slow real disk so recv-side data
-    /// buffers stay referenced across the write. `0` keeps writes synchronous.
-    pub mem_write_delay_us: u64,
+    /// Protocol-owned configuration.
+    pub proto: P,
 }
 
-impl TargetConfig {
-    /// One subsystem, one memory namespace — the test/bring-up shape.
-    pub fn single_memory(nqn: &str, size_mb: u64) -> TargetConfig {
-        TargetConfig {
-            listen: "0.0.0.0:4420".parse().expect("static addr"),
-            io_threads: 2,
-            allow_hdgst: true,
-            allow_ddgst: true,
-            pin_threads: false,
-            send_zc: false,
-            io_queue_size: 128,
-            queue_buf_bytes: ioutgt_core::pool::DEFAULT_POOL_MB * 1024 * 1024,
-            recv_buf_bytes: 0,
-            control_socket: None,
-            idle_teardown: Some(Duration::from_secs(30)),
-            mem_write_delay_us: 0,
-            poll: false,
-            cntlid_range: (1, ioutgt_core::registry::CNTLID_MAX),
-            subsystems: vec![SubsystemConfig {
-                nqn: nqn.into(),
-                serial: "IOUTGT0001".into(),
-                model: "ioutgt".into(),
-                allow_any_host: true,
-                allowed_hosts: vec![],
-                namespaces: vec![NamespaceConfig {
-                    nsid: 1,
-                    backend: BackendConfig::Memory { size_mb },
-                    uuid: None,
-                }],
-            }],
-        }
+/// Fork one process per element of `targets` beyond the first; every
+/// process returns with the index and element it serves (index > 0 = a
+/// forked process, which dies with its parent via `PDEATHSIG`). The
+/// calling process keeps the first element and stays in the foreground.
+///
+/// Must be called before [`spawn`]: with more than one element the
+/// process must still be single-threaded, and this errors otherwise.
+/// An empty `targets`, or more than `u16::MAX` of them, is an
+/// `InvalidInput` error.
+pub fn fork_per_port<X>(mut targets: Vec<X>) -> io::Result<(u16, X)> {
+    if targets.is_empty() || u16::try_from(targets.len()).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("fork_per_port: {} ports", targets.len()),
+        ));
     }
-
-    /// Overlay an nvmetcli-format config file (kernel nvmet's
-    /// save/restore schema): the file owns the target model — listen
-    /// address and subsystems — while engine tuning keeps whatever the
-    /// flags/defaults set.
-    ///
-    /// A file defining several ports for `trtype` is served one
-    /// process per port: this call forks the extra port processes and
-    /// returns in every one of them with its own port's model. The
-    /// calling (foreground) process keeps the lowest portid and its
-    /// configured control socket; each forked port derives
-    /// `<socket>.port<id>` and dies with the parent (`PDEATHSIG`).
-    ///
-    /// Must be called before [`spawn`]; the multi-port path verifies
-    /// the process is still single-threaded and errors otherwise.
-    pub fn apply_file(&mut self, path: &std::path::Path, trtype: TransportType) -> io::Result<()> {
-        let targets = nvme::nvmet::load(path, trtype).map_err(io::Error::other)?;
-        let ports = u16::try_from(targets.len()).map_err(|_| io::Error::other("too many ports"))?;
-        let (index, mine) = fork_extra_ports(targets)?;
-        self.listen = mine.listen;
-        self.subsystems = mine.subsystems;
-        // Disjoint cntlid slice per port process: cntlids are unique
-        // per subsystem on the wire, and a subsystem exported on
-        // several ports is served by several processes — overlapping
-        // slices would hand a multipath host duplicate cntlids for one
-        // subsystem, which it rejects (nvme_validate_cntlid).
-        let slice = ioutgt_core::registry::CNTLID_MAX / ports;
-        let min = 1 + index * slice;
-        let max = if index + 1 == ports {
-            ioutgt_core::registry::CNTLID_MAX
-        } else {
-            min + slice - 1
-        };
-        self.cntlid_range = (min, max);
-        if index > 0
-            && let Some(sock) = &mut self.control_socket
-        {
-            sock.as_mut_os_string()
-                .push(format!(".port{}", mine.portid));
-        }
-        Ok(())
-    }
-}
-
-/// Fork one process per port beyond the first; every process returns
-/// with the index and target it serves (index > 0 = a forked port
-/// process, which dies with its parent via `PDEATHSIG`). The calling
-/// process keeps the first target and stays in the foreground.
-fn fork_extra_ports(mut targets: Vec<NvmetTarget>) -> io::Result<(u16, NvmetTarget)> {
     if targets.len() > 1 {
         // fork() duplicates only the calling thread: any other thread's
         // held lock (allocator, tracing) would deadlock the child. The
@@ -322,6 +246,8 @@ type IoMailbox<C> = (MailboxSender<IoMsg<C>>, Mailbox<IoMsg<C>>);
 type AdminMailbox<C, E> = (AdminSender<C, E>, Mailbox<AdminMsg<C, E>>);
 /// The admin queue thread's mailbox sender.
 type AdminSender<C, E> = MailboxSender<AdminMsg<C, E>>;
+/// The admin queue thread's mailbox sender for transport `T`.
+type AdminTx<T> = AdminSender<<T as Transport>::Conn, <T as Transport>::Event>;
 
 /// Messages to an IO queue thread. Generic over the transport's connection
 /// type `C`; only `Conn` carries it.
@@ -340,7 +266,7 @@ enum IoMsg<C> {
 /// type `C` and its control-thread → admin-thread event type `E`.
 enum AdminMsg<C, E> {
     Conn(C),
-    /// A controller event: offered to every live admin connection, which
+    /// A protocol event: offered to every live admin connection, which
     /// filters it itself.
     Event(E),
     Stats {
@@ -380,9 +306,11 @@ fn prune_dead_queues(queues: &RefCell<Vec<Rc<QueueStats>>>, retired: &mut QueueS
 }
 
 /// One queue thread's stats reply, built on the owning thread (the only
-/// place its `Cell` counters may be read).
+/// place its `Cell` counters may be read). Each queue's owner id is
+/// reported under `owner_key` ([`Transport::OWNER_KEY`]).
 fn thread_stats_json(
     name: &str,
+    owner_key: &str,
     queues: &[Rc<QueueStats>],
     retired: &QueueStatsSnapshot,
 ) -> serde_json::Value {
@@ -401,7 +329,7 @@ fn thread_stats_json(
             let snap = stats.snapshot();
             let mut value = counters_json(&snap);
             value["qid"] = snap.qid.into();
-            value["cntlid"] = snap.owner.into();
+            value[owner_key] = snap.owner.into();
             // Transport-specific per-queue counters (RDMA WR classes), if any.
             if let Some(wr) = stats.transport_snapshot() {
                 value["wr"] = wr
@@ -440,6 +368,7 @@ fn queue_runtime(name: &str) -> io::Result<QueueRuntime> {
 /// thread (the only place its `Cell` counters may be touched).
 fn reply_thread_stats(
     name: &str,
+    owner_key: &str,
     queues: &RefCell<Vec<Rc<QueueStats>>>,
     retired: &mut QueueStatsSnapshot,
     reply: StatsRequest,
@@ -447,7 +376,7 @@ fn reply_thread_stats(
 ) {
     prune_dead_queues(queues, retired);
     let borrowed = queues.borrow();
-    let _ = reply.send(thread_stats_json(name, &borrowed, retired));
+    let _ = reply.send(thread_stats_json(name, owner_key, &borrowed, retired));
     if clear {
         clear_thread_stats(&borrowed, retired);
     }
@@ -456,7 +385,7 @@ fn reply_thread_stats(
 /// Create an IO queue thread's mailbox and return its sender plus a
 /// deferred spawn closure (the ring/runtime/OS thread are built only when
 /// the closure runs). IO queue threads receive connections and stats
-/// requests; `T` is the fabric transport whose `run_queue` drives them.
+/// requests; `T` is the transport whose `run_queue` drives them.
 fn make_io_thread<T: Transport>(
     name: String,
     core_id: Option<usize>,
@@ -478,13 +407,20 @@ fn make_io_thread<T: Transport>(
                             Ok(IoMsg::Conn(conn)) => {
                                 prune_dead_queues(&queues, &mut retired);
                                 let queues = Rc::clone(&queues);
-                                let on_ctx: OnCtx = Box::new(move |handles| {
+                                let on_ctx: OnCtx<T::Event> = Box::new(move |handles| {
                                     queues.borrow_mut().push(Rc::clone(&handles.stats));
                                 });
                                 tokio::task::spawn_local(T::run_queue(conn, on_ctx));
                             }
                             Ok(IoMsg::Stats { reply, clear }) => {
-                                reply_thread_stats(&name, &queues, &mut retired, reply, clear);
+                                reply_thread_stats(
+                                    &name,
+                                    T::OWNER_KEY,
+                                    &queues,
+                                    &mut retired,
+                                    reply,
+                                    clear,
+                                );
                             }
                             Ok(IoMsg::Shutdown) => return,
                             Err(err) => {
@@ -502,11 +438,9 @@ fn make_io_thread<T: Transport>(
 
 /// Create the admin queue thread's mailbox and return its sender plus a
 /// deferred spawn closure. The admin thread additionally keeps the live
-/// connections' controller-event links.
-fn make_admin_thread<T: Transport>(
-    name: String,
-) -> io::Result<(AdminSender<T::Conn, CtrlEvent>, PendingThread)> {
-    let (tx, mut rx): AdminMailbox<T::Conn, CtrlEvent> = mailbox()?;
+/// connections' event links.
+fn make_admin_thread<T: Transport>(name: String) -> io::Result<(AdminTx<T>, PendingThread)> {
+    let (tx, mut rx): AdminMailbox<T::Conn, T::Event> = mailbox()?;
     let spawn: PendingThread = Box::new(move || {
         let init_name = name.clone();
         spawn_queue_thread(
@@ -515,11 +449,12 @@ fn make_admin_thread<T: Transport>(
             move || queue_runtime(&init_name),
             move |rt| {
                 rt.block_on(async move {
-                    // Controller-event links for the live admin connections;
-                    // pruned alongside the stats list on every handoff so the
-                    // list stays bounded under connect churn even if no
-                    // namespace ever changes.
-                    let live: Rc<RefCell<Vec<CtrlLink>>> = Rc::new(RefCell::new(Vec::new()));
+                    // Event links for the live admin connections; pruned
+                    // alongside the stats list on every handoff so the list
+                    // stays bounded under connect churn even if no event is
+                    // ever sent.
+                    let live: Rc<RefCell<Vec<CtrlLink<T::Event>>>> =
+                        Rc::new(RefCell::new(Vec::new()));
                     let queues: Rc<RefCell<Vec<Rc<QueueStats>>>> =
                         Rc::new(RefCell::new(Vec::new()));
                     let mut retired = QueueStatsSnapshot::default();
@@ -530,7 +465,7 @@ fn make_admin_thread<T: Transport>(
                                 live.borrow_mut().retain(|n| (n.alive)());
                                 let live = Rc::clone(&live);
                                 let queues = Rc::clone(&queues);
-                                let on_ctx: OnCtx = Box::new(move |handles| {
+                                let on_ctx: OnCtx<T::Event> = Box::new(move |handles| {
                                     queues.borrow_mut().push(Rc::clone(&handles.stats));
                                     live.borrow_mut().push(handles.events);
                                 });
@@ -546,7 +481,14 @@ fn make_admin_thread<T: Transport>(
                                 });
                             }
                             Ok(AdminMsg::Stats { reply, clear }) => {
-                                reply_thread_stats(&name, &queues, &mut retired, reply, clear);
+                                reply_thread_stats(
+                                    &name,
+                                    T::OWNER_KEY,
+                                    &queues,
+                                    &mut retired,
+                                    reply,
+                                    clear,
+                                );
                             }
                             Ok(AdminMsg::Shutdown) => return,
                             Err(err) => {
@@ -700,79 +642,26 @@ fn route<C: Send, E: Send>(
     })
 }
 
-/// Build the port snapshot from the configured subsystems.
-/// `bound` is the listener's actual local address, so ephemeral ports
-/// (`--listen …:0`) report the real port in discovery log entries and
-/// LIST_CONTROLLER, not the configured 0. `trtype` is the serving fabric.
-fn build_port(
-    config: &TargetConfig,
-    bound: SocketAddr,
-    trtype: TransportType,
-) -> io::Result<Arc<PortConfig<AnyBackend>>> {
-    let mut subsystems = BTreeMap::new();
-    for spec in &config.subsystems {
-        let mut namespaces = BTreeMap::new();
-        for ns in &spec.namespaces {
-            let backend =
-                build_backend(&ns.backend, config.recv_buf_bytes > 0).map_err(io::Error::other)?;
-            // Test-only slow-disk emulation for memory namespaces.
-            if config.mem_write_delay_us > 0
-                && let AnyBackend::Memory(m) = &backend
-            {
-                m.set_write_delay_us(config.mem_write_delay_us);
-            }
-            // Configured identity wins; otherwise derive from (NQN, nsid).
-            let uuid = ns
-                .uuid
-                .unwrap_or_else(|| ioutgt_core::subsystem::namespace_uuid(&spec.nqn, ns.nsid));
-            namespaces.insert(
-                ns.nsid,
-                Arc::new(Namespace {
-                    nsid: ns.nsid,
-                    backend: Arc::new(backend),
-                    uuid,
-                }),
-            );
-        }
-        let subsystem = Arc::new(Subsystem::new(
-            spec.nqn.clone(),
-            spec.serial.clone(),
-            spec.model.clone(),
-            spec.allow_any_host,
-            spec.allowed_hosts.clone(),
-            namespaces,
-        ));
-        subsystems.insert(spec.nqn.clone(), subsystem);
-    }
-    Ok(Arc::new(PortConfig {
-        traddr: bound.ip().to_string(),
-        trsvcid: bound.port().to_string(),
-        trtype,
-        max_qid: u16::try_from(config.io_threads.max(1)).unwrap_or(1),
-        io_queue_size: config.io_queue_size,
-        queue_buf_bytes: config.queue_buf_bytes,
-        recv_buf_bytes: config.recv_buf_bytes,
-        poll: config.poll,
-        subsystems,
-    }))
-}
-
 /// The live mailbox senders for a spawned queue-thread pool: the admin
 /// thread plus one per IO thread. Held behind `Mutex<Option<_>>` in
 /// [`control_loop`] — `None` means the pool is currently down (before the
-/// first connection, or after an idle teardown). Generic over the transport's
-/// connection type `C`.
-struct PoolSenders<C> {
-    admin: AdminSender<C, CtrlEvent>,
-    io: Vec<MailboxSender<IoMsg<C>>>,
+/// first connection, or after an idle teardown). Generic over the transport,
+/// whose connection and event types the mailboxes carry.
+struct PoolSenders<T: Transport> {
+    admin: AdminTx<T>,
+    io: Vec<MailboxSender<IoMsg<T::Conn>>>,
 }
+
+/// The pool's sender slot, shared by the control loop, the stats sources
+/// and the event `notify` hook.
+type SharedSenders<T> = Arc<Mutex<Option<PoolSenders<T>>>>;
 
 /// Build the pool's mailboxes: returns the senders plus the deferred
 /// spawn closures (admin first, then one per IO thread). The OS threads /
 /// io_uring rings are created only when the closures run.
 fn build_pool<T: Transport>(
     io_cpus: &[Option<usize>],
-) -> io::Result<(PoolSenders<T::Conn>, Vec<PendingThread>)> {
+) -> io::Result<(PoolSenders<T>, Vec<PendingThread>)> {
     let (admin, admin_pending) = make_admin_thread::<T>("ioutgt-admin".into())?;
     let mut io = Vec::with_capacity(io_cpus.len());
     let mut pending: Vec<PendingThread> = Vec::with_capacity(io_cpus.len() + 1);
@@ -793,7 +682,7 @@ fn build_pool<T: Transport>(
 /// that did start are sent `Shutdown`, the pool stays unpublished, and
 /// the next accept retries.
 fn ensure_pool_up<T: Transport>(
-    senders: &Mutex<Option<PoolSenders<T::Conn>>>,
+    senders: &Mutex<Option<PoolSenders<T>>>,
     io_cpus: &[Option<usize>],
 ) {
     let mut guard = senders.lock().expect("pool senders mutex");
@@ -833,7 +722,7 @@ fn ensure_pool_up<T: Transport>(
 /// teardown immediately followed by a reconnect can briefly run the old
 /// and new pools side by side. That is harmless (independent threads,
 /// rings, and fresh mailboxes), just transiently more threads.
-fn teardown_pool<C: Send>(senders: &Mutex<Option<PoolSenders<C>>>) {
+fn teardown_pool<T: Transport>(senders: &Mutex<Option<PoolSenders<T>>>) {
     let Some(pool) = senders.lock().expect("pool senders mutex").take() else {
         return;
     };
@@ -846,9 +735,10 @@ fn teardown_pool<C: Send>(senders: &Mutex<Option<PoolSenders<C>>>) {
 }
 
 /// A zeroed per-thread stats snapshot, the reply for a stats query while
-/// the pool is down (no thread to ask).
+/// the pool is down (no thread to ask). No queues, so no owner key is
+/// ever written.
 fn zeroed_stats(name: &str) -> serde_json::Value {
-    let mut v = thread_stats_json(name, &[], &QueueStatsSnapshot::default());
+    let mut v = thread_stats_json(name, "", &[], &QueueStatsSnapshot::default());
     // No reactor on the control thread: "unknown", not "table exhausted".
     v["fixed_bufs_free"] = serde_json::Value::Null;
     v
@@ -857,11 +747,11 @@ fn zeroed_stats(name: &str) -> serde_json::Value {
 /// One stats source per queue thread (admin + each IO). Each reads the
 /// live sender through `senders`, so it tracks teardown/respawn; while the
 /// pool is down it answers with a zeroed snapshot instead of blocking.
-fn build_stats_sources<C: Send + 'static>(
-    senders: &Arc<Mutex<Option<PoolSenders<C>>>>,
+fn build_stats_sources<T: Transport>(
+    senders: &SharedSenders<T>,
     io_threads: usize,
-) -> Vec<ioutgt_control::server::StatsSource> {
-    let mut sources: Vec<ioutgt_control::server::StatsSource> = Vec::with_capacity(1 + io_threads);
+) -> Vec<StatsSource> {
+    let mut sources: Vec<StatsSource> = Vec::with_capacity(1 + io_threads);
     let admin = Arc::clone(senders);
     sources.push(Box::new(move |clear, reply| {
         match admin.lock().expect("pool senders mutex").as_ref() {
@@ -918,19 +808,21 @@ fn refuse_live_socket(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Bind and serve the runtime control API on `path`, wiring its stats and
-/// namespace-change hooks to the (possibly-down) pool through `senders`.
-/// Must run on the control thread's `LocalSet` (uses `spawn_local`).
-fn spawn_control_api<C: Send + 'static>(
+/// Bind and serve the runtime control API on `path`: the protocol's ops
+/// ([`Transport::ctl_ops`]) plus per-thread stats, with the stats sources
+/// and the protocol's event hook wired to the (possibly-down) pool through
+/// `senders`. Must run on the control thread's `LocalSet` (uses
+/// `spawn_local`).
+fn spawn_control_api<T: Transport>(
     path: &std::path::Path,
-    port: &Arc<PortConfig<AnyBackend>>,
-    registry: &Arc<Registry>,
-    senders: &Arc<Mutex<Option<PoolSenders<C>>>>,
+    port: &Arc<T::Port>,
+    senders: &SharedSenders<T>,
     io_groups: &[String],
     io_threads: usize,
 ) -> io::Result<()> {
     refuse_live_socket(path)?;
-    // The API mutates served storage (ADD/REMOVE_NAMESPACE): owner-only.
+    // The API may mutate served storage (e.g. NVMe ADD/REMOVE_NAMESPACE):
+    // owner-only.
     // Prefer a private dir (the CLI defaults to $XDG_RUNTIME_DIR) over
     // world-writable /tmp, where a pre-bound squatter could intercept first.
     let _ = std::fs::remove_file(path);
@@ -939,19 +831,15 @@ fn spawn_control_api<C: Send + 'static>(
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
 
     let nudge = Arc::clone(senders);
+    let notify: Box<dyn Fn(T::Event) + Send + Sync> = Box::new(move |ev| {
+        // Pool down → no live connection to tell; the change the event
+        // reports is already in the port state and shows on the next connect.
+        if let Some(pool) = nudge.lock().expect("pool senders mutex").as_ref() {
+            let _ = pool.admin.send(AdminMsg::Event(ev));
+        }
+    });
     let state = Arc::new(CtlState {
-        ops: Box::new(NvmeCtl {
-            port: Arc::clone(port),
-            registry: Arc::clone(registry),
-            notify: Box::new(move |ev| {
-                // Pool down → no live controllers to AER; the namespace edit
-                // still lands in the port model and shows up on the next connect.
-                if let Some(pool) = nudge.lock().expect("pool senders mutex").as_ref() {
-                    let _ = pool.admin.send(AdminMsg::Event(ev));
-                }
-            }),
-            io_thread_groups: io_groups.to_vec(),
-        }),
+        ops: T::ctl_ops(port, notify, io_groups),
         stats_sources: build_stats_sources(senders, io_threads),
     });
     info!(path = %path.display(), "control socket listening");
@@ -996,9 +884,9 @@ impl IdleTeardown {
 
     /// Tear the pool down if it has had zero active connections for the
     /// whole grace period; otherwise track/clear the idle timestamp.
-    fn maybe_teardown<C: Send>(
+    fn maybe_teardown<T: Transport>(
         &mut self,
-        senders: &Mutex<Option<PoolSenders<C>>>,
+        senders: &Mutex<Option<PoolSenders<T>>>,
         active: &AtomicUsize,
     ) {
         let Some(grace) = self.grace else {
@@ -1019,19 +907,18 @@ impl IdleTeardown {
 
 /// Handle one accepted connection: bring the pool up if down, account for the
 /// connection, then spawn a per-connection task that finishes the transport's
-/// handshake and routes the resulting `Conn` to a queue thread by qid. Runs on
-/// the control thread's `LocalSet` (uses `spawn_local`). The first accept
-/// after idle blocks the control thread briefly on the pool's startup
-/// handshake; the per-connection handshake itself runs in the spawned task.
-#[allow(clippy::too_many_arguments)]
+/// handshake and routes the resulting `Conn` to the queue thread its
+/// [`Route`] names. Runs on the control thread's `LocalSet` (uses
+/// `spawn_local`). The first accept after idle blocks the control thread
+/// briefly on the pool's startup handshake; the per-connection handshake
+/// itself runs in the spawned task.
 fn handle_accept<T: Transport>(
     accepted: io::Result<T::Raw>,
-    config: &Arc<TargetConfig>,
-    senders: &Arc<Mutex<Option<PoolSenders<T::Conn>>>>,
+    config: &Arc<TargetConfig<T::Config>>,
+    senders: &SharedSenders<T>,
     io_cpus: &[Option<usize>],
     active: &Arc<AtomicUsize>,
-    registry: &Arc<Registry>,
-    port: &Arc<PortConfig<AnyBackend>>,
+    port: &Arc<T::Port>,
     next: &Rc<Cell<usize>>,
 ) {
     let raw = match accepted {
@@ -1069,25 +956,19 @@ fn handle_accept<T: Transport>(
     }
     let permit = ConnPermit::new(Arc::clone(active));
     let config = Arc::clone(config);
-    let registry = Arc::clone(registry);
     let port = Arc::clone(port);
     let next = Rc::clone(next);
     tokio::task::spawn_local(async move {
-        match T::handshake(raw, config, port, registry, permit).await {
-            Ok((qid, conn)) => {
-                let to = if qid == 0 {
-                    Route::Admin
-                } else {
-                    Route::Io(usize::from(qid) - 1)
-                };
+        match T::handshake(raw, config, port, permit).await {
+            Ok((to, conn)) => {
                 if let Err(conn) = route(to, &admin_tx, &io_txs, &next, conn) {
                     if to != Route::Admin && io_txs.is_empty() {
                         error!(route = ?to, %peer, "no IO threads configured; closing connection");
                     } else {
                         error!(route = ?to, %peer, "queue thread gone; closing connection");
                     }
-                    // Dropping closes the socket / destroys the cm_id and
-                    // releases the ConnPermit.
+                    // Dropping closes the transport connection (socket,
+                    // RDMA cm_id) and releases the ConnPermit.
                     drop(conn);
                 }
             }
@@ -1096,22 +977,20 @@ fn handle_accept<T: Transport>(
     });
 }
 
-/// The control thread's main loop, generic over the fabric transport `T`:
-/// bind, build the served port, serve the control API, then accept
+/// The control thread's main loop, generic over the transport `T`: bind,
+/// build the protocol's port state, serve the control API, then accept
 /// connections (routing each to a queue thread) and run idle teardown.
 async fn control_loop<T: Transport>(
-    config: TargetConfig,
+    config: TargetConfig<T::Config>,
     addr_tx: mpsc::Sender<io::Result<SocketAddr>>,
 ) {
-    let registry = Registry::new(config.cntlid_range.0, config.cntlid_range.1);
-
     // The queue-thread pool is spawned lazily on the first connection and
     // torn down after an idle grace period; `senders` is the single source
     // of truth for whether it is up. `None` = down (pre-first-connect or
     // post-teardown) → control-socket stats reply with a zeroed snapshot
-    // and namespace-change nudges no-op (no live controllers). Control-
-    // plane only — never locked on the IO path, never held across an await.
-    let senders: Arc<Mutex<Option<PoolSenders<T::Conn>>>> = Arc::new(Mutex::new(None));
+    // and protocol events no-op (no live connections). Control-plane
+    // only — never locked on the IO path, never held across an await.
+    let senders: SharedSenders<T> = Arc::new(Mutex::new(None));
     // Per-IO-thread CPU assignment is fixed for the process (topology is
     // stable), so compute it once and reuse it for every (re)spawn. `io_cpus`
     // is the pinned (active) CPU per thread; `io_groups` is each thread's full
@@ -1135,7 +1014,7 @@ async fn control_loop<T: Transport>(
             return;
         }
     };
-    let port = match build_port(&config, local, T::trtype()) {
+    let port = match T::build_port(&config, local) {
         Ok(port) => port,
         Err(err) => {
             let _ = addr_tx.send(Err(err));
@@ -1143,14 +1022,8 @@ async fn control_loop<T: Transport>(
         }
     };
     if let Some(path) = &config.control_socket
-        && let Err(err) = spawn_control_api(
-            path,
-            &port,
-            &registry,
-            &senders,
-            &io_groups,
-            config.io_threads,
-        )
+        && let Err(err) =
+            spawn_control_api::<T>(path, &port, &senders, &io_groups, config.io_threads)
     {
         let _ = addr_tx.send(Err(err));
         return;
@@ -1176,11 +1049,9 @@ async fn control_loop<T: Transport>(
                 if accepted.is_ok() {
                     idle.reset();
                 }
-                handle_accept::<T>(
-                    accepted, &config, &senders, &io_cpus, &active, &registry, &port, &next,
-                );
+                handle_accept::<T>(accepted, &config, &senders, &io_cpus, &active, &port, &next);
             }
-            _ = idle.tick() => idle.maybe_teardown(&senders, &active),
+            _ = idle.tick() => idle.maybe_teardown::<T>(&senders, &active),
         }
     }
 }
@@ -1189,7 +1060,7 @@ async fn control_loop<T: Transport>(
 /// address (for ephemeral-port tests). The queue-thread pool is spawned lazily
 /// on the first connection and reclaimed after an idle grace period. Runs until
 /// the process exits.
-pub fn spawn<T: Transport>(config: TargetConfig) -> io::Result<SocketAddr> {
+pub fn spawn<T: Transport>(config: TargetConfig<T::Config>) -> io::Result<SocketAddr> {
     // The control thread reports the bound address back synchronously.
     let (addr_tx, addr_rx) = mpsc::channel::<io::Result<SocketAddr>>();
     std::thread::Builder::new()
@@ -1219,8 +1090,10 @@ mod tests {
         AdminMsg, IoMsg, PendingThread, Route, refuse_live_socket, route, spawn_queue_thread,
         start_all,
     };
+    use ioutgt_core::queue::{QueueStats, QueueStatsSnapshot};
     use ioutgt_uring::mailbox::{Mailbox, mailbox};
     use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1228,6 +1101,25 @@ mod tests {
     fn zeroed_stats_reports_null_fixed_bufs_free() {
         let v = super::zeroed_stats("t");
         assert!(v["fixed_bufs_free"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn thread_stats_report_owner_under_the_transport_key() {
+        let stats = Rc::new(QueueStats::new(3));
+        stats.owner.set(7);
+        let v = super::thread_stats_json("t", "owner_id", &[stats], &QueueStatsSnapshot::default());
+        let q = &v["queues"][0];
+        assert_eq!(q["qid"], 3, "{v}");
+        assert_eq!(q["owner_id"], 7, "{v}");
+        assert!(q.get("cntlid").is_none(), "{v}");
+    }
+
+    #[test]
+    fn fork_per_port_single_target_stays_in_process() {
+        // One element: no fork, the caller serves it as index 0.
+        assert_eq!(super::fork_per_port(vec!["only"]).unwrap(), (0, "only"));
+        let err = super::fork_per_port(Vec::<u8>::new()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]

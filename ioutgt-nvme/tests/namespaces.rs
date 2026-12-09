@@ -8,7 +8,7 @@ mod common;
 
 use common::{Client, NQN, pattern, rw_sqe};
 use ioutgt_control::config::BackendConfig;
-use ioutgt_harness::nvme::config::NamespaceConfig;
+use ioutgt_nvme::config::NamespaceConfig;
 use ioutgt_nvme::identify::{IdentifyController, IdentifyNamespace};
 use ioutgt_nvme::{spec, status};
 use zerocopy::FromBytes;
@@ -37,10 +37,10 @@ fn mem(nsid: u32, size_mb: u64) -> NamespaceConfig {
 /// A target whose single subsystem is configured with exactly
 /// `namespaces` from the start.
 fn start_target(namespaces: Vec<NamespaceConfig>) -> std::net::SocketAddr {
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 8);
+    let mut config = ioutgt_nvme::config::single_memory(NQN, 8);
     config.listen = "127.0.0.1:0".parse().unwrap();
     config.io_threads = 1;
-    config.subsystems[0].namespaces = namespaces;
+    config.proto.subsystems[0].namespaces = namespaces;
     ioutgt_nvme::tcp::spawn_target(config).expect("target start")
 }
 

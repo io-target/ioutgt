@@ -18,9 +18,20 @@
 //! controller), layered on the engine and structural model (subsystem
 //! tables, controller registry) in `ioutgt-core`. They mirror the role of
 //! `core.c`/`nvmet.h` in the Linux kernel nvmet target.
+//!
+//! The target modules — [`config`], [`nvmet`], [`target`], [`client`] —
+//! are the NVMe side of the protocol-neutral `ioutgt-harness`: the
+//! configuration ([`NvmeConfig`](config::NvmeConfig) in the harness's
+//! [`TargetConfig`]) and its nvmetcli-format loader, the port model and
+//! control ops both transports share, qid → queue-thread routing, and the
+//! `list`/`stat` renderers. The transports themselves are [`tcp`] and
+//! `rdma` (behind the `rdma` feature).
 
 pub mod admin;
+pub mod client;
+pub mod config;
 pub mod controller;
+mod ctl;
 pub mod digest;
 pub mod dispatch;
 pub mod fabrics;
@@ -28,15 +39,19 @@ pub mod fabrics_exec;
 pub mod identify;
 pub mod io;
 pub mod liveness;
+pub mod nvmet;
 pub mod pdu;
 #[cfg(feature = "rdma")]
 pub mod rdma;
 pub mod spec;
 pub mod sqhd;
 pub mod status;
+pub mod target;
 pub mod tcp;
 #[cfg(test)]
 mod testutil;
+
+pub use config::TargetConfig;
 
 /// Maximum data transfer size (MDTS): 2^5 x 4 KiB pages = 128 KiB,
 /// matching the `mdts = 5` we advertise. Read/write transfers are

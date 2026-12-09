@@ -18,15 +18,19 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ioutgt_backend::AnyBackend;
+use ioutgt_control::server::CtlOps;
+use ioutgt_core::CtrlEvent;
 use ioutgt_core::permit::ConnPermit;
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::{PortConfig, TransportType};
-use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, TargetConfig, Transport};
+use ioutgt_core::subsystem::TransportType;
+use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
 use ioutgt_uring::{QueueRuntime, RingConfig};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use crate::TargetConfig;
+use crate::config::NvmeConfig;
 use crate::rdma::listener::{RdmaListener, RdmaRaw};
 use crate::rdma::target::{RdmaConn, run_conn};
+use crate::target::{self, NvmePort};
 
 /// Accepted-but-not-yet-handshaked connections buffered between the CM thread
 /// and the control thread (bounded so a stalled control thread applies
@@ -50,10 +54,10 @@ impl Transport for RdmaTransport {
     type Conn = RdmaConn;
     type Raw = RdmaRaw;
     type Listener = RdmaListenerHandle;
-
-    fn trtype() -> TransportType {
-        TransportType::Rdma
-    }
+    type Config = NvmeConfig;
+    type Port = NvmePort;
+    type Event = CtrlEvent;
+    const OWNER_KEY: &'static str = "cntlid";
 
     fn peer(raw: &RdmaRaw) -> String {
         format!("rdma:qid{}", raw.qid)
@@ -103,32 +107,42 @@ impl Transport for RdmaTransport {
         }
     }
 
+    fn build_port(cfg: &TargetConfig, bound: SocketAddr) -> io::Result<Arc<NvmePort>> {
+        target::build_port(cfg, bound, TransportType::Rdma)
+    }
+
+    fn ctl_ops(
+        port: &Arc<NvmePort>,
+        notify: Box<dyn Fn(CtrlEvent) + Send + Sync>,
+        io_thread_groups: &[String],
+    ) -> Box<dyn CtlOps> {
+        target::ctl_ops(port, notify, io_thread_groups)
+    }
+
     async fn handshake(
         raw: RdmaRaw,
         _cfg: Arc<TargetConfig>,
-        port: Arc<PortConfig<AnyBackend>>,
-        registry: Arc<Registry>,
+        port: Arc<NvmePort>,
         permit: ConnPermit,
-    ) -> io::Result<(u16, RdmaConn)> {
+    ) -> io::Result<(Route, RdmaConn)> {
         // The fabrics Connect itself is consumed later, in run_conn → bootstrap
         // (it arrives over the QP after rdma_accept), so the handshake here is
         // just packaging the routing token. qid routes to a queue thread.
-        let qid = raw.qid;
         Ok((
-            qid,
+            target::route_of(raw.qid),
             RdmaConn {
                 id: raw.id,
                 qid: raw.qid,
                 hsqsize: raw.hsqsize,
-                port,
-                registry,
+                port: Arc::clone(&port.port),
+                registry: Arc::clone(&port.registry),
                 permit,
                 stop: raw.stop,
             },
         ))
     }
 
-    async fn run_queue(conn: RdmaConn, on_ctx: OnCtx) {
+    async fn run_queue(conn: RdmaConn, on_ctx: OnCtx<CtrlEvent>) {
         // Adapt the harness callback: hand it the queue's stats and a
         // weak controller-event link instead of the dispatch context.
         let adapted = |ctx: &std::rc::Rc<crate::dispatch::ConnCtx<AnyBackend>>| {

@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Client, HOSTNQN, NQN, backing_file, pattern, rw_sqe};
-use ioutgt_harness::TransportType;
+use ioutgt_core::subsystem::TransportType;
 use ioutgt_nvme::identify::{IdentifyController, IdentifyNamespace};
 use ioutgt_nvme::{spec, status};
 use zerocopy::FromBytes;
@@ -48,10 +48,10 @@ fn nvmetcli_config_end_to_end() {
 
     // Flags-then-overlay, as main() composes it: the file replaces the
     // target model, engine settings stay.
-    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory("nqn.overridden", 8);
+    let mut config = ioutgt_nvme::config::single_memory("nqn.overridden", 8);
     config.pin_threads = false;
     config.io_threads = 1;
-    config.apply_file(&path, TransportType::Tcp).unwrap();
+    ioutgt_nvme::config::apply_file(&mut config, &path, TransportType::Tcp).unwrap();
     let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
 
     // The file's ACL admits this hostnqn (allow_any_host is off).
