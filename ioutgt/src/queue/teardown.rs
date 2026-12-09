@@ -167,7 +167,7 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
 }
 
 /// The transport's send loop, as far as teardown knows it.
-pub(crate) enum Sender {
+pub(in crate::queue) enum Sender {
     /// None was spawned.
     None,
     /// Spawned, and not yet seen to end.
@@ -184,7 +184,7 @@ impl Sender {
     /// Whether the sender is still running. Collects a finished task's
     /// result the first time it is seen, so a panic is told apart from a
     /// return.
-    pub(crate) fn running(&mut self) -> bool {
+    pub(in crate::queue) fn running(&mut self) -> bool {
         let Sender::Running(handle) = self else {
             return false;
         };
@@ -204,7 +204,7 @@ impl Sender {
 
     /// Detach a running sender (dropping a `JoinHandle` does not abort its
     /// task); a finished one is left as it is.
-    pub(crate) fn detach(&mut self) {
+    pub(in crate::queue) fn detach(&mut self) {
         if let Sender::Running(_) = self {
             *self = Sender::None;
         }

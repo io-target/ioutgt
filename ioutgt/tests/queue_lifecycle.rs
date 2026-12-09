@@ -11,7 +11,7 @@ use ioutgt::engine::pool::{BufPool, PAGE};
 use ioutgt::engine::queue::QueueCore;
 use ioutgt::engine::slotq::{SendList, SlotState, Violation};
 use ioutgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
-use ioutgt::uring::{QueueRuntime, RingConfig, ops};
+use ioutgt::uring::{QueueRuntime, Reactor, RingConfig, ops};
 
 /// Toy command: an id to echo back after `delay_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,7 +72,7 @@ fn install_registers_arena_and_reserves_send_arena() {
             eprintln!("kernel lacks fixed buffers; skipping");
             return;
         }
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         let want = 2 * PAGE + 100;
         let q: Queue<Req, Reply> = Queue::install(QueueConfig {
             pool_bytes: 8 * PAGE,
@@ -81,7 +81,7 @@ fn install_registers_arena_and_reserves_send_arena() {
         });
         let pool = q.core().pool();
         assert!(pool.buf_index().is_some(), "arena registered");
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 1);
+        assert_eq!(rt.reactor().fixed_buffers_free(), base - 1);
         let (ptr, len) = pool.send_arena().expect("send arena reserved");
         assert!(len >= want.div_ceil(PAGE) * PAGE, "{len} < {want} rounded");
         assert_eq!(len % PAGE, 0, "whole pages");
@@ -90,7 +90,7 @@ fn install_registers_arena_and_reserves_send_arena() {
         let (abase, ptr) = (abase as usize, ptr as usize);
         assert!(ptr >= abase && ptr + len <= abase + alen);
         drop(q);
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base);
+        assert_eq!(rt.reactor().fixed_buffers_free(), base);
     });
 }
 
@@ -102,7 +102,7 @@ fn unstarted_drop_releases_fixed_buffer() {
             eprintln!("kernel lacks fixed buffers; skipping");
             return;
         }
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         // More cycles than the table has slots: a leaked index would run
         // the table dry and a later install would come back `None`.
         for i in 0..129 {
@@ -110,7 +110,7 @@ fn unstarted_drop_releases_fixed_buffer() {
             assert!(q.core().pool().buf_index().is_some(), "cycle {i}");
             drop(q);
         }
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base);
+        assert_eq!(rt.reactor().fixed_buffers_free(), base);
     });
 }
 
@@ -318,7 +318,7 @@ fn dropped_running_handle_leaks() {
     let reactor = Rc::clone(rt.reactor());
     let (pool, base) = rt.block_on(async {
         let supported = ioutgt::uring::fixed_buffers_supported();
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         let strong = Rc::strong_count(&reactor);
         let mut q: Queue<Req, Reply> = Queue::install(cfg(4));
         q.start(async |tag, req| echo(tag, req).await);
@@ -329,7 +329,7 @@ fn dropped_running_handle_leaks() {
         assert_eq!(held.buf_index().is_some(), supported, "index still held");
         drop(held);
         if supported {
-            assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 1);
+            assert_eq!(rt.reactor().fixed_buffers_free(), base - 1);
         }
         // The leak keeps the kernel slot, not the reactor.
         assert_eq!(Rc::strong_count(&reactor), strong);
@@ -379,13 +379,13 @@ fn fixed_buffer_index_recycled_across_queues() {
             eprintln!("kernel lacks fixed buffers; skipping");
             return;
         }
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         for i in 0..129 {
             let (q, _got) = echo_queue(cfg(4));
             assert!(q.core().pool().buf_index().is_some(), "cycle {i}");
             assert_eq!(q.shutdown(|_| {}, ()).await, Teardown::Clean, "cycle {i}");
         }
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base);
+        assert_eq!(rt.reactor().fixed_buffers_free(), base);
     });
 }
 
@@ -469,7 +469,7 @@ fn unstarted_drop_with_executing_slot_leaks() {
     let reactor = Rc::clone(rt.reactor());
     rt.block_on(async {
         let supported = ioutgt::uring::fixed_buffers_supported();
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         let strong = Rc::strong_count(&reactor);
         let q: Queue<Req, Reply> = Queue::install(cfg(4));
         let pool = Rc::downgrade(q.core().pool());
@@ -487,7 +487,7 @@ fn unstarted_drop_with_executing_slot_leaks() {
         let held = pool.upgrade().expect("arena leaked, not freed");
         assert_eq!(held.buf_index().is_some(), supported, "index still held");
         if supported {
-            assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 1);
+            assert_eq!(rt.reactor().fixed_buffers_free(), base - 1);
         }
         // The leak keeps the kernel slot, not the reactor.
         assert_eq!(Rc::strong_count(&reactor), strong);
@@ -734,6 +734,7 @@ type Seen = (Option<u16>, usize);
 /// pool's index and the free table slots at the moment it drops.
 struct PoolProbe {
     pool: Rc<BufPool>,
+    reactor: Rc<Reactor>,
     seen: Rc<Cell<Option<Seen>>>,
 }
 
@@ -741,7 +742,7 @@ impl Drop for PoolProbe {
     fn drop(&mut self) {
         self.seen.set(Some((
             self.pool.buf_index(),
-            ioutgt::uring::fixed_buffers_free(),
+            self.reactor.fixed_buffers_free(),
         )));
     }
 }
@@ -754,7 +755,7 @@ fn resources_dropped_after_fixed_buffer_release() {
             eprintln!("kernel lacks fixed buffers; skipping");
             return;
         }
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         let (q, _got) = echo_queue(cfg(4));
         // Without a registration there is nothing to release first, and
         // the assertions below would pass vacuously.
@@ -762,6 +763,7 @@ fn resources_dropped_after_fixed_buffer_release() {
         let seen = Rc::new(Cell::new(None));
         let probe = PoolProbe {
             pool: Rc::clone(q.core().pool()),
+            reactor: Rc::clone(rt.reactor()),
             seen: Rc::clone(&seen),
         };
         assert_eq!(q.shutdown(|_| {}, probe).await, Teardown::Clean);
@@ -776,7 +778,7 @@ fn cancelled_shutdown_leaks() {
     let rt = runtime();
     rt.block_on(async {
         let supported = ioutgt::uring::fixed_buffers_supported();
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
         let (q, _got) = echo_queue(cfg(4));
         let pool = Rc::downgrade(q.core().pool());
         submit_executing(
@@ -798,7 +800,7 @@ fn cancelled_shutdown_leaks() {
         let pool = pool.upgrade().expect("arena alive");
         if supported {
             assert!(pool.buf_index().is_some(), "index still held");
-            assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 1);
+            assert_eq!(rt.reactor().fixed_buffers_free(), base - 1);
         }
     });
 }
@@ -828,7 +830,7 @@ fn leaked_queue_releases_reactor_reference() {
             return;
         }
         let strong = Rc::strong_count(&reactor);
-        let base = ioutgt::uring::fixed_buffers_free();
+        let base = rt.reactor().fixed_buffers_free();
 
         // A `Leaked` shutdown.
         let (q, _got) = echo_queue(QueueConfig {
@@ -847,13 +849,13 @@ fn leaked_queue_releases_reactor_reference() {
         let t = q.shutdown(|_| {}, ()).await;
         assert!(matches!(t, Teardown::Leaked { executing: 1, .. }), "{t:?}");
         assert_eq!(Rc::strong_count(&reactor), strong);
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 1);
+        assert_eq!(rt.reactor().fixed_buffers_free(), base - 1);
 
         // A started handle dropped without shutdown.
         let (q, _got) = echo_queue(cfg(4));
         drop(q);
         assert_eq!(Rc::strong_count(&reactor), strong);
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 2);
+        assert_eq!(rt.reactor().fixed_buffers_free(), base - 2);
     });
 }
 

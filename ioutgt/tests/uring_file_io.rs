@@ -191,11 +191,12 @@ fn fixed_file_writev_readv_roundtrip() {
     let fd = file.as_raw_fd();
 
     let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+    let reactor = rt.reactor();
     rt.block_on(async move {
         // Lazily register the fd into the per-thread fixed-file table. When the
         // kernel supports it, registration must succeed; otherwise fall back to
         // the raw fd so the round-trip still exercises the data path.
-        let target = match ioutgt::uring::fixed_file_index(fd) {
+        let target = match reactor.fixed_file_index(fd) {
             Some(idx) => {
                 assert!(
                     ioutgt::uring::fixed_files_supported(),
@@ -215,7 +216,7 @@ fn fixed_file_writev_readv_roundtrip() {
         // A second lookup must hit the cache and yield the same target index.
         assert!(
             matches!(
-                (target, ioutgt::uring::fixed_file_index(fd)),
+                (target, reactor.fixed_file_index(fd)),
                 (ops::BackendFd::Fixed(a), Some(b)) if a == b
             ) || matches!(target, ops::BackendFd::Raw(_)),
             "fixed-file index not stable across lookups"
@@ -376,52 +377,5 @@ fn block_discard_on_regular_file_is_rejected() {
             err.raw_os_error() == Some(libc::EOPNOTSUPP),
             "unexpected errno: {err}"
         );
-    });
-}
-
-// A `FixedBuffer` guard returns its table slot on drop: churn far past the
-// table size without leaking.
-#[test]
-fn fixed_buffer_guard_returns_slot_on_drop() {
-    let rt = QueueRuntime::new(RingConfig::default()).unwrap();
-    rt.block_on(async {
-        if !ioutgt::uring::fixed_buffers_supported() {
-            eprintln!("kernel lacks fixed buffers; skipping");
-            return;
-        }
-        let buf = vec![0u8; 4096];
-        let base = ioutgt::uring::fixed_buffers_free();
-        for _ in 0..200 {
-            // SAFETY: `buf` outlives the guard, which is dropped each iteration.
-            let g = unsafe { ioutgt::uring::register_fixed_buffer(buf.as_ptr(), buf.len()) }
-                .expect("slot available");
-            drop(g);
-        }
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base);
-    });
-}
-
-// `leak()` keeps the kernel slot pinned (index not returned) but releases the
-// guard's reactor reference, unlike `mem::forget`.
-#[test]
-fn leaked_fixed_buffer_keeps_slot_and_releases_reactor() {
-    let rt = QueueRuntime::new(RingConfig::default()).unwrap();
-    let reactor = std::rc::Rc::clone(rt.reactor());
-    rt.block_on(async {
-        if !ioutgt::uring::fixed_buffers_supported() {
-            eprintln!("kernel lacks fixed buffers; skipping");
-            return;
-        }
-        // Leaked on purpose: the registration must outlive the guard.
-        let buf: &'static [u8] = Box::leak(vec![0u8; 4096].into_boxed_slice());
-        let strong = std::rc::Rc::strong_count(&reactor);
-        let base = ioutgt::uring::fixed_buffers_free();
-        // SAFETY: `buf` is leaked, so it outlives the leaked registration.
-        let g = unsafe { ioutgt::uring::register_fixed_buffer(buf.as_ptr(), buf.len()) }
-            .expect("slot available");
-        assert_eq!(std::rc::Rc::strong_count(&reactor), strong + 1);
-        g.leak();
-        assert_eq!(ioutgt::uring::fixed_buffers_free(), base - 1);
-        assert_eq!(std::rc::Rc::strong_count(&reactor), strong);
     });
 }

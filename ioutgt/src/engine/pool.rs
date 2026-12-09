@@ -343,7 +343,7 @@ impl BufPool {
     }
 
     /// Record the fixed-buffer index the transport registered the arena under.
-    pub fn set_buf_index(&self, idx: u16) {
+    pub(crate) fn set_buf_index(&self, idx: u16) {
         self.buf_index.set(Some(idx));
     }
 
@@ -353,7 +353,7 @@ impl BufPool {
     }
 
     /// Clear and return the fixed-buffer index (teardown, before unregister).
-    pub fn take_buf_index(&self) -> Option<u16> {
+    pub(crate) fn take_buf_index(&self) -> Option<u16> {
         self.buf_index.take()
     }
 

@@ -42,7 +42,7 @@ const ENTER_GETEVENTS: u32 = 1;
 /// `Other`; network send/recv and backend storage read/write are split
 /// out so the stats expose the op mix.
 #[derive(Clone, Copy)]
-pub(crate) enum SqeClass {
+pub(in crate::uring) enum SqeClass {
     Other,
     Send,
     Recv,
@@ -52,7 +52,7 @@ pub(crate) enum SqeClass {
 
 /// Lifetime ring counters for one queue thread. A snapshot of the
 /// owning thread's `Cell` counters; obtainable only on that thread
-/// (via [`crate::uring::reactor_stats`] or [`Reactor::stats`]).
+/// (via [`Reactor::stats`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReactorStats {
     /// Park-hook waits (`submit_and_wait` from `on_thread_park`) — the
@@ -199,7 +199,7 @@ impl Reactor {
     /// Build the ring and install this reactor as the thread's current one.
     ///
     /// Fails if the thread already has a live reactor.
-    pub(crate) fn init(config: RingConfig) -> io::Result<Rc<Reactor>> {
+    pub(in crate::uring) fn init(config: RingConfig) -> io::Result<Rc<Reactor>> {
         CURRENT.with(|current| {
             let mut current = current.borrow_mut();
             if current.is_some() {
@@ -260,26 +260,26 @@ impl Reactor {
         })
     }
 
-    pub(crate) fn clear_current() {
+    pub(in crate::uring) fn clear_current() {
         CURRENT.with(|current| current.borrow_mut().take());
     }
 
     /// The current thread's reactor, if a [`crate::uring::QueueRuntime`] is live.
-    pub(crate) fn current() -> io::Result<Rc<Reactor>> {
+    pub(in crate::uring) fn current() -> io::Result<Rc<Reactor>> {
         CURRENT
             .with(|current| current.borrow().clone())
             .ok_or_else(|| io::Error::other("no ioutgt-uring reactor on this thread"))
     }
 
     /// `on_thread_park` hook: park the thread inside `io_uring_enter`.
-    pub(crate) fn park_current() {
+    pub(in crate::uring) fn park_current() {
         let reactor = CURRENT.with(|current| current.borrow().clone());
         if let Some(reactor) = reactor {
             reactor.park();
         }
     }
 
-    pub(crate) fn slab_mut(&self) -> RefMut<'_, Slab<OpEntry>> {
+    pub(in crate::uring) fn slab_mut(&self) -> RefMut<'_, Slab<OpEntry>> {
         self.slab.borrow_mut()
     }
 
@@ -384,7 +384,7 @@ impl Reactor {
     /// Reserve a slab entry, build the SQE with its key as `user_data`,
     /// and push it to the SQ ring (flushing with a submit syscall only if
     /// the ring is full).
-    pub(crate) fn submit_op(
+    pub(in crate::uring) fn submit_op(
         &self,
         build: impl FnOnce(u64) -> squeue::Entry,
         resources: Resources,
@@ -432,7 +432,7 @@ impl Reactor {
     /// Mark an op whose future was dropped. The entry (and its resources)
     /// stays alive until the terminal CQE; a best-effort ASYNC_CANCEL
     /// nudges the kernel to produce that CQE soon.
-    pub(crate) fn orphan(&self, key: usize) {
+    pub(in crate::uring) fn orphan(&self, key: usize) {
         {
             let mut slab = self.slab.borrow_mut();
             let Some(entry) = slab.get_mut(key) else {
@@ -460,7 +460,7 @@ impl Reactor {
     /// runnable. Every live op has registered a waker by then, so any
     /// reaped CQE translates into a wake and Tokio's own park returns
     /// immediately.
-    pub(crate) fn park(&self) {
+    pub(in crate::uring) fn park(&self) {
         loop {
             // CQEs may already be sitting in the ring (inline completions
             // posted during an SQ-full flush): consume before sleeping.
@@ -721,7 +721,7 @@ impl Reactor {
     ///
     /// # Safety
     /// Caller upholds the ring-memory lifetime contract.
-    pub(crate) unsafe fn register_buf_ring(
+    pub(in crate::uring) unsafe fn register_buf_ring(
         &self,
         ring_addr: u64,
         entries: u16,
@@ -747,7 +747,7 @@ impl Reactor {
 
     /// Unregister the provided-buffer ring `bgid` registered by
     /// [`register_buf_ring`](Self::register_buf_ring).
-    pub(crate) fn unregister_buf_ring(&self, bgid: u16) -> io::Result<()> {
+    pub(in crate::uring) fn unregister_buf_ring(&self, bgid: u16) -> io::Result<()> {
         self.ring.borrow().submitter().unregister_buf_ring(bgid)
     }
 

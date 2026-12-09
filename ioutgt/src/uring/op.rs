@@ -10,12 +10,12 @@ use crate::uring::reactor::{Reactor, SqeClass};
 
 /// `user_data` sentinel for SQEs whose CQE carries no op state
 /// (e.g. ASYNC_CANCEL issued on orphaning).
-pub(crate) const IGNORE_USER_DATA: u64 = u64::MAX;
+pub(in crate::uring) const IGNORE_USER_DATA: u64 = u64::MAX;
 
 /// Resources owned by the slab entry while the kernel may still reference
 /// them. They are released (or handed back to the caller) only once the
 /// terminal CQE has been reaped.
-pub(crate) enum Resources {
+pub(in crate::uring) enum Resources {
     /// Op references no caller memory (raw ops, fsync, accept, ...).
     None,
     /// One owned data buffer (read/write/recv/send).
@@ -27,14 +27,14 @@ pub(crate) enum Resources {
 }
 
 impl Resources {
-    pub(crate) fn into_buffer(self) -> Box<[u8]> {
+    pub(in crate::uring) fn into_buffer(self) -> Box<[u8]> {
         match self {
             Resources::Buffer(b) => b,
             _ => unreachable!("op resources are not a buffer"),
         }
     }
 
-    pub(crate) fn into_msg(self) -> Box<MsgResources> {
+    pub(in crate::uring) fn into_msg(self) -> Box<MsgResources> {
         match self {
             Resources::Msg(m) => m,
             _ => unreachable!("op resources are not a msghdr"),
@@ -45,16 +45,16 @@ impl Resources {
 /// Stable storage for a vectored send: the msghdr and iovec array must
 /// stay at a fixed address from SQE submission until the CQE arrives,
 /// which the enclosing `Box` guarantees.
-pub(crate) struct MsgResources {
-    pub(crate) bufs: [Box<[u8]>; 2],
-    pub(crate) iovecs: [libc::iovec; 2],
-    pub(crate) msghdr: libc::msghdr,
+pub(in crate::uring) struct MsgResources {
+    pub(in crate::uring) bufs: [Box<[u8]>; 2],
+    pub(in crate::uring) iovecs: [libc::iovec; 2],
+    pub(in crate::uring) msghdr: libc::msghdr,
 }
 
 impl MsgResources {
     /// Build a boxed two-segment send msghdr; pointers are wired up after
     /// boxing so they refer to the final, stable addresses.
-    pub(crate) fn new_send(header: Box<[u8]>, payload: Box<[u8]>) -> Box<Self> {
+    pub(in crate::uring) fn new_send(header: Box<[u8]>, payload: Box<[u8]>) -> Box<Self> {
         // SAFETY: msghdr is a plain C struct for which all-zeroes is a
         // valid (empty) value.
         let msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -79,24 +79,24 @@ impl MsgResources {
 }
 
 /// Per-op slab entry. Owns everything the kernel may still look at.
-pub(crate) struct OpEntry {
+pub(in crate::uring) struct OpEntry {
     /// First pending CQE, inline: single-shot ops (the vast majority)
     /// complete without touching the heap-backed overflow queue.
-    pub(crate) first: Option<CqeResult>,
+    pub(in crate::uring) first: Option<CqeResult>,
     /// Overflow for multishot bursts only.
-    pub(crate) overflow: VecDeque<CqeResult>,
-    pub(crate) waker: Option<Waker>,
+    pub(in crate::uring) overflow: VecDeque<CqeResult>,
+    pub(in crate::uring) waker: Option<Waker>,
     /// Terminal CQE seen (single-shot completion, or multishot CQE
     /// without `IORING_CQE_F_MORE`). No further CQEs will arrive.
-    pub(crate) terminated: bool,
+    pub(in crate::uring) terminated: bool,
     /// The owning future was dropped; reactor frees the entry on the
     /// terminal CQE.
-    pub(crate) orphaned: bool,
-    pub(crate) resources: Resources,
+    pub(in crate::uring) orphaned: bool,
+    pub(in crate::uring) resources: Resources,
 }
 
 impl OpEntry {
-    pub(crate) fn new(resources: Resources) -> Self {
+    pub(in crate::uring) fn new(resources: Resources) -> Self {
         OpEntry {
             first: None,
             overflow: VecDeque::new(),
@@ -107,7 +107,7 @@ impl OpEntry {
         }
     }
 
-    pub(crate) fn push_result(&mut self, result: CqeResult) {
+    pub(in crate::uring) fn push_result(&mut self, result: CqeResult) {
         if self.first.is_none() && self.overflow.is_empty() {
             self.first = Some(result);
         } else {
@@ -115,11 +115,11 @@ impl OpEntry {
         }
     }
 
-    pub(crate) fn pop_result(&mut self) -> Option<CqeResult> {
+    pub(in crate::uring) fn pop_result(&mut self) -> Option<CqeResult> {
         self.first.take().or_else(|| self.overflow.pop_front())
     }
 
-    pub(crate) fn has_result(&self) -> bool {
+    pub(in crate::uring) fn has_result(&self) -> bool {
         self.first.is_some() || !self.overflow.is_empty()
     }
 }
@@ -128,7 +128,7 @@ impl OpEntry {
 ///
 /// Dropping it before completion orphans the slab entry (resources stay
 /// alive until the terminal CQE) and issues a best-effort ASYNC_CANCEL.
-pub(crate) struct Op {
+pub(in crate::uring) struct Op {
     reactor: Rc<Reactor>,
     key: usize,
     done: bool,
@@ -137,7 +137,7 @@ pub(crate) struct Op {
 impl Op {
     /// Submit an SQE built by `build` (which receives the `user_data` key)
     /// with `resources` kept alive in the slab entry.
-    pub(crate) fn submit(
+    pub(in crate::uring) fn submit(
         build: impl FnOnce(u64) -> io_uring::squeue::Entry,
         resources: Resources,
     ) -> std::io::Result<Op> {
@@ -145,7 +145,7 @@ impl Op {
     }
 
     /// As [`Op::submit`], tagging the SQE for the send/recv counters.
-    pub(crate) fn submit_classed(
+    pub(in crate::uring) fn submit_classed(
         build: impl FnOnce(u64) -> io_uring::squeue::Entry,
         resources: Resources,
         class: SqeClass,
@@ -161,7 +161,10 @@ impl Op {
 
     /// Poll for the single terminal completion, handing back the kept
     /// resources.
-    pub(crate) fn poll_single(&mut self, cx: &mut Context<'_>) -> Poll<(CqeResult, Resources)> {
+    pub(in crate::uring) fn poll_single(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<(CqeResult, Resources)> {
         assert!(!self.done, "op polled after completion");
         let mut slab = self.reactor.slab_mut();
         let entry = slab.get_mut(self.key).expect("op entry vanished");
@@ -186,14 +189,14 @@ impl Drop for Op {
 }
 
 /// Handle to one submitted multishot operation (multishot accept, ...).
-pub(crate) struct MultiOp {
+pub(in crate::uring) struct MultiOp {
     reactor: Rc<Reactor>,
     key: usize,
     done: bool,
 }
 
 impl MultiOp {
-    pub(crate) fn submit(
+    pub(in crate::uring) fn submit(
         build: impl FnOnce(u64) -> io_uring::squeue::Entry,
         resources: Resources,
     ) -> std::io::Result<MultiOp> {
@@ -201,7 +204,7 @@ impl MultiOp {
     }
 
     /// As [`MultiOp::submit`], tagging the SQE for the send/recv counters.
-    pub(crate) fn submit_classed(
+    pub(in crate::uring) fn submit_classed(
         build: impl FnOnce(u64) -> io_uring::squeue::Entry,
         resources: Resources,
         class: SqeClass,
@@ -217,7 +220,7 @@ impl MultiOp {
 
     /// Poll for the next completion; `Ready(None)` after the terminal CQE
     /// has been consumed.
-    pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<CqeResult>> {
+    pub(in crate::uring) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<CqeResult>> {
         if self.done {
             return Poll::Ready(None);
         }

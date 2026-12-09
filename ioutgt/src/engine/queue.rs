@@ -1,9 +1,9 @@
-//! Per-queue context: the slot array plus per-queue lifetime stats. Generic over the per-slot command type
-//! `C` (the SQE for NVMe, the request header for NBD) so the same
-//! [`QueueCore`] serves every protocol; the send list is deliberately
-//! absent — its work type belongs to the transport
-//! ([`crate::engine::slotq::SendList`] instantiated next to this in the
-//! transport's composite).
+//! Per-queue context: the slot array plus per-queue lifetime stats.
+//! Generic over the per-slot command type `C` (the SQE for NVMe, the
+//! request header for NBD) so the same [`QueueCore`] serves every
+//! protocol; the send list is deliberately absent — its work type belongs
+//! to the transport ([`crate::engine::slotq::SendList`] instantiated next
+//! to this in the transport's composite).
 //!
 //! The send-work type lives in the transport, not here, and so do the
 //! methods that push transport work onto the list (on the transport's

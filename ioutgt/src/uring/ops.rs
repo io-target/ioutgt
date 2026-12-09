@@ -21,9 +21,11 @@ use crate::uring::reactor::SqeClass;
 /// A disk op's file target: a raw fd, or a registered fixed-file table index.
 ///
 /// Mirrors the fixed-buffer pattern: the backend best-effort registers each
-/// fd once per thread ([`crate::uring::fixed_file_index`]) and addresses it by index
-/// (`types::Fixed`) so the kernel skips the per-IO fd lookup; `Raw` is the
-/// plain non-registered fallback.
+/// fd once per thread ([`Reactor::fixed_file_index`]) and addresses it by
+/// index (`types::Fixed`) so the kernel skips the per-IO fd lookup; `Raw` is
+/// the plain non-registered fallback.
+///
+/// [`Reactor::fixed_file_index`]: crate::uring::Reactor::fixed_file_index
 #[derive(Clone, Copy)]
 pub enum BackendFd {
     /// A plain (non-registered) file descriptor.

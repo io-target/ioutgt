@@ -735,10 +735,10 @@ fn teardown_pool<T: Transport>(senders: &Mutex<Option<PoolSenders<T>>>) {
 }
 
 /// A zeroed per-thread stats snapshot, the reply for a stats query while
-/// the pool is down (no thread to ask). No queues, so no owner key is
-/// ever written.
-fn zeroed_stats(name: &str) -> serde_json::Value {
-    let mut v = thread_stats_json(name, "", &[], &QueueStatsSnapshot::default());
+/// the pool is down (no thread to ask). No queues, so `owner_key`
+/// ([`Transport::OWNER_KEY`]) is never written.
+fn zeroed_stats(name: &str, owner_key: &str) -> serde_json::Value {
+    let mut v = thread_stats_json(name, owner_key, &[], &QueueStatsSnapshot::default());
     // No reactor on the control thread: "unknown", not "table exhausted".
     v["fixed_bufs_free"] = serde_json::Value::Null;
     v
@@ -761,7 +761,7 @@ fn build_stats_sources<T: Transport>(
                 let _ = pool.admin.send(AdminMsg::Stats { reply, clear });
             }
             None => {
-                let _ = reply.send(zeroed_stats("ioutgt-admin"));
+                let _ = reply.send(zeroed_stats("ioutgt-admin", T::OWNER_KEY));
             }
         }
     }));
@@ -779,7 +779,7 @@ fn build_stats_sources<T: Transport>(
                     let _ = io_tx.send(IoMsg::Stats { reply, clear });
                 }
                 None => {
-                    let _ = reply.send(zeroed_stats(&name));
+                    let _ = reply.send(zeroed_stats(&name, T::OWNER_KEY));
                 }
             }
         }));
@@ -1099,7 +1099,7 @@ mod tests {
 
     #[test]
     fn zeroed_stats_reports_null_fixed_bufs_free() {
-        let v = super::zeroed_stats("t");
+        let v = super::zeroed_stats("t", "owner_id");
         assert!(v["fixed_bufs_free"].is_null(), "{v}");
     }
 

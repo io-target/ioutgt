@@ -18,6 +18,15 @@
 //!   backend selection.
 //! - `harness` (feature `harness`): the queue-thread pool, connection
 //!   routing, stats and CPU pinning, generic over a transport.
+//!
+//! The modules keep the dependency DAG their crate boundaries used to
+//! enforce: `engine`, `uring` and `cpus` import no sibling; `stream`,
+//! `queue` and `backend` build on `engine` + `uring`; `control` on
+//! `engine`, `backend` and `cpus`; `harness` on `engine`, `uring`, `cpus`
+//! and `control`. `tests/layering.rs` checks it, and that `engine` stays
+//! free of external crates. Module internals are sealed with
+//! `pub(in crate::<module>)`; `pub(crate)` is kept for the few items one
+//! sibling module provides to another.
 
 pub mod backend;
 #[cfg(feature = "control")]

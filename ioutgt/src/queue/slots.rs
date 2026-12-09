@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 /// Spawn one task per slot on the current `LocalSet`, all sharing one
 /// `Rc` of `exec`. Every task, and the `Rc<F>`, is allocated here, once;
 /// the loop itself allocates nothing.
-pub(crate) fn spawn<C, W, F>(
+pub(in crate::queue) fn spawn<C, W, F>(
     core: &Rc<QueueCore<C>>,
     send: &Rc<SendList<W>>,
     exec: F,

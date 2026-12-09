@@ -37,7 +37,10 @@ pub mod sendbatch;
 
 pub use bufring::{BufRing, RecvChunk};
 pub use cqe::CqeResult;
-pub use fixed::{FixedBuffer, fixed_buffers_free, register_fixed_buffer};
+pub use fixed::FixedBuffer;
+#[cfg(feature = "harness")]
+pub(crate) use fixed::fixed_buffers_free;
+pub(crate) use fixed::register_fixed_buffer;
 pub use ops::BackendFd;
 pub use probe::{Features, probe};
 pub use reactor::{Reactor, ReactorStats, RingConfig};
@@ -46,14 +49,16 @@ pub use runtime::QueueRuntime;
 /// Lifetime ring counters of the current thread's reactor.
 ///
 /// Errors if the thread has no live [`QueueRuntime`].
-pub fn reactor_stats() -> std::io::Result<ReactorStats> {
+#[cfg(feature = "harness")]
+pub(crate) fn reactor_stats() -> std::io::Result<ReactorStats> {
     Ok(reactor::Reactor::current()?.stats())
 }
 
 /// Zero the current thread's ring counters (the stats-clear path).
 ///
 /// Errors if the thread has no live [`QueueRuntime`].
-pub fn reset_reactor_stats() -> std::io::Result<()> {
+#[cfg(feature = "harness")]
+pub(crate) fn reset_reactor_stats() -> std::io::Result<()> {
     reactor::Reactor::current()?.reset_stats();
     Ok(())
 }
@@ -85,7 +90,7 @@ pub fn remove_park_probe(id: u64) {
 }
 
 /// Whether the current thread's reactor supports the fixed-buffer table —
-/// lets a `None` from [`register_fixed_buffer`] be reported as "no kernel
+/// lets a `None` from [`Reactor::register_buffer`] be reported as "no kernel
 /// support" vs "table full". `false` if there is no live reactor.
 pub fn fixed_buffers_supported() -> bool {
     reactor::Reactor::current()
@@ -101,17 +106,50 @@ pub fn fixed_buffers_supported() -> bool {
 /// As with [`register_fixed_buffer`], the returned index is valid only on the
 /// reactor that minted it (the calling thread's); reactor handles are `!Send`,
 /// so an index can never reach another thread's ring.
-pub fn fixed_file_index(fd: std::os::fd::RawFd) -> Option<u16> {
+pub(crate) fn fixed_file_index(fd: std::os::fd::RawFd) -> Option<u16> {
     reactor::Reactor::current()
         .ok()
         .and_then(|r| r.fixed_file_index(fd))
 }
 
 /// Whether the current thread's reactor supports the fixed-file table — lets a
-/// `None` from [`fixed_file_index`] be reported as "no kernel support" vs
+/// `None` from [`Reactor::fixed_file_index`] be reported as "no kernel support" vs
 /// "table full". `false` if there is no live reactor.
 pub fn fixed_files_supported() -> bool {
     reactor::Reactor::current()
         .map(|r| r.fixed_files_supported())
         .unwrap_or(false)
+}
+
+#[cfg(all(test, feature = "harness"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::{QueueRuntime, ReactorStats, RingConfig, ops, reactor_stats};
+
+    #[test]
+    fn reactor_stats_errors_off_runtime() {
+        assert!(reactor_stats().is_err());
+    }
+
+    #[test]
+    fn reactor_stats_reset_zeroes_counters() {
+        let rt = QueueRuntime::new(RingConfig::default()).expect("runtime");
+        rt.block_on(async {
+            ops::sleep(Duration::from_millis(1))
+                .expect("sleep op")
+                .await
+                .expect("sleep completes");
+            assert!(reactor_stats().expect("live").sqes > 0);
+            super::reset_reactor_stats().expect("live");
+            let after = reactor_stats().expect("live");
+            assert_eq!(after, ReactorStats::default(), "{after:?}");
+            // Counting resumes from zero.
+            ops::sleep(Duration::from_millis(1))
+                .expect("sleep op")
+                .await
+                .expect("sleep completes");
+            assert_eq!(reactor_stats().expect("live").sqes, 1);
+        });
+    }
 }
