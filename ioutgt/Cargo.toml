@@ -1,13 +1,21 @@
 [package]
 name = "ioutgt"
-description = "Protocol-neutral storage-target engine on io_uring: per-tag task queues, buffer pool, reactor, queue-thread harness, RDMA verbs/CM layer"
+description = "Protocol-neutral storage-target engine on io_uring: per-tag task queues, buffer pool, reactor, queue-thread harness"
 version.workspace = true
-publish.workspace = true
+# The one published package (the workspace default is `false`).
+publish = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords = ["io-uring", "storage", "target", "block", "async"]
+categories.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/ioutgt"
+# The VM runner copies under testing/ are GPL-2.0 and not part of the
+# library; they stay in the repository only.
+exclude = ["testing/"]
 
 # docs.rs has no rdma-core / libclang: document the pure-Rust surface.
 [package.metadata.docs.rs]

@@ -134,7 +134,9 @@ The harness and its knobs: [`ioutgt-nvme/testing/README.md`](ioutgt-nvme/testing
 
 ## Installing
 
-ioutgt is not published to crates.io — build it from this repository:
+Neither package is published to crates.io yet; `ioutgt` (the library)
+is set up to be publishable (`cargo publish --dry-run -p ioutgt` passes
+in CI). Build the target from this repository:
 
 ```sh
 # NVMe/TCP + NVMe/RDMA (the RDMA transport needs rdma-core headers; see

@@ -218,7 +218,7 @@ impl FileBackend {
     /// the store — a block device's logical sector (`BLKSSZGET`, uncapped),
     /// a file's `statx STATX_DIOALIGN` offset alignment or, where the
     /// filesystem does not report one (btrfs), its `st_blksize`, capped at
-    /// 4 KiB — floored at 512 B; see [`block_shift_for`]. Tries `O_DIRECT`,
+    /// 4 KiB — floored at 512 B; see `block_shift_for`. Tries `O_DIRECT`,
     /// keeping it or falling back to a buffered (`RWF_DONTCACHE`) fd per the
     /// ring-gated rule in the module docs.
     pub fn open(path: &Path, ring_enabled: bool) -> io::Result<FileBackend> {

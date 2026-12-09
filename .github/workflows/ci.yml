@@ -13,6 +13,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # (a) Formatting and lints over the whole workspace, plus the `ioutgt`
+  # feature combinations that need rdma-core (the others run in `no-rdma`)
+  # and the `ioutgt` docs.
   lint:
     name: fmt + clippy
     runs-on: ubuntu-latest
@@ -41,33 +44,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Every feature combination of the `ioutgt` library builds without
       # warnings (an import only one feature uses must be gated with it).
-      - name: ioutgt feature combinations
+      - name: ioutgt feature combinations with rdma
         env:
           RUSTFLAGS: -D warnings
         run: |
-          cargo check -p ioutgt --no-default-features
-          cargo check -p ioutgt --no-default-features --features control
-          cargo check -p ioutgt --no-default-features --features harness
           cargo check -p ioutgt --no-default-features --features rdma
-          cargo check -p ioutgt --no-default-features --features test-helpers
           cargo check -p ioutgt --all-features
+      # The public docs build without broken links or rustdoc warnings.
+      - name: ioutgt docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p ioutgt --no-default-features --features control,harness --no-deps
 
-  # With default features off, neither package may reach sideway or
-  # rdma-mummy-sys: no rdma-core headers or libclang are installed here on
-  # purpose, so a build that still pulls them in fails.
-  no-rdma:
-    name: build without rdma-core
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p ioutgt --no-default-features
-      - run: cargo build -p ioutgt-nvme --no-default-features
-      - name: no RDMA crate in the TCP-only dependency tree
-        run: |
-          ! cargo tree -p ioutgt-nvme --no-default-features | grep 'sideway\|rdma-mummy-sys'
-
+  # (b) The declared MSRV builds everything.
   msrv:
     name: MSRV (1.88) check
     runs-on: ubuntu-latest
@@ -88,6 +77,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
 
+  # (c) The library without its `rdma` feature, and the TCP-only target:
+  # no rdma-core headers or libclang are installed here on purpose, so a
+  # build that still pulls in sideway or rdma-mummy-sys fails. Same image as
+  # `test` for its >= 6.12 kernel (the library tests use incremental
+  # provided-buffer rings).
+  no-rdma:
+    name: ioutgt without rdma-core
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ioutgt feature combinations without rdma
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo check -p ioutgt --no-default-features
+          cargo check -p ioutgt --no-default-features --features control
+          cargo check -p ioutgt --no-default-features --features harness
+          cargo check -p ioutgt --no-default-features --features test-helpers
+      - run: cargo test -p ioutgt --no-default-features --features control,harness
+      - run: cargo build -p ioutgt-nvme --no-default-features
+      # The TCP-only binary rejects `--transport rdma` with a clear error.
+      - run: cargo test -p ioutgt-nvme --no-default-features --test cli
+      # The tree goes into a variable first: a failing `cargo tree` then
+      # fails the step, where `! cargo tree | grep` would pass on empty
+      # output.
+      - name: no RDMA crate in the rdma-free dependency trees
+        run: |
+          for args in "-p ioutgt --no-default-features --features control,harness" \
+                      "-p ioutgt-nvme --no-default-features"; do
+            tree="$(cargo tree $args)"
+            if grep 'sideway\|rdma-mummy-sys' <<<"$tree"; then
+              echo "cargo tree $args reaches an RDMA crate" >&2
+              exit 1
+            fi
+          done
+
+  # (d) The full suite, RDMA included.
   test:
     name: workspace tests
     # The suite's io_uring floor includes incremental provided-buffer rings
@@ -123,3 +151,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+
+  # (e) `ioutgt` stays publishable: packaging plus the verification build
+  # of the packaged crate (default features, so rdma-core is needed). A
+  # dry run only; nothing is uploaded.
+  publish-dry-run:
+    name: ioutgt cargo publish --dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install rdma-core headers + libclang 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libibverbs-dev librdmacm-dev
+          sudo apt-get install -y libclang-19-dev || {
+            wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+            sudo bash /tmp/llvm.sh 19
+          }
+          echo "LIBCLANG_PATH=/usr/lib/llvm-19/lib" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo publish --dry-run -p ioutgt

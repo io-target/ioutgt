@@ -43,7 +43,7 @@ impl MemoryBackend {
     }
 
     /// Set the test-only artificial per-write delay in microseconds (see
-    /// [`MemoryBackend::write_delay_us`]). Used to emulate a slow real disk so
+    /// `MemoryBackend::write_delay_us`). Used to emulate a slow real disk so
     /// recv-side buffers stay referenced across the write, exposing
     /// hold-across-write bugs the instant default cannot.
     pub fn set_write_delay_us(&self, us: u64) {

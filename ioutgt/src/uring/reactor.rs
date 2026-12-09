@@ -291,7 +291,7 @@ impl Reactor {
     /// returns an id for [`Self::remove_park_probe`]. The probe MUST be
     /// removed before the resources it polls are torn down.
     /// `spin`: an optional predicate evaluated on every park pass — while it
-    /// returns `true`, [`Self::park`] busy-spins (reap + probes in a loop)
+    /// returns `true`, `Self::park` busy-spins (reap + probes in a loop)
     /// instead of sleeping: the poll-mode trade of one core for latency,
     /// scoped to when the transport actually has work in flight. When it
     /// returns `false` the probe must have armed a wake source before

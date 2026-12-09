@@ -30,7 +30,7 @@ path = "src/main.rs"
 # lifetime, backends, and the queue-thread pool / control API both transports
 # plug into as `Transport` impls. Its `rdma` layer comes in through our `rdma`
 # feature only, so a TCP-only build needs no rdma-core.
-ioutgt = { path = "../ioutgt", default-features = false, features = ["control", "harness"] }
+ioutgt = { path = "../ioutgt", version = "0.1.0", default-features = false, features = ["control", "harness"] }
 clap = { workspace = true }
 crc32c = { workspace = true }
 libc = { workspace = true }
