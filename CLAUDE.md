@@ -22,7 +22,7 @@ cargo test --workspace            # unit + in-process integration suites
 cargo test -p ioutgt --test uring_echo       # one integration test file
 cargo test -p ioutgt-nvme io_verify           # filter by test name
 cargo test -p ioutgt --test layering         # the module DAG
-cargo check -p ioutgt --no-default-features   # also: --features control|harness
+cargo check -p ioutgt --no-default-features   # also: --features control|harness|rdma
 cargo clippy --workspace --all-targets
 cargo fmt --all
 ```
@@ -68,7 +68,7 @@ cargo run --release --example loadgen -- \
 Two packages (full diagrams: architecture.md §3): the protocol-neutral
 library crate `ioutgt` (`ioutgt/`) and the NVMe package `ioutgt-nvme`
 (`ioutgt-nvme/`), which layers the NVMe protocol and both transports on
-it and ships the one binary. Inside `ioutgt`, eight modules keep the
+it and ships the one binary. Inside `ioutgt`, nine modules keep the
 strict DAG their crate boundaries used to enforce, now checked by
 `ioutgt/tests/layering.rs` (a `crate::<sibling>` path the table does not
 allow fails it, as does an external crate in `engine`):
@@ -77,14 +77,18 @@ allow fails it, as does an external crate in `engine`):
 |---|---|
 | `engine` | nothing (no `crate::` sibling, no external crate) |
 | `uring`, `cpus` | no sibling module |
-| `stream`, `queue`, `backend` | `engine`, `uring` |
+| `stream`, `queue`, `backend`, `rdma` | `engine`, `uring` |
 | `control` | `engine`, `backend`, `cpus` |
 | `harness` | `engine`, `uring`, `cpus`, `control` |
 
 Module internals are `pub(in crate::<module>)`; `pub(crate)` is only for
-an item one module provides a sibling. `control` and `harness` are
-default-on features of `ioutgt`; `test-helpers` exposes internal counters
-to integration tests only.
+an item one module provides a sibling. `control`, `harness` and `rdma`
+are default-on features of `ioutgt` (`rdma` links the system rdma-core and
+needs libclang to build); `ioutgt-nvme` takes `ioutgt` with default
+features off and turns `ioutgt/rdma` on only through its own `rdma`
+feature, so its `--no-default-features` build needs neither.
+`test-helpers` exposes internal counters and the RDMA loopback scaffolding
+(`ioutgt::rdma::verbs`) to tests only.
 
 The two foundation leaves are `ioutgt::engine` (the protocol-neutral
 queue engine — slot array, buffer pool, permits, `Backend` trait, the
@@ -112,7 +116,14 @@ compose these, inside the `ioutgt-nvme` package: its `tcp` module
 `NvmeTcpQueue` and drives `StreamSender`) and its `rdma` module
 (NVMe/RDMA transport, behind the default `rdma` feature — a
 `Queue<Sqe, RdmaResp>` plus the verbs side `RdmaQueue` and its reap
-loop), plus `ioutgt::backend` and `ioutgt::control`. The one
+loop), plus `ioutgt::backend` and `ioutgt::control`. The NVMe/RDMA
+transport stands on `ioutgt::rdma`, the protocol-neutral verbs/CM layer
+(above engine + uring): the CM channel and identifiers, the CM listener
+`RdmaListener<A: CmAdmit>` (the protocol's admission rule parses the
+connect private data or returns the reject bytes), reactor-driven CQ
+reaping, the wr_id encoding and WR posting helpers, and the WR stats.
+`ioutgt-nvme::rdma` keeps the NVMe pieces: `cmproto`, `NvmeAdmit`, the
+keyed SGL, `flow`, `target` and `transport`. The one
 `ioutgt-nvme` binary (`--transport tcp|rdma`) assembles the target
 through `tcp::spawn_target()` / `rdma::spawn_target()`
 (`ioutgt-nvme/src/tcp/mod.rs`, `ioutgt-nvme/src/rdma/mod.rs`), running

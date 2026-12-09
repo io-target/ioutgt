@@ -48,13 +48,14 @@ handles are not `Send`; only the mailbox sender crosses threads.
 
 NVMe/RDMA adds a thread `ioutgt-rdma-cm` for the `rdma_cm` event
 channel (its fd parks on io_uring `POLL_ADD`, which plain Tokio cannot
-do). Its accepted queues go to the same admin/IO threads.
+do); it runs `ioutgt::rdma`'s CM listener. Its accepted queues go to the
+same admin/IO threads.
 
 ## 3. Package and module map, cross-module call flow
 
 Two packages: the protocol-neutral library crate `ioutgt` (`ioutgt/`)
 and the NVMe package `ioutgt-nvme` (`ioutgt-nvme/`), which depends on
-it. Inside `ioutgt`, eight modules form a strict DAG; each imports only
+it. Inside `ioutgt`, nine modules form a strict DAG; each imports only
 rows below it (exact edges in the table). The DAG used to be the crate
 graph; `ioutgt/tests/layering.rs` now checks it: a `crate::<sibling>`
 path outside a module's allowed set fails the test, as does any
@@ -63,8 +64,12 @@ surface private: every former `pub(crate)` is `pub(in crate::<module>)`
 (the reactor's `Reactor::current`, `submit_op`, slab and `Op` types are
 reachable only inside `uring`), and `pub(crate)` marks only the few items
 one module provides to a sibling (the fixed-buffer and stats accessors
-`queue`, `backend` and `harness` use). `control` and `harness` are
-cargo features of `ioutgt`, both on by default.
+`queue`, `backend` and `harness` use). `control`, `harness` and `rdma`
+are cargo features of `ioutgt`, all on by default; `rdma` links the
+system rdma-core and needs libclang to build. `ioutgt-nvme` depends on
+`ioutgt` with default features off and turns `ioutgt/rdma` on only from
+its own `rdma` feature, so its `--no-default-features` (TCP-only) build
+needs neither.
 
 **Module map — the dependency DAG** (`ioutgt::*` boxes are modules of
 the `ioutgt` crate; `ioutgt-nvme…` boxes are the NVMe package)
@@ -72,8 +77,8 @@ the `ioutgt` crate; `ioutgt-nvme…` boxes are the NVMe package)
 ```text
 transports ┌──────────────────────────────┐  ┌───────────────────────────────┐
 (modules   │ ioutgt-nvme::tcp             │  │ ioutgt-nvme::rdma             │
-of the     │ ICReq, PDU recv and          │  │ CM, verbs QP/CQ,              │
-ioutgt-    │ send loops                   │  │ reap loop, --poll             │
+of the     │ ICReq, PDU recv and          │  │ cmproto + NvmeAdmit, SGL,     │
+ioutgt-    │ send loops                   │  │ flow, QP/CQ reap loop, --poll │
 nvme       │ --transport tcp              │  │ --transport rdma (feature)    │
 package)   └──────────────────────────────┘  └───────────────────────────────┘
 harness    ┌─────────────────────────────────────────────────────────────────┐
@@ -95,13 +100,13 @@ mid        ┌───────────────────┐  ┌�
            │ model: Subsys/Ns, │  │                   │
            │ Registry          │  │                   │
            └───────────────────┘  └───────────────────┘
-shared     ┌───────────────────┐  ┌───────────────────┐
-           │ ioutgt::queue     │  │ ioutgt::stream    │
-           │ Queue: install,   │  │ StreamSender:     │
-           │ slot tasks,       │  │ gather/ZC send    │
-           │ drain-or-leak     │  │ StreamReader:     │
-           │ teardown          │  │ buffered recv     │
-           └───────────────────┘  └───────────────────┘
+shared     ┌───────────────────┐  ┌───────────────────┐  ┌───────────────────┐
+           │ ioutgt::queue     │  │ ioutgt::stream    │  │ ioutgt::rdma      │
+           │ Queue: install,   │  │ StreamSender:     │  │ (feature rdma)    │
+           │ slot tasks,       │  │ gather/ZC send    │  │ CM channel, CM    │
+           │ drain-or-leak     │  │ StreamReader:     │  │ listener<CmAdmit> │
+           │ teardown          │  │ buffered recv     │  │ CQ reap, WR/stats │
+           └───────────────────┘  └───────────────────┘  └───────────────────┘
 leaves     ┌───────────────────┐  ┌───────────────────┐  ┌───────────────────┐
            │ ioutgt::engine    │  │ ioutgt::uring     │  │ ioutgt::cpus      │
            │ slotq engine,     │  │ io_uring reactor, │  │ spread_cpus:      │
@@ -120,6 +125,7 @@ leaves     ┌───────────────────┐  ┌�
 | [`ioutgt::backend`](../ioutgt/src/backend) | storage backends (`AnyBackend`) | engine, uring |
 | [`ioutgt::queue`](../ioutgt/src/queue) | queue lifetime `Queue<C, W>`: install + pool-arena registration, one task per slot, drain-or-leak teardown | engine, uring |
 | [`ioutgt::stream`](../ioutgt/src/stream) | gather/ZC send `StreamSender`, buffered recv `StreamReader` | engine, uring |
+| [`ioutgt::rdma`](../ioutgt/src/rdma) | RDMA verbs / RDMA-CM layer: `cm` (CM channel, identifiers), `listener` (`RdmaListener<A: CmAdmit>`), `cq` (reactor-driven CQ reaping), `wr` (wr_id encoding, WR posting), `stats` (WR counters); `verbs` loopback scaffolding under `test-helpers` (feature `rdma`) | engine, uring |
 | [`ioutgt::engine`](../ioutgt/src/engine) | `slotq`, `BufPool`, `ConnPermit`, `Backend` trait, limits | — (no external crate either) |
 | [`ioutgt::uring`](../ioutgt/src/uring) | reactor, op futures, mailbox, `sendbatch` | — |
 | [`ioutgt::cpus`](../ioutgt/src/cpus) | locality-aware even CPU grouping | — |
@@ -133,6 +139,12 @@ leaves     ┌───────────────────┐  ┌�
 - `ioutgt::queue` and `ioutgt::stream` hold what the transports share and
   know no protocol either: `Queue<C, W>` is generic over the command and
   send-work types, and `StreamSender` is driven by transport closures.
+- `ioutgt::rdma` is the verbs/CM layer under NVMe/RDMA, protocol-neutral
+  the same way: CM private data moves as opaque bytes, and the CM
+  listener is generic over a `CmAdmit` rule that parses a connect
+  request's private data into the protocol's request (or returns the
+  reject private data). The `nvme_rdma_cm_*` formats and the NVMe rule
+  (`NvmeAdmit`) stay in `ioutgt-nvme::rdma` (`cmproto`, `admit`).
 - `ioutgt-nvme` codec modules (`spec`, `pdu`, `identify`, `fabrics`,
   `status`, `digest`) are **sans-IO**: bytes ↔ structs, no sockets, no
   async. They share a package with the transports, so no crate boundary
@@ -391,8 +403,10 @@ control thread.
 
 The `ioutgt-nvme::rdma` module reuses `C = Sqe`, `QueueCore<Sqe>`, dispatch, the
 controller model and discovery; `PortConfig.trtype =
-TransportType::Rdma` sets the discovery TRTYPE. Details:
-[`nvme-rdma.md`](nvme-rdma.md).
+TransportType::Rdma` sets the discovery TRTYPE. Its verbs/CM plumbing is
+`ioutgt::rdma` (CM channel and listener, CQ reaping, wr_id and WR
+posting helpers, WR stats); NVMe admits connect requests through
+`NvmeAdmit`. Details: [`nvme-rdma.md`](nvme-rdma.md).
 
 | Topic | As built |
 |-------|----------|

@@ -110,7 +110,7 @@ Two packages:
 
 | Package | Role |
 |---------|------|
-| `ioutgt` (`ioutgt/`) | the protocol-neutral library: queue engine, io_uring reactor, send/recv harness, queue lifetime, backends, control plane, queue-thread harness (modules below) |
+| `ioutgt` (`ioutgt/`) | the protocol-neutral library: queue engine, io_uring reactor, send/recv harness, queue lifetime, backends, control plane, queue-thread harness, RDMA verbs/CM layer (modules below) |
 | `ioutgt-nvme` (`ioutgt-nvme/`) | the NVMe package: sans-io spec types + PDU codec, the target model (subsystems, namespaces, controller registry), NVMe command execution (dispatch, admin/IO handlers, fabrics), the NVMe/TCP (`tcp`) and NVMe/RDMA (`rdma`, default feature) transports, and the `ioutgt-nvme` binary (`--transport tcp\|rdma`) |
 
 | `ioutgt` module | Role |
@@ -123,6 +123,7 @@ Two packages:
 | `backend` | null / memory / file backends (`file` also serves block devices) |
 | `control` | UDS JSON control plane + backend selection (feature `control`, default) |
 | `harness` | shared target harness: spawn, queue-thread pool, control server, `stat` client (feature `harness`, default) |
+| `rdma` | protocol-neutral RDMA verbs / RDMA-CM layer: CM channel and listener (generic over the protocol's connect admission), reactor-driven CQ reaping, work-request helpers and stats (feature `rdma`, default; needs rdma-core) |
 
 ## Documentation
 
@@ -163,12 +164,15 @@ described in [`testing/README.md`](testing/README.md).
 
 - Linux ≥ 6.11 (`DEFER_TASKRUN` + multishot era; developed on 7.1)
 - Rust ≥ 1.88 stable
-- clang libs ≤ 19 for building the `rdma` feature of `ioutgt-nvme`: its `rdma-mummy-sys`
-  dependency runs bindgen at build time, which fails against
-  clang-libs-22 (see
+- for the `rdma` feature — on by default in both `ioutgt` (its
+  `ioutgt::rdma` layer) and `ioutgt-nvme` (the NVMe/RDMA transport, which
+  turns `ioutgt/rdma` on): the rdma-core headers (`libibverbs-dev`,
+  `librdmacm-dev`) and clang libs ≤ 19. `rdma-mummy-sys` runs bindgen at
+  build time, which fails against clang-libs-22 (see
   [rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24));
   point `LIBCLANG_PATH` at a clang-19 install when the system clang is
-  newer
+  newer. `--no-default-features` builds either package without them
+  (`ioutgt-nvme` then serves NVMe/TCP only)
 
 ## Installing
 

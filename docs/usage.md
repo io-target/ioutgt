@@ -1,7 +1,8 @@
 # ioutgt command-line usage
 
 One binary, `ioutgt-nvme`. Build with `cargo build --release -p ioutgt-nvme`
-(`--no-default-features` drops the RDMA transport); it lands in
+(`--no-default-features` drops the RDMA transport and its rdma-core /
+libclang build requirement); it lands in
 `target/release/`. `--transport` picks the fabric; examples use the default,
 TCP.
 

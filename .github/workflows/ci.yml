@@ -48,7 +48,25 @@ jobs:
           cargo check -p ioutgt --no-default-features
           cargo check -p ioutgt --no-default-features --features control
           cargo check -p ioutgt --no-default-features --features harness
+          cargo check -p ioutgt --no-default-features --features rdma
+          cargo check -p ioutgt --no-default-features --features test-helpers
           cargo check -p ioutgt --all-features
+
+  # With default features off, neither package may reach sideway or
+  # rdma-mummy-sys: no rdma-core headers or libclang are installed here on
+  # purpose, so a build that still pulls them in fails.
+  no-rdma:
+    name: build without rdma-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p ioutgt --no-default-features
+      - run: cargo build -p ioutgt-nvme --no-default-features
+      - name: no RDMA crate in the TCP-only dependency tree
+        run: |
+          ! cargo tree -p ioutgt-nvme --no-default-features | grep 'sideway\|rdma-mummy-sys'
 
   msrv:
     name: MSRV (1.88) check

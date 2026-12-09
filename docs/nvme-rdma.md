@@ -3,6 +3,16 @@
 A standalone binary on the shared `ioutgt::harness` queue-thread pool.
 Kernel-host interop works on soft-RoCE (rxe, VM tests) and mlx5.
 
+The transport is two layers. The protocol-neutral verbs/CM layer is
+`ioutgt::rdma` (`ioutgt/src/rdma/`, feature `rdma` of `ioutgt`): `cm`
+(CM channel, identifiers, events), `listener` (`RdmaListener<A:
+CmAdmit>`), `cq` (reactor-driven CQ reaping), `wr` (wr_id encoding, WR
+posting helpers), `stats` (WR counters and batch histograms), and the
+`verbs` loopback scaffolding (tests / `test-helpers`). The NVMe layer is
+`ioutgt-nvme::rdma`: `cmproto` (the `nvme_rdma_cm_*` private data),
+`admit` (`NvmeAdmit`, the `CmAdmit` rule over it), `sgl`, `flow`,
+`target` (the queue) and `transport` (the harness plug-in).
+
 This doc covers only the RDMA layer. Shared parts:
 [`architecture.md`](architecture.md) §2, §4, §5.1 (threads, reactor,
 slots, transport contract), §5.1.2 (how RDMA plugs in), §6–§7 (NVMe
@@ -57,19 +67,19 @@ covers verbs: device, PD, MR, CQ + completion channel, RC QP.
 
 sideway's CM API cannot read CONNECT_REQUEST private data
 (`nvme_rdma_cm_req`, which carries the qid), reply with private data, or
-`reject`. So `cm.rs` calls librdmacm through **`rdma-mummy-sys`**,
-sideway's own FFI layer (the types unify). It also supplies the CQ-event
-calls sideway does not wrap (req_notify / get_cq_event / ack). `cm.rs`
-copies sideway's names, so it can move back once sideway gains
-`Event::private_data()`, `ConnectionParameter::setup_private_data`,
-`Identifier::reject`, `setup_send_with_inv`, and access to an existing
-`DeviceContext`.
+`reject`. So `ioutgt::rdma::cm` calls librdmacm through
+**`rdma-mummy-sys`**, sideway's own FFI layer (the types unify). It also
+supplies the CQ-event calls sideway does not wrap (req_notify /
+get_cq_event / ack). `cm` copies sideway's names, so it can move back
+once sideway gains `Event::private_data()`,
+`ConnectionParameter::setup_private_data`, `Identifier::reject`,
+`setup_send_with_inv`, and access to an existing `DeviceContext`.
 
 | Raw seam | Where |
 |----------|-------|
 | cm_id `ibv_context` → sideway `DeviceContext` (layout-asserted transmute; reason for the exact pin) | `Identifier::get_device_context()` |
 | CM QP attributes: `rdma_init_qp_attr`, applied with raw `ibv_modify_qp` | `get_qp_attr` |
-| `SEND_WITH_INV` when the host SGL asks for remote invalidation | `wr.rs::wr_send_with_inv` |
+| `SEND_WITH_INV` when the host SGL asks for remote invalidation | `ioutgt::rdma::wr::wr_send_with_inv` |
 
 ## Threading: CM thread → control thread → queue thread
 
@@ -80,12 +90,13 @@ a **CM thread** (`ioutgt-rdma-cm`) with its own reactor:
 ```text
  CM thread (own io_uring)
  │ bind: retry rdma_bind_addr up to 120 × 250 ms (rxe GID may be late)
- │ RdmaListener::accept   (one CM channel serves all cm_ids)
- │   CONNECT_REQUEST ─► parse CmReq; bad recfmt / length ─► typed reject
+ │ RdmaListener<NvmeAdmit>::accept   (one CM channel serves all cm_ids)
+ │   CONNECT_REQUEST ─► NvmeAdmit::admit parses CmReq;
+ │                      bad recfmt / length ─► reject with its CmRej
  │                      ok ─► adopt child cm_id, keep a ConnSlot
  │   ESTABLISHED     ─► ack
  │   DISCONNECTED    ─► DREP, fire `stop`, drop the ConnSlot
- ▼ RdmaRaw {cm_id, qid, hsqsize, stop} ── bounded mpsc (256) ──►
+ ▼ RdmaRaw<CmReq> {cm_id, req, stop} ── bounded mpsc (256) ──►
 
  control thread (harness plain Tokio, same as TCP)
  │ handshake = wrap as RdmaConn (no wire IO; Connect comes over the QP)
@@ -333,7 +344,7 @@ Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 
 | Gate | Script | Proves |
 |------|--------|--------|
-| verbs loopback | `testing/run_rdma_loopback.sh` | verbs layer alone, rxe in the VM |
+| verbs loopback | `testing/run_rdma_loopback.sh` | the `rxe_` tests of both lib harnesses, rxe in the VM: `ioutgt`'s (verbs loopback, CQ reaping) and `ioutgt-nvme`'s (CM loopback, admin reap-error teardown) |
 | bring-up | `testing/run_rdma_connect.sh` | rxe + kernel host: discover, connect, write/read-back `cmp`, fio verify, disconnect |
 | A/B | `testing/run_rdma_compare.sh` | same driver vs ioutgt **and** nvmet-rdma (loop bdevs; guest tmpfs cannot back either file backend) |
 | box perf | `testing/two_nic/realwire_rdma.sh` | mlx5, fio / fio_perf vs nvmet-rdma; `ibperf` = raw link baseline |
