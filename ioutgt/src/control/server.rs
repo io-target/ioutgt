@@ -58,7 +58,9 @@ pub trait CtlOps: Send + Sync + 'static {
     /// Handle a protocol op. `request` is the whole request object,
     /// `"op"` included. `None` = this protocol has no such op.
     fn handle(&self, op: &str, request: serde_json::Value) -> Option<Response>;
-    /// Extra top-level fields merged into the GET_STATS reply.
+    /// Extra top-level fields merged into the GET_STATS reply. The keys
+    /// `leaked_connections` and `threads` are the server's own: a field
+    /// returned under either name is overwritten.
     fn stats_extra(&self) -> serde_json::Map<String, serde_json::Value>;
 }
 
@@ -153,6 +155,10 @@ async fn get_stats(state: &CtlState, clear: bool) -> Response {
         });
     }
     let mut data = state.ops.stats_extra();
+    debug_assert!(
+        !data.contains_key("leaked_connections") && !data.contains_key("threads"),
+        "CtlOps::stats_extra returned a key GET_STATS reserves"
+    );
     // Process-wide and never cleared: each leaked connection
     // still holds a connection slot.
     data.insert(
