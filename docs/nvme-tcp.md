@@ -271,21 +271,27 @@ could expire the controller before the IO ticks had reported.
    pool, so a read parked on a full pool fails (`ABORT_QUEUE`) rather
    than wait for pages held by responses a dead or stalled send task
    will not release; wait (up to 10 s) until no slot is executing; close
-   the send list; abort the
-   connection with `connect(fd, AF_UNSPEC)` (a TCP disconnect: RST, the
-   write and retransmit queues purged, the fd left open); wait (up to
-   10 s) for the send task and any slot that started late. The abort,
-   not a `shutdown(fd)`, is what lets a `--send-zc` send task finish: its
-   notifications wait on skbs the host never acked, which a shutdown
-   leaves queued for as long as the host's window stays shut. Kernel
-   nvmet aborts the same way (`sock_no_linger()` before release).
-   The cost: every teardown ends in a RST, not a FIN, and bytes still in
-   the kernel's write queue are dropped. A C2HTermReq is always handed
-   to the kernel before teardown starts, but if it has not left the host
-   yet (closed receive window, slow link, a segment awaiting retransmit)
-   the RST discards it. The host then recovers exactly as it does from
-   the TermReq; only the FES diagnostic is lost. The close itself is
-   still logged on the target.
+   the send list; `shutdown(fd)`, which fails a parked send and ends
+   the connection with a FIN; wait (up to 10 s in all) for the sender
+   and any slot that started late. The sender is the send task followed
+   by a flush wait, which ends once the host has acked every byte the
+   socket holds (`SIOCOUTQ` reads 0). If the sender is still running
+   after 1 s, abort the connection with `connect(fd, AF_UNSPEC)` (a TCP
+   disconnect: RST, the write and retransmit queues purged, the fd left
+   open). The abort is for a host that is gone or has stopped reading:
+   a shutdown leaves its unacked data queued, which under `--send-zc`
+   pins the send task's notifications, and otherwise would leave an
+   orphaned socket retransmitting after the close. Kernel nvmet aborts
+   the same way (`sock_no_linger()` before release).
+   The cost of the abort: bytes still in the kernel's write queue are
+   dropped. A C2HTermReq is always handed to the kernel before teardown
+   starts, and a host that acks it within that second gets it, then
+   the FIN; a host that does not (closed receive window, a segment
+   still awaiting retransmit) loses it to the RST, and recovers exactly
+   as it does from the TermReq, less the FES diagnostic. The close
+   itself is still logged on the target. A host that sends more bytes
+   after the target's `shutdown(fd)` draws a RST from the kernel either
+   way, as with nvmet; the TermReq is already on its way by then.
 4. Still busy, or the send task panicked (a panic can skip its ZC
    drain) → **leak** queue, tasks, socket and permit; never free
    memory the kernel may touch, and never let the fd number be reused
@@ -301,7 +307,7 @@ could expire the controller before the IO ticks had reported.
 If `run_queue` itself is dropped mid-flight, the started queue leaks, and
 so do the socket and the permit. The socket is shut down, not closed, so
 the host sees the connection end, except when the drop lands inside
-`Queue::shutdown` before its abort in step 3: the socket then leaks
+`Queue::shutdown` before the `shutdown(fd)` in step 3: the socket then leaks
 without being shut down. The controller does not leak: the
 `abandon_on_drop` guard, held until step 5, marks it gone (its IO queues
 close) and removes it from the registry with `Registry::try_remove`,

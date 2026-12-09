@@ -1423,7 +1423,7 @@ async fn close_queue<R>(
     ctx.close();
     // Nothing to unwedge: RDMA has no send task, and the reap loop, which
     // posted the responses, has returned.
-    let teardown = q.shutdown(|| {}, resources()).await;
+    let teardown = q.shutdown(|_| {}, resources()).await;
     ctx.retire();
     teardown
 }

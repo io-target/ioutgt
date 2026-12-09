@@ -220,7 +220,7 @@ each other; they meet only in the queue:
 | harness → transport | `T::handshake`, `T::run_queue(conn, on_ctx)` (`on_ctx` registers per-connection stats) |
 | transport → uring | op futures, mailbox |
 | transport → core | `QueueCore<Sqe>` / `SlotArray` API; send work type (`SendWork`) is transport-owned |
-| transport → queue | `Queue::install`, `start(exec)`, `spawn_sender` (TCP), `shutdown(unwedge, R)`; `R` is the transport's resources (socket or verbs side, plus its `ConnPermit`) |
+| transport → queue | `Queue::install`, `start(exec)`, `spawn_sender` (TCP), `shutdown(unwedge, R)`, where `unwedge` is called with `Unwedge::Signal`, then `Unwedge::Abort` if the sender is stuck; `R` is the transport's resources (socket or verbs side, plus its `ConnPermit`) |
 | tcp → stream | `StreamSender` / `StreamReader`, driven by transport closures |
 | nvme → backend | `Backend` trait behind `Arc<Namespace>` |
 | control → core | `Registry`, `Subsystem` add/remove; `GET_STATS` via harness `StatsSource` closures over the mailboxes |
@@ -309,9 +309,10 @@ A transport supplies six pieces (authoritative statement):
    fails with `ABORT_QUEUE`: the pages it waits for belong to responses
    that only the send path frees, and that path is dead or about to be
    aborted) → wait for `executing` = 0
-   → `SendList::close` + unwedge (TCP aborts the connection, which
-   purges unacked zero-copy data) → join the send task (drain
-   work and ZC notifications) → free. Each wait has a time budget; if a
+   → `SendList::close` + unwedge (TCP shuts the socket down) → join the
+   send task (drain work and ZC notifications; if it is still running
+   after a tenth of the budget, unwedge again: TCP aborts the
+   connection, which purges unacked zero-copy data) → free. Each wait has a time budget; if a
    backend or send never finishes, leak rather than use-after-free. The
    transport stops intake; `Queue::shutdown(unwedge, R)` (`ioutgt-queue`)
    does the rest, and frees the transport's resources `R` (TCP: socket +

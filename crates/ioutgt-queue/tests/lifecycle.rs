@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ioutgt_core::pool::{BufPool, PAGE};
 use ioutgt_core::queue::QueueCore;
 use ioutgt_core::slotq::{SendList, SlotState, Violation};
-use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
+use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
 use ioutgt_uring::{QueueRuntime, RingConfig, ops};
 
 /// Toy command: an id to echo back after `delay_ms`.
@@ -276,7 +276,7 @@ fn echo_round_trip_full_depth() {
         assert!(core.idle());
         assert_eq!(core.executing(), 0);
         assert!(core.violation().is_none());
-        assert_eq!(q.shutdown(|| {}, ()).await, Teardown::Clean);
+        assert_eq!(q.shutdown(|_| {}, ()).await, Teardown::Clean);
     });
 }
 
@@ -363,7 +363,7 @@ fn exec_closure_dropped_after_clean_shutdown() {
         core.release_tag(tag);
         assert!(weak.upgrade().is_some(), "the slot tasks hold the closure");
 
-        assert_eq!(q.shutdown(|| {}, ()).await, Teardown::Clean);
+        assert_eq!(q.shutdown(|_| {}, ()).await, Teardown::Clean);
         // The aborted tasks drop their futures, and with them the last
         // `Rc<F>`, the next time the LocalSet runs: no cycle keeps the
         // connection alive.
@@ -384,7 +384,7 @@ fn fixed_buffer_index_recycled_across_queues() {
         for i in 0..129 {
             let (q, _got) = echo_queue(cfg(4));
             assert!(q.core().pool().buf_index().is_some(), "cycle {i}");
-            assert_eq!(q.shutdown(|| {}, ()).await, Teardown::Clean, "cycle {i}");
+            assert_eq!(q.shutdown(|_| {}, ()).await, Teardown::Clean, "cycle {i}");
         }
         assert_eq!(ioutgt_uring::fixed_buffers_free(), base);
     });
@@ -416,7 +416,10 @@ fn shutdown_drains_executing_before_closing_send() {
         let seen = Rc::new(Cell::new(None));
         let unwedge = {
             let (seen, core) = (Rc::clone(&seen), Rc::clone(&core));
-            move || seen.set(Some(core.executing()))
+            move |step| {
+                assert_eq!(step, Unwedge::Signal, "a prompt drain needs no abort");
+                seen.set(Some(core.executing()));
+            }
         };
         assert_eq!(q.shutdown(unwedge, ()).await, Teardown::Clean);
         assert_eq!(seen.get(), Some(0), "unwedge ran before the drain");
@@ -455,7 +458,7 @@ fn exec_started_during_drain_is_waited_for() {
             }
         });
 
-        let t = q.shutdown(|| {}, ()).await;
+        let t = q.shutdown(|_| {}, ()).await;
         assert_eq!(t, Teardown::Clean, "a late exec is drained, not leaked");
         assert_eq!(core.executing(), 0);
     });
@@ -512,7 +515,7 @@ fn wedged_exec_leaks() {
         .await;
 
         let (r, dropped) = resources();
-        let t = q.shutdown(|| {}, r).await;
+        let t = q.shutdown(|_| {}, r).await;
         assert_eq!(
             t,
             Teardown::Leaked {
@@ -545,7 +548,7 @@ fn wedged_sender_leaks() {
         let pool = Rc::downgrade(q.core().pool());
 
         let (r, dropped) = resources();
-        let t = q.shutdown(|| {}, r).await;
+        let t = q.shutdown(|_| {}, r).await;
         assert_eq!(
             t,
             Teardown::Leaked {
@@ -556,6 +559,86 @@ fn wedged_sender_leaks() {
         );
         assert!(!dropped.get(), "R must be leaked with the queue");
         assert!(pool.upgrade().is_some(), "arena alive");
+    });
+}
+
+/// A sender that only the abort frees (TCP: zero-copy notifications
+/// pinned by data the host never acked) gets it after the grace, not at
+/// once, and the teardown is then clean.
+#[test]
+fn stuck_sender_is_aborted_after_the_grace() {
+    let rt = runtime();
+    rt.block_on(async {
+        let budget = Duration::from_millis(500);
+        let mut q: Queue<Req, Reply> = Queue::install(QueueConfig {
+            teardown_budget: budget,
+            ..cfg(4)
+        });
+        q.start(async |tag, req| echo(tag, req).await);
+        let gate = Rc::new(Gate::default());
+        q.spawn_sender({
+            let gate = Rc::clone(&gate);
+            async move { gate.wait().await }
+        });
+
+        let start = Instant::now();
+        let steps = Rc::new(RefCell::new(Vec::new()));
+        let unwedge = {
+            let steps = Rc::clone(&steps);
+            move |step| {
+                steps.borrow_mut().push((step, start.elapsed()));
+                if step == Unwedge::Abort {
+                    gate.open();
+                }
+            }
+        };
+        assert_eq!(q.shutdown(unwedge, ()).await, Teardown::Clean);
+        let steps = steps.borrow();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        assert_eq!((steps[0].0, steps[1].0), (Unwedge::Signal, Unwedge::Abort));
+        assert!(
+            steps[1].1 - steps[0].1 >= budget / 10,
+            "abort before the grace ran out: {steps:?}"
+        );
+    });
+}
+
+/// The abort is for the sender: a slot still executing after the grace,
+/// with the sender already done, must not cost the host a reset.
+#[test]
+fn late_exec_alone_draws_no_abort() {
+    let rt = runtime();
+    rt.block_on(async {
+        let budget = Duration::from_millis(500);
+        let gate = Rc::new(Gate::default());
+        let (q, _got) = started_queue(
+            QueueConfig {
+                teardown_budget: budget,
+                ..cfg(4)
+            },
+            {
+                let gate = Rc::clone(&gate);
+                async move |tag, req| {
+                    gate.wait().await;
+                    echo(tag, req).await
+                }
+            },
+        );
+        let core = Rc::clone(q.core());
+        // `Ready` at step 1, so its exec starts during step 4 and runs
+        // past the grace (50 ms).
+        let tag = core.claim_tag().expect("free tag");
+        core.submit(tag, Req { id: 1, delay_ms: 0 });
+        tokio::task::spawn_local({
+            let gate = Rc::clone(&gate);
+            async move {
+                sleep_ms(150).await;
+                gate.open();
+            }
+        });
+
+        let unwedge = |step| assert_eq!(step, Unwedge::Signal, "abort for a late exec");
+        assert_eq!(q.shutdown(unwedge, ()).await, Teardown::Clean);
     });
 }
 
@@ -583,7 +666,7 @@ fn panicked_sender_leaks() {
         let pool = Rc::downgrade(q.core().pool());
 
         let (r, dropped) = resources();
-        let t = q.shutdown(|| {}, r).await;
+        let t = q.shutdown(|_| {}, r).await;
         assert_eq!(
             t,
             Teardown::Leaked {
@@ -630,7 +713,7 @@ fn panicked_exec_leaks() {
         assert_eq!(q.core().executing(), 1, "the slot stays executing");
 
         let (r, dropped) = resources();
-        let t = q.shutdown(|| {}, r).await;
+        let t = q.shutdown(|_| {}, r).await;
         assert_eq!(
             t,
             Teardown::Leaked {
@@ -682,7 +765,7 @@ fn resources_dropped_after_fixed_buffer_release() {
             pool: Rc::clone(q.core().pool()),
             seen: Rc::clone(&seen),
         };
-        assert_eq!(q.shutdown(|| {}, probe).await, Teardown::Clean);
+        assert_eq!(q.shutdown(|_| {}, probe).await, Teardown::Clean);
         let (index, free) = seen.get().expect("R dropped on a clean shutdown");
         assert_eq!(index, None, "index taken before R drops");
         assert_eq!(free, base, "slot unregistered before R drops");
@@ -708,7 +791,7 @@ fn cancelled_shutdown_leaks() {
 
         let (r, dropped) = resources();
         {
-            let mut fut = pin!(q.shutdown(|| {}, r));
+            let mut fut = pin!(q.shutdown(|_| {}, r));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(fut.as_mut().poll(&mut cx).is_pending(), "draining");
         }
@@ -730,7 +813,7 @@ fn unpolled_shutdown_drop_leaks() {
         let (r, dropped) = resources();
         // Dropped before its first poll: R must not be released while the
         // started queue leaks.
-        drop(q.shutdown(|| {}, r));
+        drop(q.shutdown(|_| {}, r));
         assert!(!dropped.get(), "R must be leaked with the queue");
         assert!(pool.upgrade().is_some(), "arena alive");
     });
@@ -762,7 +845,7 @@ fn leaked_queue_releases_reactor_reference() {
             },
         )
         .await;
-        let t = q.shutdown(|| {}, ()).await;
+        let t = q.shutdown(|_| {}, ()).await;
         assert!(matches!(t, Teardown::Leaked { executing: 1, .. }), "{t:?}");
         assert_eq!(Rc::strong_count(&reactor), strong);
         assert_eq!(ioutgt_uring::fixed_buffers_free(), base - 1);
@@ -800,12 +883,12 @@ fn shutdown_disarms_poison_hook() {
         let fired = arm_hook(q.core());
         q.core().poison(violation());
         assert!(fired.get(), "hook armed");
-        assert_eq!(q.shutdown(|| {}, ()).await, Teardown::Clean);
+        assert_eq!(q.shutdown(|_| {}, ()).await, Teardown::Clean);
 
         let (q, _got) = echo_queue(cfg(4));
         let core = Rc::clone(q.core());
         let fired = arm_hook(&core);
-        assert_eq!(q.shutdown(|| {}, ()).await, Teardown::Clean);
+        assert_eq!(q.shutdown(|_| {}, ()).await, Teardown::Clean);
         core.poison(violation());
         assert!(!fired.get(), "hook ran after shutdown");
 
@@ -816,7 +899,7 @@ fn shutdown_disarms_poison_hook() {
         let fired = arm_hook(&core);
         let poison = {
             let core = Rc::clone(&core);
-            move || core.poison(violation())
+            move |_| core.poison(violation())
         };
         assert_eq!(q.shutdown(poison, ()).await, Teardown::Clean);
         assert!(core.violation().is_some());
@@ -880,7 +963,7 @@ fn pool_waiter_does_not_hold_up_teardown() {
             submit_executing(&core, Req { id: 2, delay_ms: 0 }).await;
 
             let (r, dropped) = resources();
-            let t = q.shutdown(|| {}, r).await;
+            let t = q.shutdown(|_| {}, r).await;
             assert_eq!(t, Teardown::Clean, "with_sender={with_sender}");
             assert!(dropped.get(), "R released (with_sender={with_sender})");
             assert_eq!(

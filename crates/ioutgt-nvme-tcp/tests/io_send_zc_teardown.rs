@@ -7,8 +7,9 @@
 //! dropped off the network) leaves those skbs in the write queue, and
 //! `shutdown(SHUT_RDWR)` does not purge it, so a teardown that waits for
 //! the notifications runs out of budget and leaks the connection's fd
-//! and permit. The teardown must abort the connection instead, which
-//! purges the write queue and fires the notifications.
+//! and permit. The teardown must abort the connection once the send
+//! task has outlived the shutdown by its 1 s grace, which purges the
+//! write queue and fires the notifications.
 //!
 //! This file holds exactly one test: it watches the process-wide
 //! queue-thread pool (reclaimed only once every connection permit is

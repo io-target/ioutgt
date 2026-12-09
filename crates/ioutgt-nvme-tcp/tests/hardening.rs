@@ -76,6 +76,35 @@ fn unknown_pdu_type_terminates() {
     assert_target_alive(addr);
 }
 
+/// A protocol-error close is orderly: the C2HTermReq, then a FIN. The
+/// target must not reset a connection whose host is still there, since a
+/// RST can overtake or discard the TermReq that says why.
+#[test]
+fn term_close_is_a_fin_not_a_reset() {
+    let addr = start_target();
+    let mut admin = Client::handshake(addr, false, false);
+    admin.connect(0, 32, 0xFFFF, 1);
+    // One whole, unknown header: the target reads all of it, so nothing
+    // unread is left to turn its close into a reset.
+    admin
+        .stream()
+        .write_all(&[0xEE, 0, 24, 0, 24, 0, 0, 0])
+        .unwrap();
+    let stream = admin.stream();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // The whole TermReq: its 24-byte header, no data.
+    let mut buf = [0u8; 256];
+    stream.read_exact(&mut buf[..24]).expect("term PDU");
+    // Past the teardown and its 1 s abort grace, so any reset the target
+    // was going to send has arrived by now.
+    std::thread::sleep(Duration::from_millis(1500));
+    let end = stream.read(&mut buf);
+    assert!(matches!(end, Ok(0)), "expected FIN, got {end:?}");
+    assert_target_alive(addr);
+}
+
 #[test]
 fn oversized_plen_terminates() {
     let addr = start_target();
