@@ -199,7 +199,7 @@ backstop against missed wakeups (`reactor.rs`).
 
 | Aspect | nvmet | ioutgt |
 |---|---|---|
-| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-control/src/nvmet.rs`); validated before any thread starts |
+| Format | configfs (mkdir/echo/symlink); nvmetcli wraps it | nvmetcli JSON as the only config format (`ioutgt-harness/src/nvme/nvmet.rs`); validated before any thread starts |
 | Runtime changes | ports, subsystems, links, hosts, namespaces, ANA groups, referrals — all live | namespaces only: Unix-socket JSON API `ADD_NAMESPACE` / `REMOVE_NAMESPACE` / `LIST_NAMESPACE`, plus `LIST_CONTROLLER` and `GET_STATS` |
 | Namespace-change AEN | `nvmet_ns_changed` | the API sends a typed `CtrlEvent::NsChanged` to the edited subsystem's controllers only (as nvmet does); a Linux host sees a hot-added namespace without reconnecting |
 | Ignored nvmetcli attrs | — | `param`, `ana_groups`, `referrals`, PI and cntlid tuning are accepted and ignored |

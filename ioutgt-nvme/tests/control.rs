@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 
@@ -248,6 +249,49 @@ fn list_controller_reports_queues_and_namespaces() {
 /// `LIST_CONTROLLER` reports the controller's live KATO: a Set Features
 /// KATO after Connect shows up there (and in Get Features), not the
 /// value granted at Connect.
+/// The `GET_STATS` top-level shape (and the per-queue `cntlid` key) is
+/// wire format: the VM scripts and external tooling parse it.
+#[test]
+fn get_stats_top_level_keys_are_stable() {
+    let socket = std::env::temp_dir().join(format!("ioutgt-statskeys-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+
+    let mut config = ioutgt_nvme::tcp::TargetConfig::single_memory(NQN, 16);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    config.io_threads = 1;
+    config.control_socket = Some(socket.clone());
+    let addr = ioutgt_nvme::tcp::spawn_target(config).expect("target start");
+
+    let mut admin = Client::handshake(addr, false, false);
+    admin.connect(0, 32, 0xFFFF, 1);
+    admin.enable_controller(2);
+
+    let resp = ctl(&socket, r#"{"op":"GET_STATS"}"#);
+    assert_eq!(resp["ok"], true, "{resp}");
+    let data = &resp["data"];
+    let keys: BTreeSet<&str> = data
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "controller_info",
+            "controllers",
+            "leaked_connections",
+            "subsystems",
+            "threads"
+        ])
+    );
+    let q = &data["threads"][0]["queues"][0];
+    assert!(
+        q.get("cntlid").is_some() && q.get("qid").is_some(),
+        "{resp}"
+    );
+}
+
 #[test]
 fn list_controller_reports_updated_kato() {
     let socket = std::env::temp_dir().join(format!("ioutgt-kato-{}.sock", std::process::id()));

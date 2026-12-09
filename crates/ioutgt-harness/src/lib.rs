@@ -9,6 +9,7 @@
 //! [`spawn`] with its transport (e.g. NVMe/TCP or NVMe/RDMA).
 
 pub mod client;
+pub mod nvme;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -21,8 +22,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ioutgt_backend::AnyBackend;
-use ioutgt_control::config::{BackendConfig, NamespaceConfig, SubsystemConfig};
-use ioutgt_control::nvmet::NvmetTarget;
+use ioutgt_control::config::BackendConfig;
 use ioutgt_control::server::{CtlState, build_backend};
 use ioutgt_core::CtrlEvent;
 use ioutgt_core::permit::ConnPermit;
@@ -33,6 +33,9 @@ use ioutgt_core::subsystem::{Namespace, PortConfig, Subsystem};
 use ioutgt_cpus::{CpuTopology, spread_cpus};
 use ioutgt_uring::mailbox::{Mailbox, MailboxSender, mailbox};
 use ioutgt_uring::{QueueRuntime, RingConfig};
+use nvme::config::{NamespaceConfig, SubsystemConfig};
+use nvme::ctl::NvmeCtl;
+use nvme::nvmet::NvmetTarget;
 use tracing::{error, info, warn};
 
 /// What a connection reports to its queue thread once its dispatch state
@@ -209,7 +212,7 @@ impl TargetConfig {
     /// Must be called before [`spawn`]; the multi-port path verifies
     /// the process is still single-threaded and errors otherwise.
     pub fn apply_file(&mut self, path: &std::path::Path, trtype: TransportType) -> io::Result<()> {
-        let targets = ioutgt_control::nvmet::load(path, trtype).map_err(io::Error::other)?;
+        let targets = nvme::nvmet::load(path, trtype).map_err(io::Error::other)?;
         let ports = u16::try_from(targets.len()).map_err(|_| io::Error::other("too many ports"))?;
         let (index, mine) = fork_extra_ports(targets)?;
         self.listen = mine.listen;
@@ -912,17 +915,19 @@ fn spawn_control_api<C: Send + 'static>(
 
     let nudge = Arc::clone(senders);
     let state = Arc::new(CtlState {
-        port: Arc::clone(port),
-        registry: Arc::clone(registry),
-        notify: Box::new(move |ev| {
-            // Pool down → no live controllers to AER; the namespace edit
-            // still lands in the port model and shows up on the next connect.
-            if let Some(pool) = nudge.lock().expect("pool senders mutex").as_ref() {
-                let _ = pool.admin.send(AdminMsg::Event(ev));
-            }
+        ops: Box::new(NvmeCtl {
+            port: Arc::clone(port),
+            registry: Arc::clone(registry),
+            notify: Box::new(move |ev| {
+                // Pool down → no live controllers to AER; the namespace edit
+                // still lands in the port model and shows up on the next connect.
+                if let Some(pool) = nudge.lock().expect("pool senders mutex").as_ref() {
+                    let _ = pool.admin.send(AdminMsg::Event(ev));
+                }
+            }),
+            io_thread_groups: io_groups.to_vec(),
         }),
         stats_sources: build_stats_sources(senders, io_threads),
-        io_thread_groups: io_groups.to_vec(),
     });
     info!(path = %path.display(), "control socket listening");
     tokio::task::spawn_local(ioutgt_control::server::serve(listener, state));

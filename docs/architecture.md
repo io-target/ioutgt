@@ -69,8 +69,8 @@ harness    ┌──────────────────────
            │ generic; the one binary is a thin wrapper)                      │
            └─────────────────────────────────────────────────────────────────┘
 config     ┌─────────────────────────────────────────────────────────────────┐
-           │ ioutgt-control — nvmetcli config schema, UDS JSON               │
-           │ control server                                                  │
+           │ ioutgt-control — protocol-neutral UDS JSON control server       │
+           │ (CtlOps trait) + backend selection                              │
            └─────────────────────────────────────────────────────────────────┘
 mid        ┌───────────────────┐  ┌───────────────────┐
            │ ioutgt-nvme       │  │ ioutgt-backend    │
@@ -100,7 +100,7 @@ leaves     ┌───────────────────┐  ┌�
 | Crate | Role | Depends on |
 |-------|------|------------|
 | [`ioutgt-harness`](../crates/ioutgt-harness) | `spawn()`, queue-thread pool, control loop, `ctl`/`list`/`stat` client | core, backend, control, cpus, uring |
-| [`ioutgt-control`](../crates/ioutgt-control) | config (`config`, `nvmet`) + UDS control server | core, backend, cpus |
+| [`ioutgt-control`](../crates/ioutgt-control) | protocol-neutral UDS JSON control server (`server`: `CtlOps`, `GET_STATS`) + `BackendConfig`; the NVMe ops, target-model config and nvmetcli parser are staged in `ioutgt-harness::nvme` | core, backend |
 | [`ioutgt-nvme`](../ioutgt-nvme) | the NVMe package: sans-IO codec + NVMe command execution, the `tcp` and `rdma` (default feature) transport modules, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) | core, cpus, uring, queue, stream, backend, control, harness |
 | [`ioutgt-backend`](../crates/ioutgt-backend) | storage backends (`AnyBackend`) | core, uring |
 | [`ioutgt-queue`](../crates/ioutgt-queue) | queue lifetime `Queue<C, W>`: install + pool-arena registration, one task per slot, drain-or-leak teardown | core, uring |
@@ -464,6 +464,13 @@ never block.
 `--control-socket` to override. Client: `<bin> ctl '<json>'`,
 `<bin> list`, `<bin> stat [-i N | --clear]`.
 
+`ioutgt-control` owns the socket and `GET_STATS` (per-thread snapshots
+plus `leaked_connections`); any other op goes to the protocol's
+`CtlOps::handle`, and an op it does not know is answered `bad request:
+unknown op '<op>'`. The NVMe ops are `ioutgt-harness::nvme::ctl`
+(`NvmeCtl`), which also adds `controllers`, `controller_info` and
+`subsystems` to the `GET_STATS` reply.
+
 | Op | Effect |
 |----|--------|
 | `ADD_NAMESPACE`, `REMOVE_NAMESPACE` | runtime change via mailboxes + typed `CtrlEvent` AEN scoped to the edited subsystem; hosts rescan without reconnect |
@@ -477,7 +484,7 @@ their thread. `GET_STATS` sends a oneshot-reply message to each mailbox
 (500 ms timeout per thread); each thread snapshots, then clears if asked.
 
 **Config file**: `--config` takes kernel nvmet's schema (`nvmetcli
-save`, `/etc/nvmet/config.json`), parsed by `ioutgt-control::nvmet` and
+save`, `/etc/nvmet/config.json`), parsed by `ioutgt-harness::nvme::nvmet` and
 validated before any thread starts.
 
 - Each port of the binary's fabric gives a listen address. Several ports

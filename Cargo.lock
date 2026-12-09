@@ -381,9 +381,9 @@ version = "0.1.0"
 dependencies = [
  "ioutgt-backend",
  "ioutgt-core",
- "ioutgt-cpus",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -411,6 +411,7 @@ dependencies = [
  "ioutgt-cpus",
  "ioutgt-uring",
  "libc",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

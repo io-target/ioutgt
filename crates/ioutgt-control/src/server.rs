@@ -1,71 +1,35 @@
 //! Newline-delimited JSON control API over a Unix domain socket.
 //!
-//! Runs on the control thread. Namespace mutations go through the
-//! subsystem's versioned table (IO threads pick them up via their
-//! generation caches) and nudge connected controllers' AERs through the
-//! provided callback (a mailbox send to the admin thread).
-
-#![allow(missing_docs)] // request/response fields mirror the JSON protocol
+//! Runs on the control thread, never on the IO path. The server owns
+//! the transport (one JSON object per line) and `GET_STATS`
+//! aggregation; every other op is handed to the protocol's [`CtlOps`].
 
 use std::sync::Arc;
 
 use ioutgt_backend::{AnyBackend, FileBackend, MemoryBackend, NullBackend};
-use ioutgt_core::registry::Registry;
-use ioutgt_core::subsystem::{Namespace, PortConfig};
-use ioutgt_core::{Backend, CtrlEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::config::BackendConfig;
-
-/// Control request (one JSON object per line).
-#[derive(Debug, Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
-pub enum Request {
-    #[serde(rename = "ADD_NAMESPACE")]
-    AddNamespace {
-        /// Defaults to the only subsystem when just one is configured.
-        #[serde(default)]
-        subsysnqn: Option<String>,
-        nsid: u32,
-        backend: BackendConfig,
-    },
-    #[serde(rename = "REMOVE_NAMESPACE")]
-    RemoveNamespace {
-        #[serde(default)]
-        subsysnqn: Option<String>,
-        nsid: u32,
-    },
-    #[serde(rename = "LIST_NAMESPACE")]
-    ListNamespace {
-        #[serde(default)]
-        subsysnqn: Option<String>,
-    },
-    #[serde(rename = "GET_STATS")]
-    GetStats {
-        /// Zero every counter after this snapshot (the reply still
-        /// carries the pre-clear totals).
-        #[serde(default)]
-        clear: bool,
-    },
-    #[serde(rename = "LIST_CONTROLLER")]
-    ListController,
-}
 
 /// Control response (one JSON object per line).
 #[derive(Debug, Serialize)]
 pub struct Response {
+    /// Whether the op succeeded.
     pub ok: bool,
+    /// Failure description when `ok` is false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Op-specific payload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
 
 impl Response {
-    fn ok(data: Option<serde_json::Value>) -> Response {
+    /// A success reply carrying `data`.
+    pub fn ok(data: Option<serde_json::Value>) -> Response {
         Response {
             ok: true,
             error: None,
@@ -73,7 +37,8 @@ impl Response {
         }
     }
 
-    fn err(message: impl Into<String>) -> Response {
+    /// A failure reply carrying `message`.
+    pub fn err(message: impl Into<String>) -> Response {
         Response {
             ok: false,
             error: Some(message.into()),
@@ -88,21 +53,34 @@ impl Response {
 pub type StatsSource =
     Box<dyn Fn(bool, tokio::sync::oneshot::Sender<serde_json::Value>) + Send + Sync>;
 
+/// The protocol's side of the control API: ops beyond `GET_STATS`.
+pub trait CtlOps: Send + Sync + 'static {
+    /// Handle a protocol op. `request` is the whole request object,
+    /// `"op"` included. `None` = this protocol has no such op.
+    fn handle(&self, op: &str, request: serde_json::Value) -> Option<Response>;
+    /// Extra top-level fields merged into the GET_STATS reply.
+    fn stats_extra(&self) -> serde_json::Map<String, serde_json::Value>;
+}
+
 /// Shared state the API operates on.
 pub struct CtlState {
-    pub port: Arc<PortConfig<AnyBackend>>,
-    pub registry: Arc<Registry>,
-    /// Invoked after any namespace change: routes a typed controller event to the
-    /// admin queue thread.
-    pub notify: Box<dyn Fn(CtrlEvent) + Send + Sync>,
+    /// The protocol's ops.
+    pub ops: Box<dyn CtlOps>,
     /// One per queue thread (admin first, then io threads), for
     /// GET_STATS aggregation.
     pub stats_sources: Vec<StatsSource>,
-    /// Full online CPU group (kernel cpulist) for each IO thread, indexed by
-    /// io-thread number (qid n maps to io thread `(n-1) % len`). The thread is
-    /// pinned to the group's first CPU; `LIST_CONTROLLER` reports the whole
-    /// group so the harness can steer NIC IRQ affinity across it.
-    pub io_thread_groups: Vec<String>,
+}
+
+/// `GET_STATS` request fields (the `"op"` key is checked by the caller).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetStats {
+    #[serde(rename = "op")]
+    _op: String,
+    /// Zero every counter after this snapshot (the reply still
+    /// carries the pre-clear totals).
+    #[serde(default)]
+    clear: bool,
 }
 
 /// Serve the control API until the listener fails. Spawn on the control
@@ -124,10 +102,7 @@ pub async fn serve(listener: tokio::net::UnixListener, state: Arc<CtlState>) {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let response = match serde_json::from_str::<Request>(&line) {
-                    Ok(request) => handle(&state, request).await,
-                    Err(err) => Response::err(format!("bad request: {err}")),
-                };
+                let response = dispatch(&state, &line).await;
                 let mut out = serde_json::to_string(&response).expect("serializable");
                 out.push('\n');
                 if write.write_all(out.as_bytes()).await.is_err() {
@@ -138,20 +113,54 @@ pub async fn serve(listener: tokio::net::UnixListener, state: Arc<CtlState>) {
     }
 }
 
-fn resolve<'a>(
-    state: &'a CtlState,
-    subsysnqn: Option<&str>,
-) -> Result<&'a Arc<ioutgt_core::subsystem::Subsystem<AnyBackend>>, Response> {
-    match subsysnqn {
-        Some(nqn) => state
-            .port
-            .subsystem(nqn)
-            .ok_or_else(|| Response::err(format!("unknown subsystem '{nqn}'"))),
-        None if state.port.subsystems.len() == 1 => {
-            Ok(state.port.subsystems.values().next().expect("len 1"))
-        }
-        None => Err(Response::err("subsysnqn required (multiple subsystems)")),
+async fn dispatch(state: &CtlState, line: &str) -> Response {
+    let request: serde_json::Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(err) => return Response::err(format!("bad request: {err}")),
+    };
+    let Some(op) = request
+        .get("op")
+        .and_then(|op| op.as_str())
+        .map(str::to_owned)
+    else {
+        return Response::err("bad request: expected an object with a string \"op\"");
+    };
+    if op == "GET_STATS" {
+        return match serde_json::from_value::<GetStats>(request) {
+            Ok(GetStats { clear, .. }) => get_stats(state, clear).await,
+            Err(err) => Response::err(format!("bad request: {err}")),
+        };
     }
+    state
+        .ops
+        .handle(&op, request)
+        .unwrap_or_else(|| Response::err(format!("bad request: unknown op '{op}'")))
+}
+
+async fn get_stats(state: &CtlState, clear: bool) -> Response {
+    // Per-queue/per-thread counters: ask each queue thread to
+    // snapshot (and on `clear`, then zero) its own Cell
+    // counters — a mailbox round trip per thread.
+    let mut threads = Vec::with_capacity(state.stats_sources.len());
+    for source in &state.stats_sources {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        source(clear, tx);
+        // A wedged queue thread must not hang the control API.
+        let reply = tokio::time::timeout(std::time::Duration::from_millis(500), rx).await;
+        threads.push(match reply {
+            Ok(Ok(value)) => value,
+            _ => json!({ "error": "thread unresponsive" }),
+        });
+    }
+    let mut data = state.ops.stats_extra();
+    // Process-wide and never cleared: each leaked connection
+    // still holds a connection slot.
+    data.insert(
+        "leaked_connections".into(),
+        json!(ioutgt_core::permit::leaked_connections()),
+    );
+    data.insert("threads".into(), json!(threads));
+    Response::ok(Some(serde_json::Value::Object(data)))
 }
 
 /// Build a backend from its config. Memory/null stores use 512 B blocks; a
@@ -180,190 +189,120 @@ pub fn build_backend(config: &BackendConfig, ring_enabled: bool) -> Result<AnyBa
     })
 }
 
-/// Namespace JSON body shared by `LIST_NAMESPACE` and `LIST_CONTROLLER`.
-fn ns_json(ns: &Namespace<AnyBackend>) -> serde_json::Value {
-    json!({
-        "nsid": ns.nsid,
-        "blocks": ns.backend.nr_blocks(),
-        "block_shift": ns.backend.block_shift(),
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-async fn handle(state: &CtlState, request: Request) -> Response {
-    match request {
-        Request::AddNamespace {
-            subsysnqn,
-            nsid,
-            backend,
-        } => {
-            let subsys = match resolve(state, subsysnqn.as_deref()) {
-                Ok(subsys) => subsys,
-                Err(response) => return response,
-            };
-            if nsid == 0 || nsid == u32::MAX {
-                return Response::err("nsid reserved");
-            }
-            let backend = match build_backend(&backend, state.port.recv_buf_bytes > 0) {
-                Ok(backend) => backend,
-                Err(err) => return Response::err(err),
-            };
-            let ns = Namespace {
-                nsid,
-                backend: Arc::new(backend),
-                // Derived from the resolved subsystem NQN (not the request's
-                // optional selector), unique per subsystem. Deliberately no
-                // uuid in this payload: only the config file can pin one;
-                // runtime adds always take the derived identity.
-                uuid: ioutgt_core::subsystem::namespace_uuid(&subsys.nqn, nsid),
-            };
-            if let Err(err) = subsys.add_namespace(ns) {
-                return Response::err(err);
-            }
-            info!(nsid, subsys = %subsys.nqn, "namespace added");
-            (state.notify)(CtrlEvent::NsChanged {
-                subsys: subsys.nqn.as_str().into(),
+    struct Stub;
+
+    impl CtlOps for Stub {
+        fn handle(&self, op: &str, _request: Value) -> Option<Response> {
+            (op == "PING").then(|| Response::ok(Some(json!({ "pong": true }))))
+        }
+
+        fn stats_extra(&self) -> serde_json::Map<String, Value> {
+            let mut map = serde_json::Map::new();
+            map.insert("extra".into(), json!(1));
+            map
+        }
+    }
+
+    fn sources(n: usize) -> Vec<StatsSource> {
+        (0..n)
+            .map(|i| -> StatsSource {
+                Box::new(move |_clear, tx| {
+                    let _ = tx.send(json!({ "thread": i }));
+                })
+            })
+            .collect()
+    }
+
+    /// Run `lines` over one connection to a fresh server; return the replies.
+    fn exchange(stats_sources: Vec<StatsSource>, lines: &[&str]) -> Vec<Value> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ctl.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let state = Arc::new(CtlState {
+                ops: Box::new(Stub),
+                stats_sources,
             });
-            Response::ok(None)
-        }
-        Request::RemoveNamespace { subsysnqn, nsid } => {
-            let subsys = match resolve(state, subsysnqn.as_deref()) {
-                Ok(subsys) => subsys,
-                Err(response) => return response,
-            };
-            if let Err(err) = subsys.remove_namespace(nsid) {
-                return Response::err(err);
+            tokio::task::spawn_local(serve(listener, state));
+            let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read).lines();
+            let mut replies = Vec::new();
+            for line in lines {
+                write.write_all(line.as_bytes()).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+                let reply = reader.next_line().await.unwrap().unwrap();
+                replies.push(serde_json::from_str(&reply).unwrap());
             }
-            info!(nsid, subsys = %subsys.nqn, "namespace removed");
-            (state.notify)(CtrlEvent::NsChanged {
-                subsys: subsys.nqn.as_str().into(),
-            });
-            Response::ok(None)
+            replies
+        })
+    }
+
+    #[test]
+    fn protocol_op_is_dispatched() {
+        let r = exchange(sources(0), &[r#"{"op":"PING"}"#]);
+        assert_eq!(r[0]["ok"], true);
+        assert_eq!(r[0]["data"]["pong"], true);
+    }
+
+    #[test]
+    fn get_stats_merges_protocol_fields() {
+        let r = exchange(sources(3), &[r#"{"op":"GET_STATS"}"#]);
+        assert_eq!(r[0]["ok"], true);
+        let data = r[0]["data"].as_object().unwrap();
+        let keys: std::collections::BTreeSet<&str> = data.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from(["extra", "leaked_connections", "threads"])
+        );
+        assert_eq!(data["threads"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn bad_requests_keep_the_connection() {
+        let r = exchange(
+            sources(0),
+            &[
+                r#"{"op":"NOPE"}"#,
+                r#"{"clear":true}"#,
+                "[1,2]",
+                "not json",
+                r#"{"op":"GET_STATS","bogus":1}"#,
+                r#"{"op":"PING"}"#,
+            ],
+        );
+        assert_eq!(r[0]["ok"], false);
+        assert_eq!(r[0]["error"], "bad request: unknown op 'NOPE'");
+        for reply in &r[1..5] {
+            assert_eq!(reply["ok"], false);
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("bad request: ")
+            );
         }
-        Request::ListNamespace { subsysnqn } => {
-            let subsys = match resolve(state, subsysnqn.as_deref()) {
-                Ok(subsys) => subsys,
-                Err(response) => return response,
-            };
-            let table = subsys.snapshot();
-            let list: Vec<_> = table.values().map(|ns| ns_json(ns)).collect();
-            Response::ok(Some(json!({ "namespaces": list })))
-        }
-        Request::GetStats { clear } => {
-            let subsystems: Vec<_> = state
-                .port
-                .subsystems
-                .values()
-                .map(|subsys| {
-                    json!({
-                        "nqn": subsys.nqn,
-                        "namespaces": subsys.snapshot().len(),
-                    })
-                })
-                .collect();
-            // Identity for the per-queue rows: which controller (and
-            // subsystem/host) each cntlid belongs to.
-            let controller_info: Vec<_> = state
-                .registry
-                .snapshot()
-                .into_iter()
-                .map(|entry| {
-                    json!({
-                        "cntlid": entry.cntlid,
-                        "subsysnqn": entry.subsys_nqn,
-                        "hostnqn": entry.hostnqn,
-                        "discovery": entry.discovery,
-                    })
-                })
-                .collect();
-            // Per-queue/per-thread counters: ask each queue thread to
-            // snapshot (and on `clear`, then zero) its own Cell
-            // counters — a mailbox round trip per thread.
-            let mut threads = Vec::with_capacity(state.stats_sources.len());
-            for source in &state.stats_sources {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                source(clear, tx);
-                // A wedged queue thread must not hang the control API.
-                let reply = tokio::time::timeout(std::time::Duration::from_millis(500), rx).await;
-                threads.push(match reply {
-                    Ok(Ok(value)) => value,
-                    _ => json!({ "error": "thread unresponsive" }),
-                });
-            }
-            Response::ok(Some(json!({
-                "controllers": state.registry.len(),
-                // Process-wide and never cleared: each leaked connection
-                // still holds a connection slot.
-                "leaked_connections": ioutgt_core::permit::leaked_connections(),
-                "controller_info": controller_info,
-                "subsystems": subsystems,
-                "threads": threads,
-            })))
-        }
-        Request::ListController => {
-            let controllers: Vec<_> = state
-                .registry
-                .snapshot()
-                .into_iter()
-                .map(|entry| {
-                    let namespaces: Vec<_> = state
-                        .port
-                        .subsystem(&entry.subsys_nqn)
-                        .map(|subsys| subsys.snapshot().values().map(|ns| ns_json(ns)).collect())
-                        .unwrap_or_default();
-                    let n = state.io_thread_groups.len();
-                    let queues: Vec<_> = entry
-                        .queues
-                        .iter()
-                        .map(|q| {
-                            // qid 0 is the admin thread (unpinned); io qid n is
-                            // served by io thread (n-1) % n_io_threads.
-                            let group = if q.qid == 0 || n == 0 {
-                                "*"
-                            } else {
-                                &state.io_thread_groups[(usize::from(q.qid) - 1) % n]
-                            };
-                            // Live affinity (re-read by tid), so it reflects
-                            // any post-connect re-pinning -- not the snapshot
-                            // taken at Connect (q.cpus).
-                            let cpus = ioutgt_cpus::thread::cpus_of(q.tid);
-                            json!({ "qid": q.qid, "depth": q.sqsize, "tid": q.tid,
-                                    "cpus": cpus, "group_cpus": group, "peer": q.peer })
-                        })
-                        .collect();
-                    json!({
-                        "cntlid": entry.cntlid,
-                        "subsysnqn": entry.subsys_nqn,
-                        "hostnqn": entry.hostnqn,
-                        "discovery": entry.discovery,
-                        "kato_ms": entry.liveness.kato_ms(),
-                        "queues": queues,
-                        "namespaces": namespaces,
-                    })
-                })
-                .collect();
-            // Discoverable inventory: what the discovery log would
-            // advertise, reported even with no controller connected.
-            let port_subsystems: Vec<_> = state
-                .port
-                .subsystems
-                .values()
-                .map(|subsys| {
-                    let namespaces: Vec<_> =
-                        subsys.snapshot().values().map(|ns| ns_json(ns)).collect();
-                    json!({ "nqn": subsys.nqn, "namespaces": namespaces })
-                })
-                .collect();
-            // An array from day one: multi-port is on the roadmap and
-            // the wire shape shouldn't need a breaking rename then.
-            Response::ok(Some(json!({
-                "pid": std::process::id(),
-                "ports": [{
-                    "traddr": state.port.traddr,
-                    "trsvcid": state.port.trsvcid,
-                    "subsystems": port_subsystems,
-                }],
-                "controllers": controllers,
-            })))
-        }
+        assert_eq!(r[5]["ok"], true);
+    }
+
+    #[test]
+    fn unresponsive_stats_source_reports_error() {
+        let silent: StatsSource = Box::new(|_clear, tx| drop(tx));
+        let r = exchange(vec![silent], &[r#"{"op":"GET_STATS"}"#]);
+        assert_eq!(
+            r[0]["data"]["threads"][0],
+            json!({ "error": "thread unresponsive" })
+        );
     }
 }
