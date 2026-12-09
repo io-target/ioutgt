@@ -35,11 +35,11 @@ use crate::registry::Registry;
 use crate::spec::Sqe;
 use crate::sqhd::SqHead;
 use crate::subsystem::PortConfig;
-use ioutgt_backend::AnyBackend;
-use ioutgt_core::permit::ConnPermit;
-use ioutgt_core::pool::MAX_SEGS;
-use ioutgt_core::queue::QueueCore;
-use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
+use ioutgt::backend::AnyBackend;
+use ioutgt::engine::permit::ConnPermit;
+use ioutgt::engine::pool::MAX_SEGS;
+use ioutgt::engine::queue::QueueCore;
+use ioutgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown};
 use rdma_mummy_sys::{ibv_modify_qp, ibv_qp_attr, ibv_qp_attr_mask, ibv_qp_state, ibv_sge};
 use sideway::ibverbs::AccessFlags;
 use sideway::ibverbs::completion::{
@@ -825,7 +825,7 @@ impl RdmaQueue {
                 as Box<dyn Fn() -> bool>
         });
         let probe_core = Rc::clone(&self.core);
-        ioutgt_uring::add_park_probe(
+        ioutgt::uring::add_park_probe(
             Box::new(move || {
                 let mut staged = shared.staged.borrow_mut();
                 let drain = |staged: &mut Vec<(u64, u32)>| {
@@ -887,13 +887,13 @@ impl RdmaQueue {
         &mut self,
         ctx: &Rc<ConnCtx<AnyBackend>>,
         comps: &mut Vec<(u64, u32)>,
-        mut backstop: std::pin::Pin<&mut ioutgt_uring::ops::Sleep>,
+        mut backstop: std::pin::Pin<&mut ioutgt::uring::ops::Sleep>,
     ) -> io::Result<bool> {
         crate::rdma::cq::arm(&self.verbs.cq)?;
         let stop = self.process_cqes(comps)?;
         // Reset the persistent timer only after firing (a busy select! cannot
         // starve it, since it is not rebuilt every wake).
-        backstop.set(ioutgt_uring::ops::sleep(BACKSTOP)?);
+        backstop.set(ioutgt::uring::ops::sleep(BACKSTOP)?);
         // Piggyback the controller-liveness tick on the backstop cadence (see
         // [`Self::liveness`]); skip it on a peer-gone poll.
         if stop {
@@ -926,7 +926,7 @@ impl RdmaQueue {
         // Persistent multishot poll on the comp-channel fd: one SQE, a CQE per
         // readiness edge (IORING_POLL_ADD_MULTI). Registered once, so the reap arm
         // never re-arms a one-shot poll every wake — no drop/re-submit churn.
-        let mut comp_poll = ioutgt_uring::ops::poll_add_multi(
+        let mut comp_poll = ioutgt::uring::ops::poll_add_multi(
             std::os::fd::AsRawFd::as_raw_fd(&self.verbs.channel),
             crate::rdma::cq::pollin(),
         )?;
@@ -937,7 +937,7 @@ impl RdmaQueue {
         // it fires, so a busy select! cannot starve it — the previous per-iteration
         // `sleep` rebuilt its timer op every wake and never survived to elapse
         // under load, which is exactly how a stranded completion wedged the queue.
-        let mut backstop = std::pin::pin!(ioutgt_uring::ops::sleep(BACKSTOP)?);
+        let mut backstop = std::pin::pin!(ioutgt::uring::ops::sleep(BACKSTOP)?);
         // The probe polls the CQ from the reactor; the guard removes it when
         // this function returns or its future is dropped, before the caller can
         // tear down anything it touches.
@@ -1043,7 +1043,7 @@ struct ParkProbe(u64);
 
 impl Drop for ParkProbe {
     fn drop(&mut self) {
-        ioutgt_uring::remove_park_probe(self.0);
+        ioutgt::uring::remove_park_probe(self.0);
     }
 }
 
@@ -1138,7 +1138,7 @@ pub(in crate::rdma) fn clamp_sqsize(qid: u16, hsqsize: u16, io_queue_size: u16) 
 /// with a pool of `pool_bytes`. The SQ bound follows the pool grain count
 /// (see [`build_conn_resources`]); the CQ covers SQ + RQ plus slack.
 pub(in crate::rdma) fn wr_budget(sqsize: u16, pool_bytes: usize) -> (u32, u32) {
-    let pool_grains = u32::try_from(pool_bytes / ioutgt_core::pool::PAGE).unwrap_or(u32::MAX);
+    let pool_grains = u32::try_from(pool_bytes / ioutgt::engine::pool::PAGE).unwrap_or(u32::MAX);
     let sq_wrs = (2 * pool_grains.max(1))
         .saturating_add(u32::from(sqsize) + 16)
         .clamp(u32::from(sqsize) * 2 + 8, 16384);
@@ -1466,7 +1466,7 @@ async fn close_queue<R>(
 /// halted too.
 ///
 /// Every leak of the resources is counted once, when this guard drops
-/// ([`ioutgt_core::permit::leaked_connections`]): still held, or handed
+/// ([`ioutgt::engine::permit::leaked_connections`]): still held, or handed
 /// over to a `shutdown` that did not report [`Teardown::Clean`] (it
 /// returned `Leaked`, or its future was dropped).
 ///
@@ -1515,7 +1515,7 @@ impl Drop for ConnResources {
             }
             // `Queue::shutdown` forgot them: it returned `Leaked`, or its
             // future was dropped before it finished.
-            None if !self.freed => ioutgt_core::permit::record_leaked_connection(),
+            None if !self.freed => ioutgt::engine::permit::record_leaked_connection(),
             None => {}
         }
     }
@@ -1532,8 +1532,8 @@ mod tests {
     };
     use crate::spec::{Cqe, admin_opcode};
     use crate::subsystem::TransportType;
-    use ioutgt_core::slotq::{SlotState, Violation};
-    use ioutgt_uring::{QueueRuntime, RingConfig};
+    use ioutgt::engine::slotq::{SlotState, Violation};
+    use ioutgt::uring::{QueueRuntime, RingConfig};
     use zerocopy::FromZeros;
 
     use super::*;
@@ -1681,7 +1681,7 @@ mod tests {
             trtype: TransportType::Rdma,
             max_qid: 1,
             io_queue_size: 4,
-            queue_buf_bytes: 16 * ioutgt_core::pool::PAGE,
+            queue_buf_bytes: 16 * ioutgt::engine::pool::PAGE,
             recv_buf_bytes: 0,
             poll: false,
             subsystems: BTreeMap::new(),
@@ -1713,7 +1713,7 @@ mod tests {
                 return v;
             }
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            ioutgt_uring::ops::sleep(Duration::from_millis(1))
+            ioutgt::uring::ops::sleep(Duration::from_millis(1))
                 .expect("sleep op")
                 .await
                 .expect("sleep");
@@ -1845,7 +1845,7 @@ mod tests {
                 start_queue(&mut q, &ctx);
                 if drain_waits {
                     q.spawn_sender(async {
-                        ioutgt_uring::ops::sleep(Duration::from_millis(20))
+                        ioutgt::uring::ops::sleep(Duration::from_millis(20))
                             .expect("sleep op")
                             .await
                             .expect("sleep");
@@ -1922,7 +1922,7 @@ mod tests {
                 if tries > 20 {
                     return Err(e);
                 }
-                ioutgt_uring::ops::sleep(Duration::from_millis(250))?.await?;
+                ioutgt::uring::ops::sleep(Duration::from_millis(250))?.await?;
             }
             let mut built: Option<(Arc<ProtectionDomain>, GenericCompletionQueue, _)> = None;
             loop {
@@ -2049,7 +2049,7 @@ mod tests {
                     }
                     return Ok(());
                 }
-                ioutgt_uring::ops::sleep(Duration::from_millis(1))?.await?;
+                ioutgt::uring::ops::sleep(Duration::from_millis(1))?.await?;
             }
             Err(io::Error::other(format!("wr {wr_id} never completed")))
         }
@@ -2149,7 +2149,7 @@ mod tests {
 
             let result = tokio::select! {
                 r = target => r.expect("target task")?,
-                _ = ioutgt_uring::ops::sleep(Duration::from_secs(20))? => {
+                _ = ioutgt::uring::ops::sleep(Duration::from_secs(20))? => {
                     panic!("run_conn did not end after the overflow");
                 }
             };

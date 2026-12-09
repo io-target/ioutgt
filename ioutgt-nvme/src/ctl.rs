@@ -13,10 +13,10 @@ use std::sync::Arc;
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
 use crate::subsystem::{Namespace, PortConfig, Subsystem};
-use ioutgt_backend::AnyBackend;
-use ioutgt_control::config::BackendConfig;
-use ioutgt_control::server::{CtlOps, Response, build_backend};
-use ioutgt_core::Backend;
+use ioutgt::backend::AnyBackend;
+use ioutgt::control::config::BackendConfig;
+use ioutgt::control::server::{CtlOps, Response, build_backend};
+use ioutgt::engine::Backend;
 use serde::Deserialize;
 use serde_json::json;
 use tracing::info;
@@ -228,7 +228,7 @@ impl NvmeCtl {
                         // Live affinity (re-read by tid), so it reflects
                         // any post-connect re-pinning -- not the snapshot
                         // taken at Connect (q.cpus).
-                        let cpus = ioutgt_cpus::thread::cpus_of(q.tid);
+                        let cpus = ioutgt::cpus::thread::cpus_of(q.tid);
                         json!({ "qid": q.qid, "depth": q.sqsize, "tid": q.tid,
                                 "cpus": cpus, "group_cpus": group, "peer": q.peer })
                     })

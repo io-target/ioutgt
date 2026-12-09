@@ -6,7 +6,7 @@
 //! transport; TCP-only knobs (digests, `--send-zc`, `--recv-buf-mb`) are
 //! rejected with RDMA.
 
-use ioutgt_harness::client::ctl;
+use ioutgt::harness::client::ctl;
 use ioutgt_nvme::client::{list_target, stat_target};
 use ioutgt_nvme::config;
 
@@ -70,7 +70,7 @@ struct Args {
     /// Per-IO-queue data-buffer pool size in MiB. Slots lease their
     /// read/write buffers from this shared arena on demand (4 KiB grain);
     /// deliberately smaller than depth × MDTS. Default 8 MiB.
-    #[arg(long, default_value_t = ioutgt_core::pool::DEFAULT_POOL_MB)]
+    #[arg(long, default_value_t = ioutgt::engine::pool::DEFAULT_POOL_MB)]
     queue_buf_mb: usize,
 
     /// Per-CONNECTION receive-ring size in MiB for zero-copy receive; 0 = off
@@ -252,13 +252,13 @@ fn main() -> std::io::Result<()> {
     cfg.proto.io_queue_size = args.io_queue_size;
     cfg.proto.recv_buf_bytes = args.recv_buf_mb.saturating_mul(1024 * 1024);
     cfg.proto.subsystems[0].namespaces[0].backend = match args.backend.as_str() {
-        "memory" => ioutgt_control::config::BackendConfig::Memory {
+        "memory" => ioutgt::control::config::BackendConfig::Memory {
             size_mb: args.mem_size_mb,
         },
-        "null" => ioutgt_control::config::BackendConfig::Null {
+        "null" => ioutgt::control::config::BackendConfig::Null {
             size_mb: args.mem_size_mb,
         },
-        path => ioutgt_control::config::BackendConfig::File { path: path.into() },
+        path => ioutgt::control::config::BackendConfig::File { path: path.into() },
     };
     // The config file owns the target model (listen + subsystems,
     // replacing the flag-built ones); engine flags above still apply.
@@ -277,7 +277,7 @@ fn main() -> std::io::Result<()> {
         #[cfg(not(feature = "rdma"))]
         Transport::Rdma => unreachable!("rejected by validate"),
     };
-    ioutgt_harness::announce_listening(name, addr);
+    ioutgt::harness::announce_listening(name, addr);
     // The target runs on its own threads; park the main thread.
     loop {
         std::thread::park();

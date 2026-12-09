@@ -16,7 +16,7 @@ use zerocopy::IntoBytes;
 
 use crate::dispatch::{AdminState, ConnCtx, Outcome};
 use crate::subsystem::TransportType;
-use ioutgt_core::backend::{Backend, Topology};
+use ioutgt::engine::backend::{Backend, Topology};
 
 /// KAS granularity: 10 seconds in 100ms units. (Kernel nvmet uses
 /// `NVMET_KAS` = 10, i.e. 1 second.)
@@ -474,7 +474,7 @@ mod tests {
     use crate::registry::Registry;
     use crate::subsystem::TransportType;
     use crate::testutil::admin_ctx;
-    use ioutgt_core::backend::Topology;
+    use ioutgt::engine::backend::Topology;
 
     /// Every IO transport publishes its queues' traffic to the controller's
     /// liveness, so every NVM controller advertises TBKAS; a discovery

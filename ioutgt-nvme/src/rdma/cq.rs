@@ -83,7 +83,7 @@ pub fn drain_events(channel: &CompletionChannel, cq: &GenericCompletionQueue) ->
 /// The caller must [`arm`] once before the first call, and [`drain_events`] at
 /// teardown to clear any trailing event.
 pub async fn wait(channel: &CompletionChannel, cq: &GenericCompletionQueue) -> io::Result<()> {
-    let revents = ioutgt_uring::ops::poll_add(channel.as_raw_fd(), pollin())?.await?;
+    let revents = ioutgt::uring::ops::poll_add(channel.as_raw_fd(), pollin())?.await?;
     consume(revents, channel, cq)
 }
 
@@ -124,7 +124,7 @@ pub fn consume(
 mod tests {
     use super::*;
     use crate::rdma::{RcDest, Rdma};
-    use ioutgt_uring::{QueueRuntime, RingConfig, ops};
+    use ioutgt::uring::{QueueRuntime, RingConfig, ops};
     use sideway::ibverbs::AccessFlags;
     use sideway::ibverbs::completion::WorkCompletionStatus;
     use sideway::ibverbs::queue_pair::{

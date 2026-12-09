@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use crate::subsystem::TransportType;
 use serde::Deserialize;
 
-use ioutgt_control::config::BackendConfig;
+use ioutgt::control::config::BackendConfig;
 
 use crate::config::{NamespaceConfig, SubsystemConfig};
 

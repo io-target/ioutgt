@@ -1,16 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/ioutgt-uring",
-    "ioutgt-nvme",
-    "crates/ioutgt-cpus",
-    "crates/ioutgt-core",
-    "crates/ioutgt-stream",
-    "crates/ioutgt-queue",
-    "crates/ioutgt-backend",
-    "crates/ioutgt-control",
-    "crates/ioutgt-harness",
-]
+members = ["ioutgt", "ioutgt-nvme"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,20 +15,8 @@ keywords = ["nvme", "nvme-tcp", "io-uring", "storage", "target"]
 categories = ["network-programming", "asynchronous", "os::linux-apis"]
 
 [workspace.dependencies]
-# intra-workspace
-ioutgt-uring = { path = "crates/ioutgt-uring" }
-ioutgt-cpus = { path = "crates/ioutgt-cpus" }
-ioutgt-core = { path = "crates/ioutgt-core" }
-ioutgt-stream = { path = "crates/ioutgt-stream" }
-ioutgt-queue = { path = "crates/ioutgt-queue" }
-ioutgt-backend = { path = "crates/ioutgt-backend" }
-ioutgt-control = { path = "crates/ioutgt-control" }
-ioutgt-harness = { path = "crates/ioutgt-harness" }
-
-# external
 io-uring = "0.7"
 libc = "0.2"
-socket2 = { version = "0.6", features = ["all"] }
 slab = "0.4"
 zerocopy = { version = "0.8", features = ["derive"] }
 crc32c = "0.6"

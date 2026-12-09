@@ -7,7 +7,7 @@
 mod common;
 
 use common::{Client, NQN, pattern, rw_sqe};
-use ioutgt_control::config::BackendConfig;
+use ioutgt::control::config::BackendConfig;
 use ioutgt_nvme::config::NamespaceConfig;
 use ioutgt_nvme::identify::{IdentifyController, IdentifyNamespace};
 use ioutgt_nvme::{spec, status};

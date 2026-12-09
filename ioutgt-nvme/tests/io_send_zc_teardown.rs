@@ -119,6 +119,6 @@ fn unacked_zc_teardown(queue_buf_bytes: usize) {
 /// at teardown are `io_pool_wait_teardown.rs`'s case.
 #[test]
 fn zc_teardown_with_unacked_sends_returns_permit() {
-    unacked_zc_teardown(ioutgt_core::pool::DEFAULT_POOL_MB * 1024 * 1024);
+    unacked_zc_teardown(ioutgt::engine::pool::DEFAULT_POOL_MB * 1024 * 1024);
     unacked_zc_teardown(6 * 1024 * 1024);
 }

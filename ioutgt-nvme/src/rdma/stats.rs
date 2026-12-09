@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use ioutgt_core::queue::TransportStats;
+use ioutgt::engine::queue::TransportStats;
 
 /// Per-queue RDMA work-request counters, one class each for READ (host
 /// write-data pulls), WRITE (read-data pushes), SEND (CQE capsules), and RECV

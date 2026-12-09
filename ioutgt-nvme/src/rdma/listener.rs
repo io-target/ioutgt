@@ -72,7 +72,7 @@ impl RdmaListener {
                             "nvme-rdma bind {listen} not ready (attempt {attempt}): {e:?}"
                         );
                     }
-                    ioutgt_uring::ops::sleep(std::time::Duration::from_millis(250))?.await?;
+                    ioutgt::uring::ops::sleep(std::time::Duration::from_millis(250))?.await?;
                 }
                 Err(e) => return Err(e),
             }

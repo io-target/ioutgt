@@ -3,12 +3,12 @@
 const CODEC: &[&str] = &["spec", "pdu", "identify", "fabrics", "status", "digest"];
 const FORBIDDEN: &[&str] = &[
     "tokio",
-    "ioutgt_uring",
-    "ioutgt_stream",
-    "ioutgt_queue",
-    "ioutgt_harness",
-    "ioutgt_control",
-    "ioutgt_backend",
+    "ioutgt::uring",
+    "ioutgt::stream",
+    "ioutgt::queue",
+    "ioutgt::harness",
+    "ioutgt::control",
+    "ioutgt::backend",
     "crate::tcp",
     "crate::rdma",
     "std::net",

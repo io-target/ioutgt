@@ -25,18 +25,10 @@ name = "ioutgt-nvme"
 path = "src/main.rs"
 
 [dependencies]
-ioutgt-backend = { workspace = true }
-# Shared backend builder + JSON config (memory/null/file), the protocol-neutral
-# queue-thread pool / control-loop / control API: both transports plug into the
-# harness as `Transport` impls, and the CLI is shared.
-ioutgt-control = { workspace = true }
-ioutgt-core = { workspace = true }
-ioutgt-cpus = { workspace = true }
-ioutgt-harness = { workspace = true }
-# The queue lifetime shared by both transports.
-ioutgt-queue = { workspace = true }
-ioutgt-stream = { workspace = true }
-ioutgt-uring = { workspace = true }
+# The protocol-neutral engine: slot engine, reactor, send harness, queue
+# lifetime, backends, and the queue-thread pool / control API both transports
+# plug into as `Transport` impls.
+ioutgt = { path = "../ioutgt" }
 clap = { workspace = true }
 crc32c = { workspace = true }
 libc = { workspace = true }
@@ -61,6 +53,7 @@ rdma-mummy-sys = { workspace = true, optional = true }
 os_socketaddr = { version = "0.2", optional = true }
 
 [dev-dependencies]
+ioutgt = { path = "../ioutgt", features = ["test-helpers"] }
 # The nvmetcli-config test spawns a target from a written config file.
 tempfile = { workspace = true }
 

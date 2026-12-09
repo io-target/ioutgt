@@ -8,7 +8,7 @@
 //! Each queue's transport calls [`ConnCtx::liveness_tick`] every
 //! [`ConnCtx::liveness_interval`], passing whether the queue took commands
 //! since the last tick
-//! ([`SlotArray::take_activity`](ioutgt_core::slotq::SlotArray::take_activity)),
+//! ([`SlotArray::take_activity`](ioutgt::engine::slotq::SlotArray::take_activity)),
 //! and closes the queue on any verdict but [`Verdict::Alive`]:
 //!
 //! ```text
@@ -54,7 +54,7 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ioutgt_core::backend::Backend;
+use ioutgt::engine::backend::Backend;
 use tracing::info;
 
 use crate::dispatch::{AdminState, ConnCtx, Role};

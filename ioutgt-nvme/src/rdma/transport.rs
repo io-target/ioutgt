@@ -19,11 +19,11 @@ use std::sync::Arc;
 
 use crate::event::CtrlEvent;
 use crate::subsystem::TransportType;
-use ioutgt_backend::AnyBackend;
-use ioutgt_control::server::CtlOps;
-use ioutgt_core::permit::ConnPermit;
-use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
-use ioutgt_uring::{QueueRuntime, RingConfig};
+use ioutgt::backend::AnyBackend;
+use ioutgt::control::server::CtlOps;
+use ioutgt::engine::permit::ConnPermit;
+use ioutgt::harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
+use ioutgt::uring::{QueueRuntime, RingConfig};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::TargetConfig;

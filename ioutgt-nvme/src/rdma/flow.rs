@@ -14,7 +14,7 @@
 //! and capsule buffer.
 //!
 //! A poisoned queue (a refused slot transition, see
-//! [`ioutgt_core::slotq::Violation`]) is final: every method then refuses
+//! [`ioutgt::engine::slotq::Violation`]) is final: every method then refuses
 //! with [`FlowError::Poisoned`] and makes no further slot transition, so the
 //! shell's current CQ batch stops at the next event.
 
@@ -28,8 +28,8 @@ use crate::dispatch::Outcome;
 use crate::spec::{Cqe, Sqe};
 use crate::sqhd::SqHead;
 use crate::status;
-use ioutgt_core::queue::QueueCore;
-use ioutgt_core::slotq::{SendList, Violation};
+use ioutgt::engine::queue::QueueCore;
+use ioutgt::engine::slotq::{SendList, Violation};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::rdma::sgl::{
@@ -647,8 +647,8 @@ mod tests {
 
     use crate::MDTS_BYTES;
     use crate::spec::io_opcode;
-    use ioutgt_core::pool::PAGE;
-    use ioutgt_core::slotq::SlotState;
+    use ioutgt::engine::pool::PAGE;
+    use ioutgt::engine::slotq::SlotState;
 
     use super::*;
 

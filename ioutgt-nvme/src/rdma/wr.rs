@@ -6,7 +6,7 @@
 
 use std::io;
 
-use ioutgt_core::pool::MAX_SEGS;
+use ioutgt::engine::pool::MAX_SEGS;
 use rdma_mummy_sys::{ibv_qp_ex, ibv_qp_to_qp_ex, ibv_sge, ibv_wr_send_inv, ibv_wr_set_sge};
 use sideway::ibverbs::queue_pair::{
     GenericQueuePair, PostSendGuard, QueuePair, SetScatterGatherEntry, WorkRequestFlags,
@@ -98,7 +98,7 @@ impl WrId {
 // A run never exceeds the lease length <= MDTS (128 KiB) < u32::MAX.
 #[allow(clippy::cast_possible_truncation)]
 pub(in crate::rdma) fn fill_sges(
-    data: &ioutgt_core::pool::SlotData,
+    data: &ioutgt::engine::pool::SlotData,
     len: usize,
     lkey: u32,
     sges: &mut [ibv_sge; MAX_SEGS],

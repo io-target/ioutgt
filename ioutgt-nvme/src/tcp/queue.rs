@@ -1,6 +1,6 @@
 //! The NVMe/TCP per-connection rendezvous: the core's
 //! [`QueueCore<Sqe>`][QueueCore] plus this transport's ordered send
-//! list, both owned by the connection's `ioutgt_queue::Queue`. The recv
+//! list, both owned by the connection's `ioutgt::queue::Queue`. The recv
 //! loop and the send loop share one `Rc<NvmeTcpQueue>`; the queue's slot
 //! tasks share the same core and send list. None of them call each
 //! other. The send-work types are owned here (an NVMe/RDMA transport has
@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use crate::spec::{Cqe, Sqe};
 use crate::sqhd::SqHead;
-use ioutgt_core::queue::QueueCore;
-use ioutgt_core::slotq::{SendList, SlotState, Violation};
+use ioutgt::engine::queue::QueueCore;
+use ioutgt::engine::slotq::{SendList, SlotState, Violation};
 
 /// A completed command waiting for the send path.
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +42,7 @@ pub enum SendWork {
 }
 
 /// The connection's shared queue state: the transport's view of an
-/// `ioutgt_queue::Queue<Sqe, SendWork>`. The core is reached through
+/// `ioutgt::queue::Queue<Sqe, SendWork>`. The core is reached through
 /// `Deref` (`submit`, `claim_tag`, `take_activity`, ...); the methods
 /// here are the ones that also push this transport's send work.
 pub struct NvmeTcpQueue {

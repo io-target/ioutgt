@@ -1,7 +1,7 @@
 //! NVMe/RDMA transport for the ioutgt target (RoCE / InfiniBand via ibverbs):
 //! discovery + connect + read/write over RC queue pairs, with the host's keyed
 //! SGL driving target-issued RDMA READ (write data) / RDMA WRITE (read data),
-//! running on the shared [`ioutgt_harness`] queue-thread pool. This module owns
+//! running on the shared [`ioutgt::harness`] queue-thread pool. This module owns
 //! the RDMA-specific pieces (memory registration, completion-queue reaping via
 //! the reactor, RDMA-CM connection acceptance, the per-queue reap loop) and
 //! reuses everything else through the harness and `ioutgt-core`.
@@ -44,5 +44,5 @@ use crate::TargetConfig;
 /// value would also flip file backends to O_DIRECT).
 pub fn spawn_target(mut config: TargetConfig) -> io::Result<SocketAddr> {
     config.proto.recv_buf_bytes = 0;
-    ioutgt_harness::spawn::<transport::RdmaTransport>(config)
+    ioutgt::harness::spawn::<transport::RdmaTransport>(config)
 }

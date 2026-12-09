@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::registry::Registry;
 use crate::subsystem::{PortConfig, TransportType};
-use ioutgt_core::backend::{Backend, BackendError, LbaRange};
-use ioutgt_core::queue::QueueCore;
+use ioutgt::engine::backend::{Backend, BackendError, LbaRange};
+use ioutgt::engine::queue::QueueCore;
 use zerocopy::FromZeros;
 
 use crate::dispatch::ConnCtx;
@@ -54,7 +54,7 @@ pub fn port(trtype: TransportType) -> Arc<PortConfig<NoBackend>> {
         trtype,
         max_qid: 1,
         io_queue_size: 4,
-        queue_buf_bytes: 16 * ioutgt_core::pool::PAGE,
+        queue_buf_bytes: 16 * ioutgt::engine::pool::PAGE,
         recv_buf_bytes: 0,
         poll: false,
         subsystems: BTreeMap::new(),
@@ -106,7 +106,7 @@ pub fn connect_sqe(kato_ms: u32) -> Sqe {
 /// An IO-queue (qid 1) context, not yet connected.
 pub fn io_ctx(registry: &Arc<Registry>) -> Rc<ConnCtx<NoBackend>> {
     ConnCtx::new_io(
-        QueueCore::new(1, 4, 16 * ioutgt_core::pool::PAGE, Sqe::zeroed()),
+        QueueCore::new(1, 4, 16 * ioutgt::engine::pool::PAGE, Sqe::zeroed()),
         SqHead::new(4, false),
         port(TransportType::Tcp),
         Arc::clone(registry),

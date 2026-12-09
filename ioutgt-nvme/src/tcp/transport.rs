@@ -16,9 +16,9 @@ use crate::subsystem::TransportType;
 use crate::target::{self, NvmePort};
 use crate::tcp::connection::{ConnPermit, QueueConn, run_queue as tcp_run_queue};
 use crate::tcp::handshake::{accept_handshake, read_connect};
-use ioutgt_backend::AnyBackend;
-use ioutgt_control::server::CtlOps;
-use ioutgt_harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
+use ioutgt::backend::AnyBackend;
+use ioutgt::control::server::CtlOps;
+use ioutgt::harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
 
 use crate::tcp::{CONNECT_DISABLE_SQFLOW, sqsize_cap};
 

@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use crate::tcp::queue::{NvmeTcpQueue, SendWork};
 use crate::{digest, pdu};
-use ioutgt_stream::{Staged, StreamSender};
-use ioutgt_uring::sendbatch::GatherBatch;
+use ioutgt::stream::{Staged, StreamSender};
+use ioutgt::uring::sendbatch::GatherBatch;
 use tracing::debug;
 
 /// Worst-case arena bytes per staged item: C2HData header (24+4
@@ -21,7 +21,7 @@ pub(in crate::tcp) const ARENA_PER_ITEM: usize = 64;
 /// merge, so the header/digest/capsule collapse; the payload segments do
 /// not. This bounds one item's iovec use so the batch `fits()` check
 /// never lets staging overrun the iovec cap (which clamps to UIO_MAXIOV).
-pub(in crate::tcp) const IOVS_PER_ITEM: usize = ioutgt_core::pool::MAX_SEGS + 3;
+pub(in crate::tcp) const IOVS_PER_ITEM: usize = ioutgt::engine::pool::MAX_SEGS + 3;
 
 /// Stage one work item: header pieces into the arena (sans-IO encoders
 /// unchanged), payload referenced in place from the slot buffer, DDGST
@@ -139,7 +139,7 @@ pub(in crate::tcp) async fn send_loop(
     let zc_min_avg = std::env::var("IOUTGT_ZC_MIN_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(ioutgt_stream::DEFAULT_ZC_MIN_BYTES);
+        .unwrap_or(ioutgt::stream::DEFAULT_ZC_MIN_BYTES);
     // SAFETY: `pool_arena` is the send arena reserved from this queue's
     // registered data pool above. It is at least 2 * sqsize * ARENA_PER_ITEM
     // bytes, and the pool outlives the sender, which is dropped when this
@@ -183,12 +183,12 @@ mod gather_tests {
     use crate::spec::{Cqe, Sqe};
     use crate::sqhd::SqHead;
     use crate::tcp::queue::Completion;
-    use ioutgt_core::queue::QueueCore;
-    use ioutgt_core::slotq::SendList;
+    use ioutgt::engine::queue::QueueCore;
+    use ioutgt::engine::slotq::SendList;
 
     use super::*;
 
-    /// A queue as `run_queue` wires it, minus the `ioutgt_queue::Queue`
+    /// A queue as `run_queue` wires it, minus the `ioutgt::queue::Queue`
     /// (no slot tasks, no registration): enough to stage send work.
     fn test_queue(sqsize: u16, pool_bytes: usize, sqhd_disabled: bool) -> Rc<NvmeTcpQueue> {
         NvmeTcpQueue::new(
@@ -218,7 +218,7 @@ mod gather_tests {
 
     #[test]
     fn scattered_read_payload_linearizes() {
-        use ioutgt_core::pool::PAGE;
+        use ioutgt::engine::pool::PAGE;
         // Fragment a 4-page pool so a 2-page read lease must scatter.
         let queue = test_queue(8, 4 * PAGE, false);
         let a = queue.pool().alloc(PAGE).unwrap();

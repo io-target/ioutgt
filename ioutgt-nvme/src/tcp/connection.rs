@@ -24,15 +24,15 @@ use crate::subsystem::PortConfig;
 use crate::tcp::queue::{Completion, NvmeTcpQueue, SendWork};
 use crate::tcp::recv::recv_loop;
 use crate::tcp::send::{self, ARENA_PER_ITEM};
-use ioutgt_core::backend::Backend;
-use ioutgt_core::pool::BufPool;
-use ioutgt_core::queue::QueueCore;
-use ioutgt_queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
-use ioutgt_uring::ops;
+use ioutgt::engine::backend::Backend;
+use ioutgt::engine::pool::BufPool;
+use ioutgt::engine::queue::QueueCore;
+use ioutgt::queue::{Queue, QueueConfig, TEARDOWN_BUDGET, Teardown, Unwedge};
+use ioutgt::uring::ops;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-pub use ioutgt_core::permit::ConnPermit;
+pub use ioutgt::engine::permit::ConnPermit;
 
 /// Everything a queue thread receives to run one connection.
 #[allow(missing_docs)]
@@ -256,7 +256,7 @@ pub async fn run_queue<B: Backend>(conn: QueueConn<B>, on_ctx: impl FnOnce(&Rc<C
 /// `unwedge` leaks the socket without shutting it down.
 ///
 /// Every leak of the pair is counted once, when this guard drops
-/// ([`ioutgt_core::permit::leaked_connections`]): still held, or handed
+/// ([`ioutgt::engine::permit::leaked_connections`]): still held, or handed
 /// over to a `shutdown` that did not report [`Teardown::Clean`] (it
 /// returned `Leaked`, or its future was dropped).
 ///
@@ -302,7 +302,7 @@ impl Drop for ConnResources {
             }
             // `Queue::shutdown` forgot them: it returned `Leaked`, or its
             // future was dropped before it finished.
-            None if !self.freed => ioutgt_core::permit::record_leaked_connection(),
+            None if !self.freed => ioutgt::engine::permit::record_leaked_connection(),
             None => {}
         }
     }
@@ -320,7 +320,7 @@ fn log_registration(qid: u16, pool: &BufPool) {
                 idx, reserved, "pool buffer registered: fixed disk IO + send arena"
             );
         }
-        None if ioutgt_uring::fixed_buffers_supported() => {
+        None if ioutgt::uring::fixed_buffers_supported() => {
             warn!(
                 qid,
                 "fixed-buffer table full; disk IO on plain readv/writev"
@@ -361,7 +361,7 @@ async fn wait_flushed(fd: RawFd) {
         if !connected(fd) || unacked_bytes(fd) == 0 || Instant::now() >= deadline {
             return;
         }
-        let Ok(tick) = ioutgt_uring::ops::sleep(FLUSH_TICK) else {
+        let Ok(tick) = ioutgt::uring::ops::sleep(FLUSH_TICK) else {
             return;
         };
         let _ = tick.await;
@@ -554,10 +554,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::subsystem::TransportType;
-    use ioutgt_backend::AnyBackend;
-    use ioutgt_core::permit::leaked_connections;
-    use ioutgt_core::slotq::{SlotState, Violation};
-    use ioutgt_uring::{QueueRuntime, RingConfig};
+    use ioutgt::backend::AnyBackend;
+    use ioutgt::engine::permit::leaked_connections;
+    use ioutgt::engine::slotq::{SlotState, Violation};
+    use ioutgt::uring::{QueueRuntime, RingConfig};
     use tokio::task::JoinHandle;
     use zerocopy::FromZeros;
 
@@ -595,7 +595,7 @@ mod tests {
             trtype: TransportType::Tcp,
             max_qid: 1,
             io_queue_size: 4,
-            queue_buf_bytes: 16 * ioutgt_core::pool::PAGE,
+            queue_buf_bytes: 16 * ioutgt::engine::pool::PAGE,
             recv_buf_bytes: 0,
             poll: false,
             subsystems: BTreeMap::new(),

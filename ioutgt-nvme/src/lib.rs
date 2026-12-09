@@ -59,7 +59,7 @@ pub use config::TargetConfig;
 /// Maximum data transfer size (MDTS): 2^5 x 4 KiB pages = 128 KiB,
 /// matching the `mdts = 5` we advertise. Read/write transfers are
 /// validated against this.
-pub const MDTS_BYTES: u32 = ioutgt_core::pool::MAX_TRANSFER_BYTES;
+pub const MDTS_BYTES: u32 = ioutgt::engine::pool::MAX_TRANSFER_BYTES;
 
 /// Cap on admin-command response data staged in a slot (identify/log
 /// pages). The admin pool is sized `depth × ADMIN_DATA_MAX` so admin

@@ -1,0 +1,37 @@
+[package]
+name = "ioutgt"
+description = "Protocol-neutral storage-target engine on io_uring: per-tag task queues, buffer pool, reactor, queue-thread harness"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["control", "harness"]
+# The control plane: the Unix-socket JSON API and backend selection.
+control = ["dep:serde", "dep:serde_json", "dep:tracing",
+           "tokio/net", "tokio/io-util", "tokio/sync", "tokio/time"]
+# The queue-thread pool, connection routing, stats and CPU pinning.
+harness = ["control", "dep:core_affinity", "tokio/macros"]
+## Internal counters and scaffolding for integration tests. Never enable in production.
+test-helpers = []
+
+[dependencies]
+io-uring = { workspace = true }
+libc = { workspace = true }
+slab = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+core_affinity = { workspace = true, optional = true }
+
+[dev-dependencies]
+ioutgt = { path = ".", features = ["test-helpers"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

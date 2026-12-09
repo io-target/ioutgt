@@ -157,7 +157,7 @@ impl CmChannel {
             if err.kind() != io::ErrorKind::WouldBlock {
                 return Err(err);
             }
-            let revents = ioutgt_uring::ops::poll_add(self.fd(), pollin())?.await?;
+            let revents = ioutgt::uring::ops::poll_add(self.fd(), pollin())?.await?;
             // POLL_ADD always reports POLLERR/POLLHUP; if the channel fd is
             // in error/hangup with no readable event, fail rather than
             // respin (librdmacm normally surfaces problems as events, but
@@ -572,7 +572,7 @@ mod tests {
     use super::*;
     use crate::rdma::cmproto::{CM_FMT_1_0, CmRep, CmReq};
     use crate::rdma::rdma_devices;
-    use ioutgt_uring::{QueueRuntime, RingConfig, ops};
+    use ioutgt::uring::{QueueRuntime, RingConfig, ops};
     use sideway::ibverbs::AccessFlags;
     use sideway::ibverbs::completion::{GenericCompletionQueue, WorkCompletionStatus};
     use sideway::ibverbs::memory_region::MemoryRegion;

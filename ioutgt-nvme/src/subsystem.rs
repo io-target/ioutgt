@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use ioutgt_core::backend::Backend;
+use ioutgt::engine::backend::Backend;
 
 /// Fabric transport serving a port. Protocol wire encodings (e.g. the
 /// NVMe-oF discovery-log TRTYPE byte) are the protocol layer's concern.

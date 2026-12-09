@@ -19,8 +19,8 @@ use crate::controller::RegisterState;
 use crate::event::CtrlEvent;
 use crate::registry::{Liveness, Registry};
 use crate::subsystem::{NsCache, PortConfig, Subsystem};
-use ioutgt_core::backend::Backend;
-use ioutgt_core::queue::QueueCore;
+use ioutgt::engine::backend::Backend;
+use ioutgt::engine::queue::QueueCore;
 
 /// Per-connection dispatch context (single-threaded, shared by the
 /// connection's tasks via `Rc`).
@@ -129,7 +129,7 @@ impl<B: Backend> ConnCtx<B> {
             connect_data,
             peer,
             role: Role::Admin(AdminState {
-                regs: RefCell::new(RegisterState::new(ioutgt_core::MAX_QUEUE_ENTRIES)),
+                regs: RefCell::new(RegisterState::new(ioutgt::engine::MAX_QUEUE_ENTRIES)),
                 cntlid: Cell::new(0),
                 subsys: RefCell::new(None),
                 discovery: Cell::new(false),
@@ -321,13 +321,13 @@ pub async fn execute<B: Backend>(ctx: &Rc<ConnCtx<B>>, tag: u16, sqe: &Sqe) -> O
 
     // Fabrics commands are legal on both queue types.
     if sqe.opcode == admin_opcode::FABRICS {
-        ioutgt_core::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
+        ioutgt::engine::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
         return crate::fabrics_exec::execute(ctx, tag, sqe);
     }
 
     match &ctx.role {
         Role::Admin(admin) => {
-            ioutgt_core::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
+            ioutgt::engine::queue::stat_add(&ctx.queue.stats.other_cmds, 1);
             // Everything but Connect/Property requires an enabled
             // controller.
             if !admin.regs.borrow().ready() {

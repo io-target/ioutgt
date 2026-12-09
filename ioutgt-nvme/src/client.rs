@@ -1,13 +1,13 @@
 //! NVMe renderers for the binary's `list` and `stat` subcommands, built
 //! on the harness's control-socket client
-//! ([`ioutgt_harness::client`]).
+//! ([`ioutgt::harness::client`]).
 
-use ioutgt_harness::client::{ctl_request, render_cpu_group};
+use ioutgt::harness::client::{ctl_request, render_cpu_group};
 
 /// `ioutgt list`: render the target's inventory and live controllers.
 ///
 /// Returns whether the server said `"ok": true`, as
-/// [`ctl`](ioutgt_harness::client::ctl) does.
+/// [`ctl`](ioutgt::harness::client::ctl) does.
 pub fn list_target(socket: &std::path::Path) -> std::io::Result<bool> {
     let raw = ctl_request(socket, r#"{"op":"LIST_CONTROLLER"}"#)?;
     let response = serde_json::from_str::<serde_json::Value>(&raw)

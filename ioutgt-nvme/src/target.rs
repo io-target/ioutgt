@@ -1,7 +1,7 @@
 //! The NVMe side of the harness, shared by both transports: the port state
 //! every connection of a bind shares ([`NvmePort`]), the NVMe control ops,
 //! and routing a connection to a queue thread by its qid. The TCP and RDMA
-//! [`Transport`](ioutgt_harness::Transport) impls delegate here.
+//! [`Transport`](ioutgt::harness::Transport) impls delegate here.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -11,15 +11,15 @@ use std::sync::Arc;
 use crate::event::CtrlEvent;
 use crate::registry::Registry;
 use crate::subsystem::{Namespace, PortConfig, Subsystem, TransportType};
-use ioutgt_backend::AnyBackend;
-use ioutgt_control::server::{CtlOps, build_backend};
-use ioutgt_harness::Route;
+use ioutgt::backend::AnyBackend;
+use ioutgt::control::server::{CtlOps, build_backend};
+use ioutgt::harness::Route;
 
 use crate::config::TargetConfig;
 use crate::ctl::NvmeCtl;
 
 /// NVMe state built once per bind and shared by every connection on it
-/// (the transports' [`Transport::Port`](ioutgt_harness::Transport::Port)).
+/// (the transports' [`Transport::Port`](ioutgt::harness::Transport::Port)).
 pub struct NvmePort {
     /// The served port model: subsystems with their namespace tables, plus
     /// the per-port limits a Connect is checked against.
@@ -117,7 +117,7 @@ pub fn route_of(qid: u16) -> Route {
 #[cfg(test)]
 mod tests {
     use super::route_of;
-    use ioutgt_harness::Route;
+    use ioutgt::harness::Route;
 
     #[test]
     fn route_of_maps_admin_and_io_qids() {

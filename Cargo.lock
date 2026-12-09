@@ -366,51 +366,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "ioutgt-backend"
-version = "0.1.0"
-dependencies = [
- "ioutgt-core",
- "ioutgt-uring",
- "libc",
- "tempfile",
-]
-
-[[package]]
-name = "ioutgt-control"
-version = "0.1.0"
-dependencies = [
- "ioutgt-backend",
- "ioutgt-core",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "ioutgt-core"
-version = "0.1.0"
-
-[[package]]
-name = "ioutgt-cpus"
-version = "0.1.0"
-dependencies = [
- "libc",
- "tempfile",
-]
-
-[[package]]
-name = "ioutgt-harness"
+name = "ioutgt"
 version = "0.1.0"
 dependencies = [
  "core_affinity",
- "ioutgt-control",
- "ioutgt-core",
- "ioutgt-cpus",
- "ioutgt-uring",
+ "io-uring",
+ "ioutgt",
  "libc",
+ "serde",
  "serde_json",
+ "slab",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -421,14 +387,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crc32c",
- "ioutgt-backend",
- "ioutgt-control",
- "ioutgt-core",
- "ioutgt-cpus",
- "ioutgt-harness",
- "ioutgt-queue",
- "ioutgt-stream",
- "ioutgt-uring",
+ "ioutgt",
  "libc",
  "os_socketaddr",
  "rdma-mummy-sys",
@@ -440,35 +399,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zerocopy",
-]
-
-[[package]]
-name = "ioutgt-queue"
-version = "0.1.0"
-dependencies = [
- "ioutgt-core",
- "ioutgt-uring",
- "tokio",
-]
-
-[[package]]
-name = "ioutgt-stream"
-version = "0.1.0"
-dependencies = [
- "ioutgt-core",
- "ioutgt-uring",
- "libc",
-]
-
-[[package]]
-name = "ioutgt-uring"
-version = "0.1.0"
-dependencies = [
- "io-uring",
- "libc",
- "slab",
- "tempfile",
- "tokio",
 ]
 
 [[package]]

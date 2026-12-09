@@ -9,11 +9,11 @@ use crate::pdu::{self, PduDecoder, PduError, PduKind};
 use crate::spec::{Cqe, Sqe, sgl};
 use crate::tcp::queue::NvmeTcpQueue;
 use crate::{digest, status};
-use ioutgt_core::pool::{RingProvider, SlotData};
-use ioutgt_core::slotq::Violation;
-use ioutgt_stream::StreamReader;
-use ioutgt_uring::bufring::BufRing;
-use ioutgt_uring::ops;
+use ioutgt::engine::pool::{RingProvider, SlotData};
+use ioutgt::engine::slotq::Violation;
+use ioutgt::stream::StreamReader;
+use ioutgt::uring::bufring::BufRing;
+use ioutgt::uring::ops;
 use tracing::{debug, error, warn};
 
 /// Transport-side [`RingProvider`]: the bridge that lets a core
@@ -377,7 +377,7 @@ async fn drive_recv(
     // a full coalesced burst; only headers, in-capsule payloads, and payload
     // prefixes flow through it (large H2C tails bypass into the slot).
     let mut reader = match (recv_buf_bytes > 0)
-        .then(|| ioutgt_uring::bufring::BufRing::for_connection(recv_buf_bytes))
+        .then(|| ioutgt::uring::bufring::BufRing::for_connection(recv_buf_bytes))
         .flatten()
     {
         Some(ring) => {
@@ -504,7 +504,7 @@ async fn feed_header(
 /// for a contiguous lease; several for a scattered one. Returns the count.
 fn fill_subsegs(
     out: &mut [(*mut u8, usize)],
-    segs: &[ioutgt_core::pool::Seg],
+    segs: &[ioutgt::engine::pool::Seg],
     mut off: usize,
     mut len: usize,
 ) -> usize {
@@ -555,7 +555,7 @@ async fn recv_tail_direct(
     // Snapshot the destination sub-segments up front so the RefCell borrow
     // ends before the awaits below (the raw ptrs stay valid: pool memory is
     // stable and the slot is `Receiving`).
-    let mut subs = [(std::ptr::null_mut::<u8>(), 0usize); ioutgt_core::pool::MAX_SEGS];
+    let mut subs = [(std::ptr::null_mut::<u8>(), 0usize); ioutgt::engine::pool::MAX_SEGS];
     let nsub = {
         let slot_data = queue.slot(data.tag).data();
         fill_subsegs(&mut subs, slot_data.segs(), dest, remaining)
@@ -567,7 +567,7 @@ async fn recv_tail_direct(
     let mut iovs = [libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
-    }; ioutgt_core::pool::MAX_SEGS];
+    }; ioutgt::engine::pool::MAX_SEGS];
     for (iov, &(ptr, len)) in iovs.iter_mut().zip(&subs[..nsub]) {
         iov.iov_base = ptr.cast();
         iov.iov_len = len;
@@ -746,7 +746,7 @@ fn validate_h2c(
         }));
     }
     let slot = queue.slot(ttag);
-    let valid = slot.state() == ioutgt_core::queue::SlotState::Receiving
+    let valid = slot.state() == ioutgt::engine::queue::SlotState::Receiving
         && slot.cmd().cid.get() == cid
         && offset == slot.recv_offset()
         && offset
@@ -768,7 +768,7 @@ fn validate_h2c(
 #[cfg(test)]
 mod subseg_tests {
     use super::*;
-    use ioutgt_core::pool::Seg;
+    use ioutgt::engine::pool::Seg;
 
     #[test]
     fn fill_subsegs_contiguous_and_scattered() {
@@ -776,7 +776,7 @@ mod subseg_tests {
         let mut b = [0u8; 100];
         let (pa, pb) = (a.as_mut_ptr(), b.as_mut_ptr());
         let segs = [Seg { ptr: pa, len: 100 }, Seg { ptr: pb, len: 100 }];
-        let mut out = [(std::ptr::null_mut::<u8>(), 0usize); ioutgt_core::pool::MAX_SEGS];
+        let mut out = [(std::ptr::null_mut::<u8>(), 0usize); ioutgt::engine::pool::MAX_SEGS];
 
         // Range fully inside the first segment → one sub-seg.
         let n = fill_subsegs(&mut out, &segs, 10, 50);
