@@ -31,7 +31,7 @@ targets, and the 128 KiB / 70/30 mix workloads (see
 ## 3. New transports
 
 The transport contract (architecture.md §5.1) and the shared
-`ioutgt-harness` make a transport a set of six pieces on its own
+`ioutgt::harness` make a transport a set of six pieces on its own
 `SlotArray<C>` + `SendList<W>`. `ioutgt-nvme::tcp` and
 `ioutgt-nvme::rdma` are the templates.
 

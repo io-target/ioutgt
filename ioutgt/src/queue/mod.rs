@@ -4,7 +4,7 @@
 //!
 //! A transport owns setup and the handshake, intake (`claim_tag` /
 //! `await_tag`, `submit`, `respond_receiving`), the send path with its
-//! tag release, and closing its protocol context. This crate owns what
+//! tag release, and closing its protocol context. This module owns what
 //! sits between them, pieces 2 (install), 4 (slot task) and 6 (teardown)
 //! of the transport contract in `docs/architecture.md` §5.1. It does no
 //! logging: results come back as data and the transport logs them.
@@ -110,7 +110,7 @@ pub struct QueueConfig<C> {
 /// One connection's queue: the slot engine, the send list, the pool
 /// arena's fixed-buffer registration, and the slot tasks.
 ///
-/// See the crate docs for the lifetime contract.
+/// See the module docs for the lifetime contract.
 pub struct Queue<C: Copy + 'static, W: 'static> {
     /// `None` when the registration was skipped (no reactor, no kernel
     /// support, or a full table).

@@ -3,7 +3,7 @@
 //! All IO goes through the thread's io_uring reactor.
 //!
 //! The queue's lifetime (fixed-buffer registration, one task per command
-//! slot, drain-or-leak teardown) is `ioutgt-queue`'s. The recv state
+//! slot, drain-or-leak teardown) is `ioutgt::queue`'s. The recv state
 //! machine (capsule commands with in-capsule or R2T-solicited data, DDGST
 //! verification) lives in [`crate::tcp::recv`]; the ordered send path
 //! (C2HData, R2Ts, response capsules) lives in [`crate::tcp::send`]. This

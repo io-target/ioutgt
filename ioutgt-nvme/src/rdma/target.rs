@@ -11,7 +11,7 @@
 //! staging for verbs.
 //!
 //! The queue's lifetime (pool arena install, one task per command slot,
-//! drain-or-leak teardown) is `ioutgt-queue`'s; this module adds the verbs
+//! drain-or-leak teardown) is `ioutgt::queue`'s; this module adds the verbs
 //! resources ([`RdmaQueue`]) and the reap loop that owns them. The
 //! per-command decisions (capsule intake, parking, response planning, tag
 //! release) are the verbs-free `CommandFlow`'s (`flow.rs`); the reap loop

@@ -15,12 +15,12 @@
 //! [`io`], [`controller`], [`liveness`] — are the transport-independent
 //! NVMe target: admin/IO command handling, the CC/CSTS register machine
 //! and controller liveness (keep-alive, TBKAS, IO queues following their
-//! controller), layered on the engine and structural model (subsystem
-//! tables, controller registry) in `ioutgt-core`. They mirror the role of
-//! `core.c`/`nvmet.h` in the Linux kernel nvmet target.
+//! controller), layered on the engine (`ioutgt::engine`) and the
+//! structural model ([`subsystem`] tables, controller [`registry`]). They
+//! mirror the role of `core.c`/`nvmet.h` in the Linux kernel nvmet target.
 //!
 //! The target modules — [`config`], [`nvmet`], [`target`], [`client`] —
-//! are the NVMe side of the protocol-neutral `ioutgt-harness`: the
+//! are the NVMe side of the protocol-neutral `ioutgt::harness`: the
 //! configuration ([`NvmeConfig`](config::NvmeConfig) in the harness's
 //! [`TargetConfig`]) and its nvmetcli-format loader, the port model and
 //! control ops both transports share, qid → queue-thread routing, and the

@@ -1,6 +1,6 @@
 //! ioutgt-nvme — io_uring-based NVMe target binary (NVMe/TCP or NVMe/RDMA).
 //!
-//! Runs on the shared `ioutgt-harness` queue-thread pool (admin thread + N IO
+//! Runs on the shared `ioutgt::harness` queue-thread pool (admin thread + N IO
 //! threads, CPU-pinned), with the runtime control socket (`ctl`/`list`/`stat`
 //! served by the harness with the NVMe ops). `--transport` picks the wire
 //! transport; TCP-only knobs (digests, `--send-zc`, `--recv-buf-mb`) are

@@ -9,7 +9,7 @@
 //!
 //! # Threading model
 //!
-//! Everything in this crate is deliberately thread-local and `!Send`:
+//! Everything in this module is deliberately thread-local and `!Send`:
 //! a [`QueueRuntime`] owns one reactor and one Tokio current-thread runtime
 //! on the thread that created it. The only cross-thread entry point is the
 //! [`mailbox`] doorbell.

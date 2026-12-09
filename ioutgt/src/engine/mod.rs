@@ -6,7 +6,7 @@
 //!
 //! Nothing here executes a protocol: NVMe command handling and the
 //! NVMe target model (subsystems, controller registry) live in
-//! `ioutgt-nvme`, which layers on top of this crate. A future NBD
+//! `ioutgt-nvme`, which layers on top of this module. A future NBD
 //! frontend would instantiate the same engine with its own command type
 //! (`QueueCore<NbdReq>`).
 //!

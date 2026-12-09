@@ -30,8 +30,8 @@
 //! windows and a caller-supplied destination pointer only. It never
 //! closes `fd` — the connection's `OwnedFd` stays the sole owner, so the
 //! teardown contract (the fd drops last, orphaning any in-flight op) is
-//! unchanged. Sits in `ioutgt-stream` beside [`StreamSender`](crate::stream::StreamSender),
-//! above `ioutgt-uring`.
+//! unchanged. Sits in `stream` beside
+//! [`StreamSender`](crate::stream::StreamSender), above `uring`.
 
 use std::rc::Rc;
 

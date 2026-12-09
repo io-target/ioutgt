@@ -4,7 +4,7 @@
 //! running on the shared [`ioutgt::harness`] queue-thread pool. This module owns
 //! the RDMA-specific pieces (memory registration, completion-queue reaping via
 //! the reactor, RDMA-CM connection acceptance, the per-queue reap loop) and
-//! reuses everything else through the harness and `ioutgt-core`.
+//! reuses everything else through the harness and `ioutgt::engine`.
 
 // Render via `Debug`, not `Display`: most sideway errors are `thiserror`
 // structs whose `Display` is a fixed string with the real errno hidden in a

@@ -16,9 +16,9 @@
 //! its slot tag is released ([`Staged`]). The transport passes that as a
 //! closure; the harness never inspects `W`.
 //!
-//! Sits above `ioutgt-core` (slot engine) and `ioutgt-uring` (reactor)
-//! in the DAG, keeping both leaves free of each other — see the crate
-//! map in `docs/architecture.md` §3.
+//! Sits above `engine` (slot engine) and `uring` (reactor) in the module
+//! DAG, keeping both leaves free of each other — see the module map in
+//! `docs/architecture.md` §3.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};

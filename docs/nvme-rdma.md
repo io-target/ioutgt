@@ -1,6 +1,6 @@
 # NVMe/RDMA transport (`ioutgt-nvme::rdma`)
 
-A standalone binary on the shared `ioutgt-harness` queue-thread pool.
+A standalone binary on the shared `ioutgt::harness` queue-thread pool.
 Kernel-host interop works on soft-RoCE (rxe, VM tests) and mlx5.
 
 This doc covers only the RDMA layer. Shared parts:
@@ -95,7 +95,7 @@ a **CM thread** (`ioutgt-rdma-cm`) with its own reactor:
    clamp depth (admin ≤ 32, IO ≤ --io-queue-size)
    build PD, comp channel, CQ, QP on the cm_id's device
    INIT ─► RTR ─► RTS (CM attributes)
-   Queue::install (ioutgt-queue), then MRs over its pool arena
+   Queue::install (ioutgt::queue), then MRs over its pool arena
    post all RECVs + arm CQ   ← before rdma_accept: first capsule is safe
    rdma_accept (CmRep crqsize = depth-1)
    bootstrap: receive the Connect (admin: RDMA READ its data)
@@ -124,7 +124,7 @@ multi-SGE bug.
 
 ## Queue pipeline (`target.rs`, `flow.rs`)
 
-`run_conn` owns a `Queue<Sqe, RdmaResp>` (`ioutgt-queue`: the
+`run_conn` owns a `Queue<Sqe, RdmaResp>` (`ioutgt::queue`: the
 `QueueCore<Sqe>` slot engine, the response send list, the slot tasks)
 and `RdmaQueue`, the verbs side: QP + CQ + four MRs.
 
@@ -182,7 +182,7 @@ and is not counted in `inflight[]`.
 recv/response buffers. One preallocated task per tag runs
 `await_command → dispatch::execute → begin_respond → push`; slot tasks
 post nothing. This is required: a parked Async Event Request must idle
-only its own task. The tasks are `ioutgt-queue`'s (`Queue::start`); a
+only its own task. The tasks are `ioutgt::queue`'s (`Queue::start`); a
 clean `Queue::shutdown` aborts them.
 
 ```text
@@ -317,7 +317,7 @@ its core; keep benchmark clients off it.
 Same as TCP, minus `--no-hdgst`, `--no-ddgst`, `--send-zc`,
 `--recv-buf-mb`; plus `--poll`. Default socket
 `$XDG_RUNTIME_DIR/ioutgt-rdma.sock` (else `/tmp/ioutgt-rdma.sock`).
-`ctl` / `list` / `stat` are shared (`ioutgt_harness::client`). See
+`ctl` / `list` / `stat` are shared (`ioutgt::harness::client`). See
 [`usage.md`](usage.md).
 
 ## Known divergences

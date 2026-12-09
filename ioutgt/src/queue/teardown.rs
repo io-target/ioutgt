@@ -91,7 +91,7 @@ impl<C: Copy + 'static, W: 'static> Queue<C, W> {
     /// The poison hook is disarmed when this is called, and `R` is held in
     /// a `ManuallyDrop` from then on: dropping the returned future before
     /// it completes, polled or not, leaks `R`, and the queue too once
-    /// started (see the `Drop` rules in the crate docs).
+    /// started (see the `Drop` rules in the module docs).
     pub fn shutdown<R>(
         self,
         mut unwedge: impl FnMut(Unwedge),

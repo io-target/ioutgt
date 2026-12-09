@@ -3,8 +3,8 @@
 //! `NullBackend` (discard writes, zero reads), `MemoryBackend`
 //! (RAM-backed, for tests and protocol bring-up); `FileBackend`
 //! (O_DIRECT) and `BlockBackend` arrive with the backend milestone.
-//! [`AnyBackend`] is the closed enum the binary instantiates
-//! `ioutgt-core` with: dispatch stays monomorphized (no per-IO boxing)
+//! [`AnyBackend`] is the closed enum the binary instantiates the
+//! engine with: dispatch stays monomorphized (no per-IO boxing)
 //! while namespaces stay heterogeneous.
 
 mod file;

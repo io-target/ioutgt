@@ -18,8 +18,8 @@ use tracing::{debug, error, warn};
 
 /// Transport-side [`RingProvider`]: the bridge that lets a core
 /// [`SlotData::ring`] lease carry the recv-ring sub-buffer's fixed-buffer
-/// index and run the deferred re-provide on drop, without `ioutgt-core`
-/// depending on `ioutgt-uring`. One handle per connection (in ring mode); a
+/// index and run the deferred re-provide on drop, without `ioutgt::engine`
+/// depending on `ioutgt::uring`. One handle per connection (in ring mode); a
 /// retained write holds a refcount clone of it, so retention allocates nothing
 /// beyond the first `Rc`.
 struct RingHandle {

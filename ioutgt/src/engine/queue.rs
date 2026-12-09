@@ -9,7 +9,7 @@
 //! methods that push transport work onto the list (on the transport's
 //! own queue type, which holds this core next to its send list); each
 //! command's response is pushed by its slot task
-//! in `ioutgt-queue`.
+//! in the `queue` module.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

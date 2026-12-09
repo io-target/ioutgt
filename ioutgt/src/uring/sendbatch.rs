@@ -222,7 +222,7 @@ impl GatherBatch {
     /// The staged iovec list, in gather order — the exact bytes the
     /// kernel would put on the wire. Read-only; for linearization and
     /// merge assertions in a transport's send-path tests (the fields
-    /// are otherwise private to this crate).
+    /// are otherwise private to this module).
     pub fn iovs(&self) -> &[libc::iovec] {
         &self.iovs
     }

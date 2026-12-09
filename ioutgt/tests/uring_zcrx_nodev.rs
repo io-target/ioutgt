@@ -14,7 +14,7 @@
 //!   * kernel with io_uring zcrx + ZCRX_REG_NODEV (>= the bleeding-edge tree),
 //!   * CAP_NET_ADMIN — `io_register_zcrx()` gates on it *before* the NODEV
 //!     branch, so a normal user gets EPERM. Run as root to exercise the data
-//!     path:  `cargo test -p ioutgt-uring --test zcrx_nodev -- --nocapture`
+//!     path:  `cargo test -p ioutgt --test uring_zcrx_nodev -- --nocapture`
 //!     under `sudo -E`, or run the compiled test binary directly under sudo.
 
 use std::io;

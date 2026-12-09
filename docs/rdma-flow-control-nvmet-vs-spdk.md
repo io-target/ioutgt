@@ -96,7 +96,7 @@ Only a FIFO head may advance (`nvmf_rdma_request_process`, :2006).
 - **Buffers** (`5cdf71e`): write data must land in the registered pool
   (it is the RDMA READ target), so writes use `try_lease` +
   `pool_wait`, like SPDK's `pending_buf_queue`. Reads use the shared
-  `lease_await` (`ioutgt-core/src/slotq.rs`).
+  `lease_await` (`ioutgt/src/engine/slotq.rs`).
 - **Send WRs**: no runtime credit. `build_conn_resources` sizes the SQ
   for the worst case: `sq_wrs = clamp(2 × pool_grains + sqsize + 16,
   2 × sqsize + 8, 16384)`. Each data WR covers at least one 4 KiB

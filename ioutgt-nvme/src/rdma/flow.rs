@@ -811,7 +811,7 @@ mod tests {
         (reposts.collect(), reads.collect())
     }
 
-    /// Run `tag`'s slot task up to its response, as `ioutgt-queue` does:
+    /// Run `tag`'s slot task up to its response, as `ioutgt::queue` does:
     /// take the command (Ready → Executing) and step to Responding.
     fn execute(flow: &CommandFlow, tag: u16) -> Sqe {
         let mut fut = std::pin::pin!(flow.core.await_command(tag));

@@ -6,7 +6,7 @@
 //!   sockets — ICReq/ICResp digest negotiation plus reading the first
 //!   (Connect) capsule, whose `qid` decides which queue thread receives
 //!   the connection.
-//! - [`connection`]: runs on a queue thread over `ioutgt-uring` — the
+//! - [`connection`]: runs on a queue thread over `ioutgt::uring` — the
 //!   per-connection recv state machine (PDU → payload → DDGST), the
 //!   slot-task pipeline, and the ordered send path.
 //!

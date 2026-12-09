@@ -412,7 +412,7 @@ impl BufRing {
     /// Number of times buffer `bid` has been returned to the kernel.
     ///
     /// Available in crate-internal tests and with `feature = "test-helpers"`
-    /// (for integration tests in sibling crates). Never use in production.
+    /// (for integration tests). Never use in production.
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn kernel_provided_count(&self, bid: u16) -> u32 {
         let i = (bid & BUF_MASK) as usize;

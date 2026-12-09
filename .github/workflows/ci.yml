@@ -39,6 +39,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Every feature combination of the `ioutgt` library builds without
+      # warnings (an import only one feature uses must be gated with it).
+      - name: ioutgt feature combinations
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo check -p ioutgt --no-default-features
+          cargo check -p ioutgt --no-default-features --features control
+          cargo check -p ioutgt --no-default-features --features harness
+          cargo check -p ioutgt --all-features
 
   msrv:
     name: MSRV (1.88) check

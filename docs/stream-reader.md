@@ -1,6 +1,6 @@
 # StreamReader: the recv byte source for stream transports
 
-`StreamReader` (`crates/ioutgt-stream/src/reader.rs`) is the byte
+`StreamReader` (`ioutgt/src/stream/reader.rs`) is the byte
 plumbing of a stream transport's recv path. It holds the socket fd,
 issues the recv ops, and hands the transport a window of received
 bytes. For large payloads it can receive straight into caller memory.
@@ -29,8 +29,8 @@ therefore a byte source that the transport pulls from.
                (large tail into slot segments)     R2T, dispatch
 ```
 
-The reader uses only `ioutgt-uring` (`ops::recv`, `ops::recvmsg_raw`,
-`ops::recv_multi`, `BufRing`). It uses nothing from `ioutgt-core`.
+The reader uses only `ioutgt::uring` (`ops::recv`, `ops::recvmsg_raw`,
+`ops::recv_multi`, `BufRing`). It uses nothing from `ioutgt::engine`.
 
 ---
 
@@ -140,7 +140,7 @@ The reader keeps no op across calls, so it has no `Drop` tripwire
 
 ## 4. Ring mode
 
-### 4.1 The ring (`ioutgt-uring/src/bufring.rs`)
+### 4.1 The ring (`ioutgt/src/uring/bufring.rs`)
 
 `BufRing::for_connection(ring_bytes)` builds a provided-buffer ring for
 **one** connection. A shared ring is unsafe: a recv CQE gives only
@@ -204,8 +204,8 @@ put it (`try_retain_payload` in `recv.rs`):
 | Otherwise | Normal path: copy from the window into the slot's leased buffer |
 
 The borrow is released when the slot's data drops at `release_tag`
-(through the `RingProvider` handle, so `ioutgt-core` does not depend on
-`ioutgt-uring`).
+(through the `RingProvider` handle, so `ioutgt::engine` does not depend
+on `ioutgt::uring`).
 
 ---
 
@@ -280,7 +280,7 @@ With the data digest off, no CRC work happens on any path.
 | Direction | push: drain work, ship | pull: read, decode, branch |
 | Protocol seam | staging closure the harness calls | byte source the transport calls |
 | Slot knowledge | generic `C`/`W`; calls `release_tag` | none |
-| Uses | `ioutgt-core` + `ioutgt-uring` | `ioutgt-uring` only |
+| Uses | `ioutgt::engine` + `ioutgt::uring` | `ioutgt::uring` only |
 | Hard part | ZC notif lifetime, double buffer, anti-deadlock | raw-pointer `MSG_WAITALL` recv; ring offsets and `ENOBUFS` park |
 | State held across awaits | ZC notifs -> `Drop` tripwire | none -> no tripwire |
 | Digest | computed while staging, over slot segments | computed by the transport |

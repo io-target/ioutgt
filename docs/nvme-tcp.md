@@ -32,7 +32,7 @@ moves with the socket and becomes the queue's first command.
 
 ## Per-connection task set
 
-`run_queue()` (`connection.rs`) installs an `ioutgt_queue::Queue<Sqe,
+`run_queue()` (`connection.rs`) installs an `ioutgt::queue::Queue<Sqe,
 SendWork>` (`QueueCore<Sqe>` + `SendList<SendWork>`, the pool's
 fixed-buffer registration, the slot tasks) and wraps its core and send
 list as `NvmeTcpQueue` for the recv and send paths. Tasks never call
@@ -184,7 +184,7 @@ fixed buffer; best effort). `BackendError` maps to NVMe status in
 ## Zero-copy receive (`--recv-buf-mb`, off by default)
 
 Each IO connection gets its own provided-buffer ring with multishot
-RECV (`ioutgt-uring/src/bufring.rs`). The backend can `WRITE_FIXED` a
+RECV (`ioutgt/src/uring/bufring.rs`). The backend can `WRITE_FIXED` a
 payload straight from ring memory. A connection uses ring mode or
 classic mode, never both.
 
@@ -259,7 +259,7 @@ could expire the controller before the IO ticks had reported.
 **Send-task death** shuts the socket down, so recv sees EOF at once.
 
 **Teardown** (`run_queue` after the recv loop, then
-`ioutgt_queue::Queue::shutdown`):
+`ioutgt::queue::Queue::shutdown`):
 
 1. Abort the liveness task: it holds the raw fd, so it must be gone
    before the fd can be closed. Nothing is lost: step 2 does its last

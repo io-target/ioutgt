@@ -9,7 +9,7 @@ static LEAKED_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 /// RAII guard for the active-connection counter: the count is
 /// incremented by the acceptor before the permit is built, and
 /// decremented here when the permit drops. A transport hands the permit
-/// to `ioutgt-queue`'s `Queue::shutdown` with the connection's other
+/// to the `queue` module's `Queue::shutdown` with the connection's other
 /// resources, which drops it once the queue has drained cleanly; a
 /// connection that fails before its queue starts drops it at once, and
 /// one whose queue leaks never returns it. This is how the control

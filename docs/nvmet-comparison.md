@@ -237,7 +237,7 @@ target stores the links between them. (§3 covers the Connect flow.)
 |---|---|---|
 | Graph | global, mutable configfs tree | flattened at startup, split per process |
 | Port ↔ subsystem link | symlink `ports/<id>/subsystems/<nqn>` (`nvmet_port_subsys_allow_link`), live | the JSON `ports[].subsystems` list; `build_port` freezes it into `PortConfig`: an immutable NQN → `Arc<Subsystem>` map, read-only on every queue thread |
-| Multiple ports | one kernel, many ports | one process per port (`ioutgt_harness::fork_per_port`) |
+| Multiple ports | one kernel, many ports | one process per port (`ioutgt::harness::fork_per_port`) |
 | Hosts | `nvmet_host` objects symlinked into `allowed_hosts` | plain strings in `allowed_hosts` |
 | Subsystem | config object with a `ctrls` list | immutable identity (NQN, serial, model, ACL) around one mutable part: the versioned namespace table |
 | Controller | one kref-counted `nvmet_ctrl` | three pieces split by which thread sees them (diagram) |

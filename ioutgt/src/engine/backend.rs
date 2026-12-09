@@ -2,8 +2,8 @@
 //!
 //! Backends know nothing about NVMe: they expose block-addressed
 //! read/write/flush/discard/write-zeroes on a fixed-geometry device.
-//! `ioutgt-core` is generic over one `Backend` implementation; the binary
-//! instantiates it with `ioutgt-backend`'s `AnyBackend` enum, keeping
+//! The engine is generic over one `Backend` implementation; the binary
+//! instantiates it with the `backend` module's `AnyBackend` enum, keeping
 //! dispatch monomorphized (no per-IO boxing) while allowing heterogeneous
 //! namespaces.
 

@@ -304,7 +304,7 @@ impl<B: Backend> ConnCtx<B> {
 /// before its normal [`ConnCtx::retire`]; a no-op once that has run.
 ///
 /// The future leaks its queue on that path, by design (see
-/// `ioutgt-queue`), but must not leave a live controller behind. Dropping
+/// `ioutgt::queue`), but must not leave a live controller behind. Dropping
 /// this marks the controller gone, so its IO queues close on their next
 /// tick, and removes it from the registry with
 /// [`Registry::try_remove`](crate::registry::Registry::try_remove),

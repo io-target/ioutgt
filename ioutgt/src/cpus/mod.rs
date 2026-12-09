@@ -9,7 +9,7 @@
 //! any particular kernel's managed-IRQ grouping — only the locality
 //! and evenness properties are.
 //!
-//! Like `ioutgt-nvme`, this crate is a pure leaf: [`spread_cpus`] only
+//! This module is a pure leaf: [`spread_cpus`] only
 //! consumes a [`CpuTopology`] value; sysfs access is confined to
 //! [`CpuTopology::from_sysfs`].
 

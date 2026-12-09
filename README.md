@@ -106,16 +106,23 @@ testing/two_nic/realwire_tcp.sh down
 
 ## Workspace layout
 
-| Crate | Role |
-|-------|------|
-| `ioutgt-uring` | per-thread io_uring reactor + op futures, Tokio park integration |
-| `ioutgt-nvme` | the NVMe package: sans-io spec types + PDU codec, the target model (subsystems, namespaces, controller registry), NVMe command execution (dispatch, admin/IO handlers, fabrics), the NVMe/TCP (`tcp`) and NVMe/RDMA (`rdma`, default feature) transports, and the `ioutgt-nvme` binary (`--transport tcp\|rdma`) |
-| `ioutgt-core` | protocol-neutral queue engine (slots, buffer pool, permits, `Backend`) |
-| `ioutgt-stream` | protocol-neutral stream send/recv harness (`StreamSender`/`StreamReader`) |
-| `ioutgt-backend` | null / memory / file backends (`file` also serves block devices) |
-| `ioutgt-control` | UDS JSON control plane + config schema |
-| `ioutgt-harness` | shared binary harness: spawn, queue-thread pool, control server, `stat` client |
-| `ioutgt-cpus` | locality-aware even CPU grouping for topology-aware pinning |
+Two packages:
+
+| Package | Role |
+|---------|------|
+| `ioutgt` (`ioutgt/`) | the protocol-neutral library: queue engine, io_uring reactor, send/recv harness, queue lifetime, backends, control plane, queue-thread harness (modules below) |
+| `ioutgt-nvme` (`ioutgt-nvme/`) | the NVMe package: sans-io spec types + PDU codec, the target model (subsystems, namespaces, controller registry), NVMe command execution (dispatch, admin/IO handlers, fabrics), the NVMe/TCP (`tcp`) and NVMe/RDMA (`rdma`, default feature) transports, and the `ioutgt-nvme` binary (`--transport tcp\|rdma`) |
+
+| `ioutgt` module | Role |
+|-----------------|------|
+| `engine` | protocol-neutral queue engine (slots, buffer pool, permits, `Backend`) |
+| `uring` | per-thread io_uring reactor + op futures, Tokio park integration |
+| `cpus` | locality-aware even CPU grouping for topology-aware pinning |
+| `stream` | protocol-neutral stream send/recv harness (`StreamSender`/`StreamReader`) |
+| `queue` | transport-shared queue lifetime: one task per command slot, drain-or-leak teardown |
+| `backend` | null / memory / file backends (`file` also serves block devices) |
+| `control` | UDS JSON control plane + backend selection (feature `control`, default) |
+| `harness` | shared target harness: spawn, queue-thread pool, control server, `stat` client (feature `harness`, default) |
 
 ## Documentation
 
@@ -180,13 +187,13 @@ cargo build --release -p ioutgt-nvme   # ./target/release/ioutgt-nvme
 ```
 
 The workspace ships one binary, `ioutgt-nvme`, whose `--transport` flag
-selects NVMe/TCP or NVMe/RDMA; the eight library crates behind it
-(`ioutgt-core`, `ioutgt-uring`, …) are internal structure, not a public
-API, and are marked `publish = false`. Their boundaries exist to enforce
-the dependency rules in [`docs/architecture.md`](docs/architecture.md) —
-`ioutgt-core` must not reach for `ioutgt-uring` — which the compiler
-checks. The NVMe codec modules share a package with the transports, so
-their sans-IO rule is checked by a test (`ioutgt-nvme/tests/layering.rs`).
+selects NVMe/TCP or NVMe/RDMA; the `ioutgt` library behind it is not yet
+a public API and is marked `publish = false`. Its modules keep the
+dependency rules in [`docs/architecture.md`](docs/architecture.md) —
+`engine` must not reach for `uring` — which a test checks
+(`ioutgt/tests/layering.rs`). The NVMe codec modules share a package
+with the transports, so their sans-IO rule is checked the same way
+(`ioutgt-nvme/tests/layering.rs`).
 
 ## Status
 
