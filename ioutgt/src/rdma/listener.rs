@@ -1,33 +1,39 @@
-//! The NVMe/RDMA CM listener: bind a CM event channel, accept connect
-//! requests, and pump (ack) the lifecycle events of already-accepted
-//! connections in between. Runs on its own OS thread (`ioutgt-rdma-cm`, see
-//! [`crate::rdma::transport`]) with zero coupling to the `RdmaQueue` reactor in
-//! [`crate::rdma::target`].
+//! The RDMA-CM listener: bind a CM event channel, accept connect requests,
+//! and pump (ack) the lifecycle events of already-accepted connections in
+//! between. Generic over the protocol's admission rule ([`CmAdmit`]), which
+//! parses the connect private data or names the reject private data. Meant
+//! for its own CM reactor thread, with zero coupling to the queues' reactors.
 
 use std::io;
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::sync::Notify;
 
-use crate::rdma::cmproto::{CM_FMT_1_0, CmRej, CmReq, reject_status};
-use ioutgt::rdma::cm::{CmChannel, EventType, Identifier};
-use ioutgt::rdma::oerr;
+use crate::rdma::cm::{CmChannel, EventType, Identifier};
+use crate::rdma::oerr;
+
+/// Decides, on the CM thread, whether a connect request is admitted.
+pub trait CmAdmit: Send + 'static {
+    /// What an admitted request carries to the handshake.
+    type Req: Send + 'static;
+    /// `Ok` admits; `Err` is the private data sent with the reject.
+    fn admit(private_data: &[u8]) -> Result<Self::Req, Vec<u8>>;
+}
 
 /// A freshly accepted connection request, pre-QP-build: the cm_id plus the
-/// host's [`CmReq`] routing fields. The CM-thread half of accepting (what the
-/// harness `Transport::Raw` will be); [`RdmaListener::accept`] produces it and a
-/// caller turns it into an [`RdmaConn`] (adding port/registry) for [`run_conn`].
-pub struct RdmaRaw {
-    /// The accepted CM identifier (see [`RdmaConn::id`]).
-    pub(in crate::rdma) id: Identifier,
-    /// NVMe-oF queue id (0 = admin).
-    pub(in crate::rdma) qid: u16,
-    /// Host SQ size, 0-based.
-    pub(in crate::rdma) hsqsize: u16,
+/// request [`CmAdmit::admit`] parsed from the host's private data. The
+/// CM-thread half of accepting; [`RdmaListener::accept`] produces it and the
+/// caller turns it into its per-connection state.
+pub struct RdmaRaw<R> {
+    /// The accepted CM identifier.
+    pub id: Identifier,
+    /// The admitted request (the protocol's parsed connect private data).
+    pub req: R,
     /// Fired by the listener when this connection's `Disconnected` arrives; the
-    /// queue's reap loop ends on it (see [`RdmaConn::stop`]).
-    pub(in crate::rdma) stop: Arc<Notify>,
+    /// queue's reap loop ends on it.
+    pub stop: Arc<Notify>,
 }
 
 /// A live accepted connection the listener tracks: its cm_id (kept alive +
@@ -37,23 +43,25 @@ struct ConnSlot {
     stop: Arc<Notify>,
 }
 
-/// The NVMe/RDMA listener: a bound CM event channel that yields one accepted
+/// The RDMA-CM listener: a bound CM event channel that yields one accepted
 /// connection per [`accept`](Self::accept), pumping (acking) the lifecycle events
 /// of already-accepted connections in between. This is the connection-source seam
 /// (the harness `Transport::bind`/`accept`); it owns the CM channel and holds
 /// accepted cm_ids alive (best-effort teardown — see `docs/nvme-rdma.md`).
-pub(in crate::rdma) struct RdmaListener {
+/// `A` admits or rejects each connect request.
+pub struct RdmaListener<A: CmAdmit> {
     ch: CmChannel,
     /// The listening cm_id — kept alive for the channel's lifetime.
     _listen_id: Identifier,
     /// Live accepted connections; entries are pruned on `Disconnected` (which
     /// also fires the connection's stop signal), bounding this across reconnects.
     conns: Vec<ConnSlot>,
+    _admit: PhantomData<fn() -> A>,
 }
 
-impl RdmaListener {
+impl<A: CmAdmit> RdmaListener<A> {
     /// Bind a CM event channel + listen cm_id to `listen` and start listening.
-    pub(in crate::rdma) async fn bind(listen: SocketAddr) -> io::Result<RdmaListener> {
+    pub async fn bind(listen: SocketAddr) -> io::Result<RdmaListener<A>> {
         let ch = CmChannel::new()?;
         let listen_id = ch.create_id()?;
         // The RDMA device's GID/IP association is populated asynchronously after a
@@ -69,42 +77,38 @@ impl RdmaListener {
                     attempt += 1;
                     if attempt % 8 == 0 {
                         tracing::info!(
-                            "nvme-rdma bind {listen} not ready (attempt {attempt}): {e:?}"
+                            "rdma-cm bind {listen} not ready (attempt {attempt}): {e:?}"
                         );
                     }
-                    ioutgt::uring::ops::sleep(std::time::Duration::from_millis(250))?.await?;
+                    crate::uring::ops::sleep(std::time::Duration::from_millis(250))?.await?;
                 }
                 Err(e) => return Err(e),
             }
         }
         listen_id.listen(128)?;
-        tracing::info!("nvme-rdma listening on {listen}");
         Ok(RdmaListener {
             ch,
             _listen_id: listen_id,
             conns: Vec::new(),
+            _admit: PhantomData,
         })
     }
 
     /// Await the next accepted connection. The CM channel multiplexes all cm_ids,
     /// so this also acks the lifecycle events of already-accepted connections
-    /// (Established, Disconnected, …) and rejects malformed connect requests,
-    /// returning only on a valid CONNECT_REQUEST.
-    pub(in crate::rdma) async fn accept(&mut self) -> io::Result<RdmaRaw> {
+    /// (Established, Disconnected, …) and rejects the connect requests `A`
+    /// does not admit, returning only on an admitted CONNECT_REQUEST.
+    pub async fn accept(&mut self) -> io::Result<RdmaRaw<A::Req>> {
         loop {
             let event = self.ch.next_event().await?;
             match event.event_type() {
                 EventType::ConnectRequest => {
-                    // Reject with the proper `nvme_rdma_cm_rej` status so the
-                    // host logs the reason instead of a bare reject (nvmet
-                    // parity). Adopt even when rejecting: ownership of the
-                    // child cm_id is ours either way; dropping it destroys it.
-                    let sts = match CmReq::parse(&event.private_data()) {
-                        Ok(req) if req.recfmt != CM_FMT_1_0 => Err(reject_status::INVALID_RECFMT),
-                        Ok(req) => Ok(req),
-                        Err(_) => Err(reject_status::INVALID_LEN),
-                    };
-                    match (sts, self.ch.adopt(&event)) {
+                    // Reject with the protocol's reject private data so the
+                    // host logs the reason instead of a bare reject. Adopt
+                    // even when rejecting: ownership of the child cm_id is
+                    // ours either way; dropping it destroys it.
+                    let admitted = A::admit(&event.private_data());
+                    match (admitted, self.ch.adopt(&event)) {
                         (Ok(req), Ok(id)) => {
                             let stop = Arc::new(Notify::new());
                             self.conns.push(ConnSlot {
@@ -112,22 +116,16 @@ impl RdmaListener {
                                 stop: Arc::clone(&stop),
                             });
                             event.ack().map_err(oerr)?;
-                            return Ok(RdmaRaw {
-                                id,
-                                qid: req.qid,
-                                hsqsize: req.hsqsize,
-                                stop,
-                            });
+                            return Ok(RdmaRaw { id, req, stop });
                         }
-                        (Err(sts), id) => {
-                            tracing::warn!(sts, "nvme-rdma rejecting connect request");
+                        (Err(reject), id) => {
                             if let Ok(id) = id {
-                                let _ = id.reject(&CmRej::new(sts).to_bytes());
+                                let _ = id.reject(&reject);
                             }
                             event.ack().map_err(oerr)?;
                         }
                         (Ok(_), Err(e)) => {
-                            tracing::warn!("nvme-rdma connect request without cm_id: {e}");
+                            tracing::warn!("rdma-cm connect request without cm_id: {e}");
                             event.ack().map_err(oerr)?;
                         }
                     }
@@ -154,7 +152,7 @@ impl RdmaListener {
                     event.ack().map_err(oerr)?;
                 }
                 other => {
-                    tracing::debug!("nvme-rdma CM event {other:?}");
+                    tracing::debug!("rdma-cm event {other:?}");
                     event.ack().map_err(oerr)?;
                 }
             }

@@ -150,7 +150,7 @@ impl Rdma {
     }
 
     /// Build an RC queue pair bound to the given send/recv completion queues,
-    /// with the send-op flags NVMe/RDMA needs (SEND, RDMA WRITE, RDMA READ).
+    /// with the SEND, RDMA WRITE and RDMA READ send ops enabled.
     pub fn create_rc_qp(
         &self,
         send_cq: &GenericCompletionQueue,
@@ -343,7 +343,7 @@ mod tests {
         };
         rdma.connect_rc(&mut qp, &dest)?;
 
-        // --- SEND / RECV (NVMe-RDMA command & response capsules) ---
+        // --- SEND / RECV (two-sided messages) ---
         {
             let mut g = qp.start_post_recv();
             let h = g.construct_wr(1);

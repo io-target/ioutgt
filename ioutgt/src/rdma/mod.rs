@@ -1,5 +1,6 @@
 //! The protocol-neutral RDMA layer (feature `rdma`, RoCE / InfiniBand via
-//! ibverbs): RDMA-CM connection management over librdmacm ([`cm`]),
+//! ibverbs): RDMA-CM connection management over librdmacm ([`cm`]) and the
+//! CM listener, generic over the protocol's admission rule ([`listener`]),
 //! reactor-driven completion-queue reaping ([`cq`]), the work-request id
 //! encoding and posting helpers ([`wr`]), and per-queue work-request
 //! statistics ([`stats`]). It builds on sideway (verbs) and rdma-mummy-sys
@@ -24,6 +25,7 @@ pub fn oerr<E: std::error::Error>(e: E) -> io::Error {
 
 pub mod cm;
 pub mod cq;
+pub mod listener;
 pub mod stats;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod verbs;

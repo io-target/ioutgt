@@ -1534,10 +1534,12 @@ mod tests {
     use crate::subsystem::TransportType;
     use ioutgt::engine::slotq::{SlotState, Violation};
     use ioutgt::rdma::cm::{CmChannel, EventType};
+    use ioutgt::rdma::listener::RdmaListener;
     use ioutgt::uring::{QueueRuntime, RingConfig};
     use zerocopy::FromZeros;
 
     use super::*;
+    use crate::rdma::admit::NvmeAdmit;
     use crate::rdma::cmproto::CmReq;
     use crate::rdma::sgl::INLINE_SGL_TYPE;
 
@@ -2087,7 +2089,7 @@ mod tests {
         let rt = QueueRuntime::new(RingConfig::default())?;
         rt.block_on(async move {
             let addr: std::net::SocketAddr = format!("{ip}:18516").parse().expect("addr");
-            let mut listener = crate::rdma::listener::RdmaListener::bind(addr).await?;
+            let mut listener = RdmaListener::<NvmeAdmit>::bind(addr).await?;
             let registry = Registry::new(1, 0xffef);
             let active = Arc::new(AtomicUsize::new(1));
             let target = tokio::task::spawn_local({
@@ -2097,8 +2099,8 @@ mod tests {
                     let raw = listener.accept().await?;
                     let conn = RdmaConn {
                         id: raw.id,
-                        qid: raw.qid,
-                        hsqsize: raw.hsqsize,
+                        qid: raw.req.qid,
+                        hsqsize: raw.req.hsqsize,
                         port: discovery_port(),
                         registry,
                         permit: ConnPermit::new(active),

@@ -22,8 +22,9 @@ control = ["dep:serde", "dep:serde_json", "dep:tracing",
 # The queue-thread pool, connection routing, stats and CPU pinning.
 harness = ["control", "dep:core_affinity", "tokio/macros"]
 # The protocol-neutral RDMA verbs / RDMA-CM layer (RoCE / InfiniBand via
-# ibverbs); links the system rdma-core and needs libclang to build.
-rdma = ["dep:sideway", "dep:rdma-mummy-sys", "dep:os_socketaddr"]
+# ibverbs); links the system rdma-core and needs libclang to build. The CM
+# listener logs and signals its connections' stop through tokio's `Notify`.
+rdma = ["dep:sideway", "dep:rdma-mummy-sys", "dep:os_socketaddr", "dep:tracing", "tokio/sync"]
 ## Internal counters and scaffolding for integration tests. Never enable in production.
 test-helpers = []
 

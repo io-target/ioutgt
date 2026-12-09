@@ -11,7 +11,8 @@
 //! reaping) stays in [`run_conn`], invoked from `run_queue` on a queue thread.
 //! The cm_id crosses CM-thread → control-thread → queue-thread as `Send` data
 //! ([`RdmaRaw`]/[`RdmaConn`]); `cm::Identifier` is `Send + Sync` (librdmacm
-//! cm_id operations are thread-safe).
+//! cm_id operations are thread-safe). The listener is `ioutgt::rdma`'s,
+//! admitting connect requests by the NVMe rule ([`NvmeAdmit`]).
 
 use std::io;
 use std::net::SocketAddr;
@@ -23,12 +24,14 @@ use ioutgt::backend::AnyBackend;
 use ioutgt::control::server::CtlOps;
 use ioutgt::engine::permit::ConnPermit;
 use ioutgt::harness::{ConnHandles, CtrlLink, OnCtx, Route, Transport};
+use ioutgt::rdma::listener::{RdmaListener, RdmaRaw};
 use ioutgt::uring::{QueueRuntime, RingConfig};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::TargetConfig;
 use crate::config::NvmeConfig;
-use crate::rdma::listener::{RdmaListener, RdmaRaw};
+use crate::rdma::admit::NvmeAdmit;
+use crate::rdma::cmproto::CmReq;
 use crate::rdma::target::{RdmaConn, run_conn};
 use crate::target::{self, NvmePort};
 
@@ -45,27 +48,27 @@ pub struct RdmaTransport;
 /// lives behind an async `Mutex`; `accept` is called sequentially on the control
 /// thread, so the lock never actually contends.
 pub struct RdmaListenerHandle {
-    rx: Mutex<mpsc::Receiver<RdmaRaw>>,
+    rx: Mutex<mpsc::Receiver<RdmaRaw<CmReq>>>,
     /// The CM thread runs for the process lifetime; its handle is detached.
     _cm_thread: std::thread::JoinHandle<()>,
 }
 
 impl Transport for RdmaTransport {
     type Conn = RdmaConn;
-    type Raw = RdmaRaw;
+    type Raw = RdmaRaw<CmReq>;
     type Listener = RdmaListenerHandle;
     type Config = NvmeConfig;
     type Port = NvmePort;
     type Event = CtrlEvent;
     const OWNER_KEY: &'static str = "cntlid";
 
-    fn peer(raw: &RdmaRaw) -> String {
-        format!("rdma:qid{}", raw.qid)
+    fn peer(raw: &RdmaRaw<CmReq>) -> String {
+        format!("rdma:qid{}", raw.req.qid)
     }
 
     async fn bind(cfg: &TargetConfig) -> io::Result<(RdmaListenerHandle, SocketAddr)> {
         let listen = cfg.listen;
-        let (accept_tx, accept_rx) = mpsc::channel::<RdmaRaw>(ACCEPT_BACKLOG);
+        let (accept_tx, accept_rx) = mpsc::channel::<RdmaRaw<CmReq>>(ACCEPT_BACKLOG);
         let (ready_tx, ready_rx) = oneshot::channel::<io::Result<()>>();
         let cm_thread = std::thread::Builder::new()
             .name("ioutgt-rdma-cm".into())
@@ -85,7 +88,7 @@ impl Transport for RdmaTransport {
         ))
     }
 
-    async fn accept(listener: &RdmaListenerHandle) -> io::Result<RdmaRaw> {
+    async fn accept(listener: &RdmaListenerHandle) -> io::Result<RdmaRaw<CmReq>> {
         // Cancel-safe: dropping this future (select!) drops the lock guard + the
         // recv future; mpsc recv loses no buffered RdmaRaw. The guard is a
         // statement temporary, so the lock is released before the match below.
@@ -120,7 +123,7 @@ impl Transport for RdmaTransport {
     }
 
     async fn handshake(
-        raw: RdmaRaw,
+        raw: RdmaRaw<CmReq>,
         _cfg: Arc<TargetConfig>,
         port: Arc<NvmePort>,
         permit: ConnPermit,
@@ -129,11 +132,11 @@ impl Transport for RdmaTransport {
         // (it arrives over the QP after rdma_accept), so the handshake here is
         // just packaging the routing token. qid routes to a queue thread.
         Ok((
-            target::route_of(raw.qid),
+            target::route_of(raw.req.qid),
             RdmaConn {
                 id: raw.id,
-                qid: raw.qid,
-                hsqsize: raw.hsqsize,
+                qid: raw.req.qid,
+                hsqsize: raw.req.hsqsize,
                 port: Arc::clone(&port.port),
                 registry: Arc::clone(&port.registry),
                 permit,
@@ -164,7 +167,7 @@ impl Transport for RdmaTransport {
 /// errors.
 fn cm_thread_main(
     listen: SocketAddr,
-    accept_tx: mpsc::Sender<RdmaRaw>,
+    accept_tx: mpsc::Sender<RdmaRaw<CmReq>>,
     ready_tx: oneshot::Sender<io::Result<()>>,
 ) {
     let rt = match QueueRuntime::new(RingConfig::default()) {
@@ -175,8 +178,9 @@ fn cm_thread_main(
         }
     };
     rt.block_on(async move {
-        let mut listener = match RdmaListener::bind(listen).await {
+        let mut listener = match RdmaListener::<NvmeAdmit>::bind(listen).await {
             Ok(l) => {
+                tracing::info!("nvme-rdma listening on {listen}");
                 let _ = ready_tx.send(Ok(()));
                 l
             }

@@ -2,16 +2,17 @@
 //! discovery + connect + read/write over RC queue pairs, with the host's keyed
 //! SGL driving target-issued RDMA READ (write data) / RDMA WRITE (read data),
 //! running on the shared [`ioutgt::harness`] queue-thread pool. The
-//! protocol-neutral verbs/CM layer (CM channel and identifiers, reactor-driven
-//! CQ reaping, work-request helpers and stats) is [`ioutgt::rdma`]; this
-//! module owns the NVMe-specific pieces — the CM private data (`cmproto`), the
+//! protocol-neutral verbs/CM layer (CM channel, identifiers and listener,
+//! reactor-driven CQ reaping, work-request helpers and stats) is
+//! [`ioutgt::rdma`]; this module owns the NVMe-specific pieces — the CM
+//! private data (`cmproto`) and the admission rule over it (`admit`), the
 //! keyed SGL (`sgl`), the command flow (`flow`), the per-queue verbs resources
 //! and reap loop (`target`) — and plugs them into the harness (`transport`).
 
+pub mod admit;
 pub mod cmproto;
 // The verbs-free command flow behind the reap loop (`target::RdmaQueue`).
 mod flow;
-pub mod listener;
 pub mod sgl;
 pub mod target;
 pub mod transport;
