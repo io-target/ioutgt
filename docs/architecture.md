@@ -397,7 +397,11 @@ server-chosen, so `await_tag` parks the recv loop. Write payload
 follows the 28-byte request header (no R2T); large tails use
 `StreamReader`'s direct-to-slot path. Reads use `GatherBatch` with a
 16-byte reply header. Setup is fixed-newstyle negotiation on the
-control thread.
+control thread. The smallest working frontend of this shape is the
+test-only "blk" protocol in `ioutgt/tests/blk_common/` (a `Route::Any`
+TCP transport, a `Queue<BlkReq, BlkReply>`, `StreamReader` intake,
+in-order replies from owned-buffer sends, its own control op), run end to
+end by `ioutgt/tests/blk_frontend.rs` with no NVMe code.
 
 ### 5.1.2 NVMe/RDMA on the refactored base
 
