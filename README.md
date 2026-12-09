@@ -45,54 +45,11 @@ single fio JOB with queue depth 128.
                                               NVMe SSD (O_DIRECT)
 ```
 
-**NVMe/RDMA** (mlx5 100 GbE HCA, RoCEv2, looped inside the HCA)
-
-| phase | ioutgt IOPS | ioutgt BW | nvmet IOPS | nvmet BW | ioutgt vs nvmet |
-|-------|------------|-----------|------------|----------|-----------------|
-| 4k randread | 254.2k | 993 MiB/s | 228.7k | 894 MiB/s | **+11.1%** |
-| 4k randwrite | 259.6k | 1014 MiB/s | 261.0k | 1020 MiB/s | −0.5% |
-| 64k randread | 128.7k | 8044 MiB/s | 63.3k | 3957 MiB/s | **+103.3%** |
-| 64k randwrite | 127.1k | 7943 MiB/s | 61.4k | 3836 MiB/s | **+107.0%** |
-
-**NVMe/TCP** (same NIC, over the cable)
-
-| phase | ioutgt IOPS | ioutgt BW | nvmet IOPS | nvmet BW | ioutgt vs nvmet |
-|-------|------------|-----------|------------|----------|-----------------|
-| 4k randread | 239.5k | 936 MiB/s | 111.0k | 434 MiB/s | **+115.8%** |
-| 4k randwrite | 249.3k | 974 MiB/s | 116.0k | 453 MiB/s | **+114.9%** |
-| 64k randread | 52.9k | 3308 MiB/s | 28.1k | 1754 MiB/s | **+88.3%** |
-| 64k randwrite | 34.8k | 2176 MiB/s | 17.0k | 1062 MiB/s | **+104.7%** |
-
-For scale: the backing SSD does 122k IOPS (7.6 GiB/s) at 64k random
-locally, and raw RDMA reaches 98 Gb/s (`ibperf`) — the single-job
-64k RDMA numbers are one queue thread saturating the drive's 64k
-ceiling through one QP.
-
-Both tables come from the in-repo realwire drivers,
-`testing/two_nic/realwire_tcp.sh` and `testing/two_nic/realwire_rdma.sh`:
-target and initiator run on one host, each NIC port in its own network
-namespace, with the kernel host driver on the initiator side and the
-in-kernel nvmet target measured back to back on the same path. TCP
-crosses the physical cable. RDMA does not on this box: both ports belong
-to one HCA, which loops RoCE internally, so those numbers exercise the
-HCA but are not bounded by the 100 GbE link. fio ran
-as a single job at qd 128, 15 s/phase, on real NVMe SSD backends, pinned
-with `taskset`; post-connect the harness pins the RX/CQ IRQ placement, so
-ioutgt's single-job numbers are reproducible across reconnects instead
-of an RSS/vector placement lottery. This tuning is not symmetric: for
-nvmet only the RDMA initiator CQ IRQs are placed, and its TCP runs keep
-default RSS. To reproduce:
-
-```sh
-export NIC_T=<port0> NIC_I=<port1>       # two cabled ports, NOT your mgmt NIC
-export IOUTGT_BACKEND=/dev/nvmeXn1 NVMET_BACKEND=/dev/nvmeYn1
-export NR_QUEUES=16 QUEUE_SIZE=128 FIO_JOBS=1 FIO_QD=128 FIO_SECS=15
-testing/two_nic/realwire_tcp.sh up       # or two_nic/realwire_rdma.sh
-testing/two_nic/realwire_tcp.sh start && testing/two_nic/realwire_tcp.sh connect
-taskset -c <cpu> testing/two_nic/realwire_tcp.sh fio_perf
-testing/two_nic/realwire_tcp.sh disconnect && testing/two_nic/realwire_tcp.sh stop
-testing/two_nic/realwire_tcp.sh down
-```
+Against the in-kernel nvmet on a 100 GbE mlx5 box (single fio job, qd
+128, 4k and 64k random read/write): −0.5% to +107% over NVMe/RDMA
+(about 2× at 64k), +88% to +116% over NVMe/TCP. The tables, the rig and
+how to reproduce them are in
+[`ioutgt-nvme/README.md`](ioutgt-nvme/README.md#performance).
 
 ## Roadmap
 
@@ -106,97 +63,103 @@ testing/two_nic/realwire_tcp.sh down
 
 ## Workspace layout
 
-| Crate | Role |
-|-------|------|
-| `ioutgt-uring` | per-thread io_uring reactor + op futures, Tokio park integration |
-| `ioutgt-nvme` | sans-io NVMe spec types + PDU codec, plus NVMe command execution: dispatch, admin/IO handlers, fabrics |
-| `ioutgt-core` | protocol-neutral queue engine (slots, buffer pool, permits, `Backend`) + the structural target model (subsystems, namespaces, controller registry) |
-| `ioutgt-stream` | protocol-neutral stream send/recv harness (`StreamSender`/`StreamReader`) |
-| `ioutgt-nvme-tcp` | NVMe/TCP transport + binary |
-| `ioutgt-nvme-rdma` | NVMe/RDMA transport + binary (verbs, CM, adaptive `--poll`) |
-| `ioutgt-backend` | null / memory / file backends (`file` also serves block devices) |
-| `ioutgt-control` | UDS JSON control plane + config schema |
-| `ioutgt-harness` | shared binary harness: spawn, queue-thread pool, control server, `stat` client |
-| `ioutgt-cpus` | locality-aware even CPU grouping for topology-aware pinning |
+Two packages, each with its own README, `docs/` and `CLAUDE.md`:
+
+| Package | Role |
+|---------|------|
+| [`ioutgt`](ioutgt/) | the protocol-neutral library: queue engine, io_uring reactor, send/recv harness, queue lifetime, backends, control plane, queue-thread harness, RDMA verbs/CM layer ([README](ioutgt/README.md), [architecture](ioutgt/docs/architecture.md)) |
+| [`ioutgt-nvme`](ioutgt-nvme/) | the NVMe target on it: sans-IO NVMe codec, target model, command execution, the NVMe/TCP and NVMe/RDMA transports, and the one `ioutgt-nvme` binary (`--transport tcp\|rdma`) ([README](ioutgt-nvme/README.md), [architecture](ioutgt-nvme/docs/architecture.md)) |
+
+The library's modules keep the dependency rules in its
+[architecture spec](ioutgt/docs/architecture.md) — `engine` must not
+reach for `uring` — which a test checks (`ioutgt/tests/layering.rs`).
+The NVMe codec modules share a package with the transports, so their
+sans-IO rule is checked the same way (`ioutgt-nvme/tests/layering.rs`).
+
+## Quick start
+
+```sh
+cargo build --release -p ioutgt-nvme   # ./target/release/ioutgt-nvme
+# NVMe/TCP on 0.0.0.0:4420, one subsystem with a 1 GiB memory namespace
+./target/release/ioutgt-nvme --backend memory --mem-size-mb 1024
+# from a Linux host
+sudo modprobe nvme-tcp
+sudo nvme connect -t tcp -a <target-ip> -s 4420 -n nqn.2026-06.io.ioutgt:test
+```
+
+Flags, the config file, the control API and host connection:
+[`ioutgt-nvme/docs/usage.md`](ioutgt-nvme/docs/usage.md).
+
+The acceptance tests run the kernel NVMe host against ioutgt inside a
+throwaway [virtme-ng](https://github.com/arighi/virtme-ng) guest; they
+need only `vng` on `PATH`:
+
+```sh
+ioutgt-nvme/testing/run_interop.sh      # the M4-M8 interop matrix
+```
+
+The harness and its knobs: [`ioutgt-nvme/testing/README.md`](ioutgt-nvme/testing/README.md).
 
 ## Documentation
 
-- [`docs/usage.md`](docs/usage.md) — command line, config file, control
-  API, host connection, test harnesses.
-- [`docs/architecture.md`](docs/architecture.md) — the transport-neutral
-  architecture specification (thread model, reactor, command-slot
-  lifecycle, transport contract).
-- [`docs/nvme-tcp.md`](docs/nvme-tcp.md) — the NVMe/TCP transport: PDU
-  phase machine, gather/zero-copy send, copy budget, recv ring.
-- [`docs/nvme-rdma.md`](docs/nvme-rdma.md) — the NVMe/RDMA transport:
-  wire protocol, CM, queue pipeline, poll mode.
-- [`docs/nvmet-comparison.md`](docs/nvmet-comparison.md) — subsystem-by-
-  subsystem comparison with the Linux kernel NVMe target.
-- [`docs/perf-notes.md`](docs/perf-notes.md) — measured optimization log.
+- [`ioutgt/docs/architecture.md`](ioutgt/docs/architecture.md) — the
+  library spec: thread model, reactor, command-slot lifecycle,
+  transport contract, backends, control plane.
+- [`ioutgt-nvme/docs/architecture.md`](ioutgt-nvme/docs/architecture.md)
+  — the NVMe target spec: NVMe model, how the two transports fill in
+  the contract, milestones.
+- [`ioutgt-nvme/docs/nvme-tcp.md`](ioutgt-nvme/docs/nvme-tcp.md),
+  [`ioutgt-nvme/docs/nvme-rdma.md`](ioutgt-nvme/docs/nvme-rdma.md) —
+  the two transports.
+- [`ioutgt-nvme/docs/nvmet-comparison.md`](ioutgt-nvme/docs/nvmet-comparison.md)
+  — subsystem-by-subsystem comparison with the Linux kernel NVMe target.
+- [`ioutgt-nvme/docs/perf-notes.md`](ioutgt-nvme/docs/perf-notes.md) —
+  measured optimization log.
 - [`docs/roadmap.md`](docs/roadmap.md) — what's next (NBD/iSCSI,
   remaining perf work, protocol backlog).
-- [`docs/benchmark-plan.md`](docs/benchmark-plan.md) — how the nvmet
-  comparison above is run, and what is still unmeasured.
-
-## VM testing
-
-The acceptance tests run the kernel NVMe host against ioutgt inside a
-throwaway [virtme-ng](https://github.com/arighi/virtme-ng) guest. They
-need only `vng` on `PATH` — no disk image, no kernel build: the guest
-boots the kernel the host is running and sees the checkout over 9p.
-
-```sh
-testing/run_interop.sh                  # the M4-M8 interop matrix
-testing/run_vmtest.sh testing/vmtest/   # every guest test, with a pass/fail summary
-VMTEST_KERNEL=~/git/linux-next testing/run_interop.sh   # a kernel under development
-```
-
-The harness, its knobs, and how to reuse it in another project are
-described in [`testing/README.md`](testing/README.md).
 
 ## Requirements
 
 - Linux ≥ 6.11 (`DEFER_TASKRUN` + multishot era; developed on 7.1)
 - Rust ≥ 1.88 stable
-- clang libs ≤ 19 for building `ioutgt-nvme-rdma`: its `rdma-mummy-sys`
-  dependency runs bindgen at build time, which fails against
-  clang-libs-22 (see
+- for the `rdma` feature — on by default in both `ioutgt` (its
+  `ioutgt::rdma` layer) and `ioutgt-nvme` (the NVMe/RDMA transport, which
+  turns `ioutgt/rdma` on): the rdma-core headers (`libibverbs-dev`,
+  `librdmacm-dev`) and clang libs ≤ 19. `rdma-mummy-sys` runs bindgen at
+  build time, which fails against clang-libs-22 (see
   [rdma-mummy-sys#24](https://github.com/RDMA-Rust/rdma-mummy-sys/issues/24));
   point `LIBCLANG_PATH` at a clang-19 install when the system clang is
-  newer
+  newer. `--no-default-features` builds either package without them
+  (`ioutgt-nvme` then serves NVMe/TCP only)
 
 ## Installing
 
-ioutgt is not published to crates.io — build it from this repository:
+Neither package is published to crates.io yet; `ioutgt` (the library)
+is set up to be publishable (`cargo publish --dry-run -p ioutgt` passes
+in CI). Build the target from this repository:
 
 ```sh
-# the NVMe/TCP target
-cargo install --git https://github.com/io-target/ioutgt ioutgt-nvme-tcp
-
-# the NVMe/RDMA target (needs rdma-core headers; see Requirements)
-cargo install --git https://github.com/io-target/ioutgt ioutgt-nvme-rdma
+# NVMe/TCP + NVMe/RDMA (the RDMA transport needs rdma-core headers; see
+# Requirements; add --no-default-features for a TCP-only build)
+cargo install --git https://github.com/io-target/ioutgt ioutgt-nvme
 ```
 
 or from a checkout, which is what you want while developing:
 
 ```sh
-cargo build --release -p ioutgt-nvme-tcp   # ./target/release/ioutgt-nvme-tcp
+cargo build --release -p ioutgt-nvme   # ./target/release/ioutgt-nvme
 ```
 
-The workspace ships two binaries; the eight library crates behind them
-(`ioutgt-core`, `ioutgt-uring`, …) are internal structure, not a public
-API, and are marked `publish = false`. Their boundaries exist to enforce
-the dependency rules in [`docs/architecture.md`](docs/architecture.md) —
-`ioutgt-core` must not reach for `ioutgt-uring`, the NVMe codec must stay
-sans-IO — which the compiler checks and a convention would not.
+The workspace ships one binary, `ioutgt-nvme`, whose `--transport` flag
+selects NVMe/TCP or NVMe/RDMA.
 
 ## Status
 
 Early development. Milestones and progress are tracked in
-`docs/architecture.md`; interoperability is validated continuously
-against the Linux kernel NVMe/TCP and NVMe/RDMA host drivers (VM gates
-over loopback/rxe, plus data-integrity and performance gates on real
-100 GbE RDMA hardware).
+[`ioutgt-nvme/docs/architecture.md`](ioutgt-nvme/docs/architecture.md);
+interoperability is validated continuously against the Linux kernel
+NVMe/TCP and NVMe/RDMA host drivers (VM gates over loopback/rxe, plus
+data-integrity and performance gates on real 100 GbE RDMA hardware).
 
 ## License
 

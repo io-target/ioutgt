@@ -366,52 +366,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "ioutgt-backend"
-version = "0.1.0"
-dependencies = [
- "ioutgt-core",
- "ioutgt-uring",
- "libc",
- "tempfile",
-]
-
-[[package]]
-name = "ioutgt-control"
-version = "0.1.0"
-dependencies = [
- "ioutgt-backend",
- "ioutgt-core",
- "ioutgt-cpus",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "ioutgt-core"
-version = "0.1.0"
-
-[[package]]
-name = "ioutgt-cpus"
-version = "0.1.0"
-dependencies = [
- "libc",
- "tempfile",
-]
-
-[[package]]
-name = "ioutgt-harness"
+name = "ioutgt"
 version = "0.1.0"
 dependencies = [
  "core_affinity",
- "ioutgt-backend",
- "ioutgt-control",
- "ioutgt-core",
- "ioutgt-cpus",
- "ioutgt-uring",
+ "io-uring",
+ "ioutgt",
  "libc",
+ "os_socketaddr",
+ "rdma-mummy-sys",
+ "serde",
  "serde_json",
+ "sideway",
+ "slab",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -420,84 +388,19 @@ dependencies = [
 name = "ioutgt-nvme"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "crc32c",
- "ioutgt-core",
- "ioutgt-cpus",
- "tracing",
- "zerocopy",
-]
-
-[[package]]
-name = "ioutgt-nvme-rdma"
-version = "0.1.0"
-dependencies = [
- "clap",
- "ioutgt-backend",
- "ioutgt-control",
- "ioutgt-core",
- "ioutgt-harness",
- "ioutgt-nvme",
- "ioutgt-queue",
- "ioutgt-uring",
+ "ioutgt",
  "libc",
- "os_socketaddr",
  "rdma-mummy-sys",
- "sideway",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "zerocopy",
-]
-
-[[package]]
-name = "ioutgt-nvme-tcp"
-version = "0.1.0"
-dependencies = [
- "clap",
- "ioutgt-backend",
- "ioutgt-control",
- "ioutgt-core",
- "ioutgt-harness",
- "ioutgt-nvme",
- "ioutgt-queue",
- "ioutgt-stream",
- "ioutgt-uring",
- "libc",
+ "serde",
  "serde_json",
+ "sideway",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "zerocopy",
-]
-
-[[package]]
-name = "ioutgt-queue"
-version = "0.1.0"
-dependencies = [
- "ioutgt-core",
- "ioutgt-uring",
- "tokio",
-]
-
-[[package]]
-name = "ioutgt-stream"
-version = "0.1.0"
-dependencies = [
- "ioutgt-core",
- "ioutgt-uring",
- "libc",
-]
-
-[[package]]
-name = "ioutgt-uring"
-version = "0.1.0"
-dependencies = [
- "io-uring",
- "libc",
- "slab",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -681,9 +584,9 @@ checksum = "19b17cddbe7ec3f8bc800887bab5e717348c95ea2ca0b1bf0837fb964dc67099"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "prettyplease"
