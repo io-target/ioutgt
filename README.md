@@ -1,5 +1,17 @@
 # ioutgt
 
+> **This repository is archived.** The project continues under the name
+> `iotgt`, in two repositories:
+>
+> - [io-target/iotgt](https://github.com/io-target/iotgt): the
+>   protocol-neutral library crate.
+> - [io-target/iotgt-nvme](https://github.com/io-target/iotgt-nvme): the
+>   NVMe/TCP and NVMe/RDMA target built on it.
+>
+> Both start from this repository's `ioutgt/` and `ioutgt-nvme/`
+> directories at commit `7af70af`. The history up to that commit stays
+> here.
+
 A high-performance userspace storage target framework built on io_uring,
 written in Rust. It speaks **NVMe/TCP** and **NVMe/RDMA** today; the
 architecture is transport-independent and designed to grow NBD & iSCSI,
