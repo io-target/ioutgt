@@ -183,7 +183,12 @@ impl BufRing {
         for (i, slot) in buf_index.iter_mut().enumerate() {
             // SAFETY: `data` covers entries × buf_size; sub-buffer i is within it.
             let ptr = unsafe { data.ptr.add(i * buf_size) };
-            match reactor.register_buffer(ptr, buf_size) {
+            // SAFETY: `data` is owned by the BufRing built below, whose Drop
+            // unregisters these indexes before freeing it; the early returns
+            // here unregister them before `data` drops, with no op issued
+            // yet. That ops naming an index have drained by then is the
+            // owning connection's teardown contract (see Drop).
+            match unsafe { reactor.register_buffer(ptr, buf_size) } {
                 Some(idx) => *slot = Some(idx),
                 None if require_fixed => {
                     for idx in buf_index.into_iter().flatten() {

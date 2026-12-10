@@ -52,16 +52,17 @@ impl Drop for FixedBuffer {
 /// means no live reactor, no kernel support, or a full table (fall back to
 /// plain readv/writev; see [`crate::uring::fixed_buffers_supported`]).
 ///
-/// All ops naming the index must have drained before the guard is dropped.
-///
 /// # Safety
 ///
 /// `ptr..ptr+len` must stay valid, unmoved and not freed until the guard is
 /// dropped (and forever if the guard is [`FixedBuffer::leak`]ed), because the
-/// kernel may DMA into it.
+/// kernel may DMA into it. All ops naming the index must have drained
+/// before the guard is dropped.
 pub(crate) unsafe fn register_fixed_buffer(ptr: *const u8, len: usize) -> Option<FixedBuffer> {
     let reactor = Reactor::current().ok()?;
-    let idx = reactor.register_buffer(ptr, len)?;
+    // SAFETY: the caller's contract is `register_buffer`'s: the range
+    // outlives the guard, whose drop is the unregister.
+    let idx = unsafe { reactor.register_buffer(ptr, len) }?;
     Some(FixedBuffer { reactor, idx })
 }
 

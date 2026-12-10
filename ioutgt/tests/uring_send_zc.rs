@@ -98,7 +98,12 @@ fn zc_vectored_fixed_buf_send() {
         let mut arena = vec![0u8; 64 * 1024].into_boxed_slice();
         arena[..4].copy_from_slice(b"hdr:");
         arena[4096..4096 + 32 * 1024].fill(0xa5);
-        let Some(idx) = reactor.register_buffer(arena.as_ptr(), arena.len()) else {
+        // SAFETY: `arena` is a boxed slice that lives to the end of this
+        // block and is unregistered before it drops on every path that
+        // returns. A failed assertion unwinds with the slot still
+        // registered; the kernel keeps its own pin on the pages and this
+        // test only sends from them, so that is tolerated in a test.
+        let Some(idx) = (unsafe { reactor.register_buffer(arena.as_ptr(), arena.len()) }) else {
             eprintln!("skip: buffer registration failed");
             return;
         };

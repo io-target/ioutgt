@@ -279,9 +279,6 @@ Items 1, 2 and 4 are worth doing before NBD starts.
 9. **`GET_STATS` does not say whether a thread's pool is up.** The
    torn-down state is recognisable only as `fixed_bufs_free: null` with
    an empty `queues` list. Want: an explicit per-thread flag.
-10. **`Reactor::register_buffer` is a safe `pub fn` that pins a raw
-    pointer** (`ioutgt/src/uring/reactor.rs`). Make it `unsafe`, or
-    crate-private behind `test-helpers`, before a real publish.
 
 Not friction: in-order replies are a property of the blk test
 protocol. NBD echoes cookies and needs no reorder step.
