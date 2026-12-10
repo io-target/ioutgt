@@ -610,20 +610,29 @@ impl Reactor {
 
     /// Pin `ptr..ptr+len` as one fixed buffer and return its table index, or
     /// `None` when the fixed-buffer table is unavailable (kernel gap) or
-    /// full. A returned index implies `READV_FIXED`/`WRITEV_FIXED` work, so
-    /// callers treat `Some` as "use the fixed ops". The caller must
-    /// [`unregister_buffer`](Self::unregister_buffer) before freeing the
-    /// memory (queue teardown, after the op drain).
-    pub fn register_buffer(&self, ptr: *const u8, len: usize) -> Option<u16> {
+    /// full, or the kernel refuses this buffer (for example `ENOMEM` under
+    /// a low `RLIMIT_MEMLOCK`). A returned index implies `READV_FIXED`/`WRITEV_FIXED` work, so
+    /// callers treat `Some` as "use the fixed ops".
+    ///
+    /// # Safety
+    ///
+    /// The kernel pins `ptr..ptr+len` and may read or write it for any op
+    /// that names the returned index. The range must be valid memory that
+    /// stays mapped, unmoved and not freed until
+    /// [`unregister_buffer`](Self::unregister_buffer) has been called for
+    /// the index and every op naming it has drained; if the index is never
+    /// unregistered, until the ring closes. If a fixed read will name the
+    /// index, the range must also be writable, and no Rust reference may
+    /// cover the bytes the kernel writes while that op is in flight.
+    pub unsafe fn register_buffer(&self, ptr: *const u8, len: usize) -> Option<u16> {
         let idx = self.free_bufs.borrow_mut().pop()?;
         let iov = libc::iovec {
             iov_base: ptr.cast_mut().cast(),
             iov_len: len,
         };
-        // SAFETY: `ptr..ptr+len` is the pool arena, kept alive and unmoved
-        // for the pool's lifetime; the slot is cleared in `unregister_buffer`
-        // before the arena is freed, after the reactor has drained in-flight
-        // ops that may reference it.
+        // SAFETY: the caller guarantees `ptr..ptr+len` stays valid and
+        // unmoved until the slot is cleared in `unregister_buffer`, after
+        // the reactor has drained in-flight ops that may reference it.
         let r = unsafe {
             self.ring
                 .borrow_mut()
@@ -651,7 +660,16 @@ impl Reactor {
 
     /// Release a fixed-buffer slot taken by [`register_buffer`](Self::register_buffer),
     /// clearing the kernel's pin and returning the index to the free list.
+    /// Pass each index exactly once. An index that is out of range or
+    /// already free is ignored (and trips a debug assertion), so a stray
+    /// call cannot corrupt the free list.
     pub fn unregister_buffer(&self, idx: u16) {
+        let stray =
+            !self.fixed_supported || idx >= MAX_REG_BUFS || self.free_bufs.borrow().contains(&idx);
+        debug_assert!(!stray, "unregister_buffer({idx}): not a registered index");
+        if stray {
+            return;
+        }
         let empty = libc::iovec {
             iov_base: std::ptr::null_mut(),
             iov_len: 0,

@@ -114,7 +114,12 @@ fn writev_readv_fixed_roundtrip() {
         // region; the fixed ops reference it by index with iovecs that are
         // sub-ranges of it.
         let mut buf = vec![0u8; 16384];
-        let Some(idx) = reactor.register_buffer(buf.as_ptr(), buf.len()) else {
+        // SAFETY: `buf` is not resized or dropped before the
+        // `unregister_buffer` at the end of this block, and is not read
+        // through a reference while a fixed read is in flight. A failed
+        // assertion unwinds with the slot still registered and no op in
+        // flight (each is awaited to completion); tolerated in a test.
+        let Some(idx) = (unsafe { reactor.register_buffer(buf.as_ptr(), buf.len()) }) else {
             eprintln!("kernel lacks READV_FIXED/WRITEV_FIXED; skipping");
             return;
         };
@@ -282,10 +287,16 @@ fn fixed_buffer_table_accounting() {
         return;
     }
     let buf = vec![0u8; 4096];
+    let register = || {
+        // SAFETY: no op ever names these indexes, so the kernel never
+        // touches `buf` through them; all are unregistered before it drops
+        // unless an assertion fails first.
+        unsafe { reactor.register_buffer(buf.as_ptr(), buf.len()) }
+    };
 
     // Drain the whole table; every slot hands out a distinct index.
     let mut idxs = Vec::new();
-    while let Some(i) = reactor.register_buffer(buf.as_ptr(), buf.len()) {
+    while let Some(i) = register() {
         idxs.push(i);
     }
     assert!(!idxs.is_empty(), "supported but no slots handed out");
@@ -296,16 +307,13 @@ fn fixed_buffer_table_accounting() {
 
     // Full table declines further registration (the connection then falls
     // back to plain readv/writev).
-    assert!(
-        reactor.register_buffer(buf.as_ptr(), buf.len()).is_none(),
-        "expected None when the table is full"
-    );
+    assert!(register().is_none(), "expected None when the table is full");
 
     // Releasing one slot frees exactly it for reuse.
     let freed = idxs.pop().unwrap();
     reactor.unregister_buffer(freed);
     assert_eq!(
-        reactor.register_buffer(buf.as_ptr(), buf.len()),
+        register(),
         Some(freed),
         "released index should be the one reused"
     );
@@ -378,4 +386,21 @@ fn block_discard_on_regular_file_is_rejected() {
             "unexpected errno: {err}"
         );
     });
+}
+
+/// A stray `unregister_buffer` (out of range, or an index that is already
+/// free) must not reach the free list: in release builds it is ignored, in
+/// debug builds it trips the assertion.
+#[test]
+fn stray_unregister_is_rejected() {
+    let rt = QueueRuntime::new(RingConfig::default()).unwrap();
+    let reactor = rt.reactor().clone();
+    let before = reactor.fixed_buffers_free();
+    for idx in [u16::MAX, 0] {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reactor.unregister_buffer(idx);
+        }));
+        assert_eq!(r.is_err(), cfg!(debug_assertions), "idx {idx}");
+    }
+    assert_eq!(reactor.fixed_buffers_free(), before);
 }
